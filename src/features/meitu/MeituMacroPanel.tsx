@@ -12,6 +12,7 @@ import {
 import {
   StudioButton,
   StudioImageSurface,
+  StudioLoadingGradient,
   StudioSlider,
   StudioSortableRow,
   StudioTextInput,
@@ -99,33 +100,26 @@ export const MeituMacroPanel: React.FC = () => {
   const [diagnostics, setDiagnostics] = useState<BridgeStatus | null>(null);
   const url = useRef("");
   const lastBytes = useRef<Uint8Array<ArrayBuffer> | null>(null);
-  const [refreshing, setRefreshing] = useState(false);
   useEffect(
     () => () => {
       if (url.current) URL.revokeObjectURL(url.current);
     },
     []
   );
-  const refresh = async (indicate = false) => {
-    if (indicate) setRefreshing(true);
-    try {
-      const p = await getMeituPreview();
-      const bytes = new Uint8Array(p.bytes);
-      const same =
-        lastBytes.current !== null &&
-        lastBytes.current.length === bytes.length &&
-        bytes.every((b, i) => b === lastBytes.current?.[i]);
-      if (same) return p;
-      lastBytes.current = bytes;
-      const next = URL.createObjectURL(new Blob([bytes], { type: "image/png" }));
-      if (url.current) URL.revokeObjectURL(url.current);
-      url.current = next;
-      if (!indicate) setRefreshing(true);
-      setSrc(next);
-      return p;
-    } finally {
-      setRefreshing(false);
-    }
+  const refresh = async () => {
+    const p = await getMeituPreview();
+    const bytes = new Uint8Array(p.bytes);
+    const same =
+      lastBytes.current !== null &&
+      lastBytes.current.length === bytes.length &&
+      bytes.every((b, i) => b === lastBytes.current?.[i]);
+    if (same) return p;
+    lastBytes.current = bytes;
+    const next = URL.createObjectURL(new Blob([bytes], { type: "image/png" }));
+    if (url.current) URL.revokeObjectURL(url.current);
+    url.current = next;
+    setSrc(next);
+    return p;
   };
   useEffect(() => {
     if (!started || busy) return;
@@ -155,7 +149,7 @@ export const MeituMacroPanel: React.FC = () => {
         { face: 100, looks: 50, concealer: 100, texture: 100, filter: 50 },
         true
       );
-      const p = await refresh(true);
+      const p = await refresh();
       console.log("[Apricot][scenario] превью получено:", p.width, p.height);
       setMacro((m) => ({
         ...m,
@@ -199,7 +193,7 @@ export const MeituMacroPanel: React.FC = () => {
         height: p.height,
         steps: [...m.steps, { x, y, delayMs: delay }],
       }));
-      await refresh(true);
+      await refresh();
     } catch (e) {
       console.error("[Apricot][scenario] клик не удался:", e);
       setError(String(e));
@@ -213,7 +207,7 @@ export const MeituMacroPanel: React.FC = () => {
     try {
       console.log("[Apricot][scenario] запуск макроса:", macro.steps.length, "шагов");
       await replayMeituMacro(macro.steps, macro.width, macro.height);
-      await refresh(true);
+      await refresh();
     } catch (e) {
       console.error("[Apricot][scenario] макрос не выполнился:", e);
       setError(String(e));
@@ -350,12 +344,15 @@ export const MeituMacroPanel: React.FC = () => {
               src={src}
               points={macro.steps}
               disabled={busy}
-              loading={refreshing}
+              loading={busy}
               onPoint={(x, y) => void click(x, y)}
             />
           ) : (
-            <div className="flex aspect-video items-center justify-center rounded-lg bg-black/30 text-xs text-white/40">
-              Здесь появится Meitu
+            <div className="relative flex aspect-video items-center justify-center overflow-hidden rounded-lg bg-black/30 text-xs text-white/40">
+              {busy && <StudioLoadingGradient />}
+              <span className={busy ? "blur-sm" : ""}>
+                {busy ? "Запуск Meitu…" : "Здесь появится Meitu"}
+              </span>
             </div>
           )}
           <div className="grid grid-cols-2 gap-2">
@@ -363,7 +360,7 @@ export const MeituMacroPanel: React.FC = () => {
               label="Обновить превью"
               variant="secondary"
               disabled={!started || busy}
-              onClick={() => void refresh(true).catch((e) => setError(String(e)))}
+              onClick={() => void refresh().catch((e) => setError(String(e)))}
             />
             {started && (
               <StudioButton
