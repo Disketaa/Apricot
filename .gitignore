@@ -1,0 +1,29 @@
+# Node / Frontend
+node_modules/
+dist/
+.vite/
+*.tsbuildinfo
+
+# Rust / Tauri
+src-tauri/target/
+*.pdb
+*.exe
+*.msi
+*.nsis
+WixTools/
+
+# Local utilities & test media
+platform-tools/
+wsa/
+*.apk
+*.7z
+test_photos/
+cache/
+thumbnails/
+
+# OS & IDE
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+.env*
