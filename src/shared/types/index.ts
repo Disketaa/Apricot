@@ -1,0 +1,42 @@
+export type ViewMode = "after" | "before" | "split";
+
+export interface PhotoItem {
+  id: string;
+  name: string;
+  path: string;
+  thumbnailPath?: string;
+  width: number;
+  height: number;
+}
+
+export interface AdjustmentRecipe {
+  photoId: string;
+  version: number;
+  modules: Record<string, Record<string, number | boolean | string>>;
+}
+
+export type ToolControlSchema =
+  | {
+      type: "slider";
+      key: string;
+      label: string;
+      min: number;
+      max: number;
+      step: number;
+      defaultValue: number;
+      unit?: string;
+    }
+  | {
+      type: "toggle";
+      key: string;
+      label: string;
+      defaultValue: boolean;
+    };
+
+export interface ToolModule {
+  id: string;
+  name: string;
+  iconName: string;
+  controls: ToolControlSchema[];
+  defaultValues: Record<string, number | boolean | string>;
+}

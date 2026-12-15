@@ -1,0 +1,62 @@
+import React from "react";
+
+interface StudioSliderProps {
+  label: string;
+  value: number;
+  min: number;
+  max: number;
+  step?: number;
+  defaultValue?: number;
+  unit?: string;
+  onChange: (value: number) => void;
+}
+
+export const StudioSlider: React.FC<StudioSliderProps> = ({
+  label,
+  value,
+  min,
+  max,
+  step = 1,
+  defaultValue = 0,
+  unit = "",
+  onChange,
+}) => {
+  const percentage = Math.max(0, Math.min(100, ((value - min) / (max - min)) * 100));
+
+  const handleDoubleClick = () => {
+    onChange(defaultValue);
+  };
+
+  return (
+    <div className="flex flex-col gap-1.5 py-1" onDoubleClick={handleDoubleClick}>
+      <div className="flex items-center justify-between text-[12px] leading-4">
+        <span className="text-white/80 font-medium">{label}</span>
+        <span className="tabular-nums text-white/60">
+          {value}
+          {unit}
+        </span>
+      </div>
+      <div className="relative flex h-4 items-center">
+        <div className="h-[3px] w-full rounded-full bg-white/15 overflow-hidden">
+          <div
+            className="h-full bg-[#0A84FF]"
+            style={{ width: `${percentage}%` }}
+          />
+        </div>
+        <input
+          type="range"
+          min={min}
+          max={max}
+          step={step}
+          value={value}
+          onChange={(e) => onChange(Number(e.target.value))}
+          className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+        />
+        <div
+          className="pointer-events-none absolute h-3.5 w-3.5 -translate-x-1/2 rounded-full bg-white shadow-sm"
+          style={{ left: `${percentage}%` }}
+        />
+      </div>
+    </div>
+  );
+};
