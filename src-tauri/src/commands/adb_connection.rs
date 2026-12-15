@@ -256,9 +256,11 @@ pub(crate) fn budget_remaining(deadline: Instant) -> Duration {
     deadline.saturating_duration_since(Instant::now())
 }
 
-// Leaves room for process cleanup and log writes inside the shared budget.
+// Caps one command at COMMAND_TIMEOUT_SECS and leaves room for cleanup.
 fn command_budget(remaining: Duration) -> Duration {
-    remaining.saturating_sub(Duration::from_millis(100))
+    remaining
+        .saturating_sub(Duration::from_millis(100))
+        .min(Duration::from_secs(COMMAND_TIMEOUT_SECS))
 }
 
 pub(crate) fn state_rank(state: AdbConnectionState) -> u8 {
@@ -404,18 +406,35 @@ fn launch_wsa_once() {
 }
 
 pub(crate) fn wsa_running() -> bool {
+    wsa_running_with_deadline(None)
+}
+
+fn wsa_running_with_deadline(deadline: Option<Instant>) -> bool {
+    let timeout = match deadline {
+        Some(deadline) => command_budget(budget_remaining(deadline)),
+        None => Duration::from_secs(COMMAND_TIMEOUT_SECS),
+    };
+    if timeout.is_zero() {
+        log_connection("ADB", "wsa_running skipped: budget exhausted");
+        return false;
+    }
     use std::os::windows::process::CommandExt;
     let mut cmd = Command::new("tasklist");
     cmd.args(["/FI", "IMAGENAME eq WsaClient.exe", "/NH"])
         .creation_flags(CREATE_NO_WINDOW);
-    let result = run_command(&mut cmd, Duration::from_secs(COMMAND_TIMEOUT_SECS));
+    let result = run_command(&mut cmd, timeout);
     result.stdout.to_lowercase().contains("wsaclient.exe")
 }
 
-fn stop_settings_after_launch(adb: &Path) {
+fn stop_settings_after_launch(adb: &Path, deadline: Instant) {
+    let remaining = command_budget(budget_remaining(deadline));
+    if remaining.is_zero() {
+        log_connection("ADB", "settings force-stop skipped: budget exhausted");
+        return;
+    }
     let mut cmd = adb_cmd(adb);
     cmd.args(["shell", "am", "force-stop", "com.android.settings"]);
-    let result = run_command(&mut cmd, Duration::from_secs(COMMAND_TIMEOUT_SECS));
+    let result = run_command(&mut cmd, remaining);
     log_connection(
         "ADB",
         &format!(
@@ -426,9 +445,18 @@ fn stop_settings_after_launch(adb: &Path) {
 }
 
 // Preserves the existing Meitu network policy; applied once per app run.
-fn ensure_airplane_mode(adb: &Path) {
+fn ensure_airplane_mode(adb: &Path, deadline: Option<Instant>) -> bool {
     if AIRPLANE_MODE_APPLIED.load(Ordering::Relaxed) {
-        return;
+        log_connection("ADB", "airplane mode already applied");
+        return true;
+    }
+    let remaining = match deadline {
+        Some(deadline) => command_budget(budget_remaining(deadline)),
+        None => Duration::from_secs(COMMAND_TIMEOUT_SECS),
+    };
+    if remaining.is_zero() {
+        log_connection("ADB", "airplane mode skipped: budget exhausted");
+        return false;
     }
     let script = "cmd connectivity airplane-mode enable; \
         UID=$(dumpsys package com.mt.mtxx.mtxx | grep userId= | sed -n '1{s/.*userId=\\([0-9]*\\).*/\\1/;p;}'); \
@@ -437,31 +465,39 @@ fn ensure_airplane_mode(adb: &Path) {
         fi";
     let mut cmd = adb_cmd(adb);
     cmd.args(["shell", script]);
-    let result = run_command(&mut cmd, Duration::from_secs(COMMAND_TIMEOUT_SECS));
+    let result = run_command(&mut cmd, remaining);
+    let applied = result.success;
     log_connection(
         "ADB",
         &format!(
-            "airplane mode exit_code={:?} duration_ms={}",
+            "airplane mode exit_code={:?} duration_ms={} applied={applied}",
             result.exit_code, result.duration_ms
         ),
     );
-    if result.success {
+    if applied {
         AIRPLANE_MODE_APPLIED.store(true, Ordering::Relaxed);
     }
+    applied
 }
 
-fn connected(adb: &Path, launched: bool, attempt: u32, start: Instant) -> Result<(), String> {
+fn connected(
+    adb: &Path,
+    launched: bool,
+    attempt: u32,
+    start: Instant,
+    deadline: Instant,
+) -> Result<(), String> {
+    let applied = ensure_airplane_mode(adb, Some(deadline));
+    if launched {
+        stop_settings_after_launch(adb, deadline);
+    }
     log_connection(
         "ADB",
         &format!(
-            "connection established attempt={attempt} elapsed_ms={} target={ADB_TARGET}",
+            "connection established attempt={attempt} elapsed_ms={} target={ADB_TARGET} airplane_mode_applied={applied}",
             start.elapsed().as_millis()
         ),
     );
-    ensure_airplane_mode(adb);
-    if launched {
-        stop_settings_after_launch(adb);
-    }
     Ok(())
 }
 
@@ -539,7 +575,7 @@ pub fn ensure_adb_connected(adb: &Path) -> Result<(), String> {
         }
         log_probe("initial-get-state", attempt, start, state, &state_result);
         if state == AdbConnectionState::Ready {
-            return connected(adb, launched, attempt, start);
+            return connected(adb, launched, attempt, start, deadline);
         }
 
         // Step 4: connect to the single allowed target.
@@ -584,9 +620,11 @@ pub fn ensure_adb_connected(adb: &Path) -> Result<(), String> {
         match decide(
             after_state == AdbConnectionState::Ready,
             launched,
-            budget_remaining(deadline),
+            command_budget(budget_remaining(deadline)),
         ) {
-            ConnectionDecision::Success => return connected(adb, launched, attempt, start),
+            ConnectionDecision::Success => {
+                return connected(adb, launched, attempt, start, deadline);
+            }
             ConnectionDecision::Fail => break,
             ConnectionDecision::LaunchWsa => {
                 launch_wsa_once();
@@ -595,7 +633,7 @@ pub fn ensure_adb_connected(adb: &Path) -> Result<(), String> {
                     "ADB",
                     &format!(
                         "wsa_running={} attempt={attempt} elapsed_ms={}",
-                        wsa_running(),
+                        wsa_running_with_deadline(Some(deadline)),
                         start.elapsed().as_millis()
                     ),
                 );
@@ -727,6 +765,27 @@ mod tests {
             state_rank(AdbConnectionState::Ready)
                 > state_rank(AdbConnectionState::ConnectionRefused)
         );
+    }
+
+    #[test]
+    fn command_budget_caps_at_command_timeout() {
+        assert_eq!(
+            command_budget(Duration::from_secs(45)),
+            Duration::from_secs(COMMAND_TIMEOUT_SECS)
+        );
+    }
+
+    #[test]
+    fn command_budget_uses_remaining_minus_guard() {
+        assert_eq!(
+            command_budget(Duration::from_secs(3)),
+            Duration::from_millis(2900)
+        );
+    }
+
+    #[test]
+    fn command_budget_zero_when_remaining_too_small() {
+        assert_eq!(command_budget(Duration::from_millis(50)), Duration::ZERO);
     }
 
     #[test]
