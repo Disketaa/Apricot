@@ -570,7 +570,7 @@ fn save_meitu_photo_internal(
     frame: [i32; 4],
     logs: &mut Vec<String>,
 ) -> Result<Option<String>, String> {
-    let find_cmd = "find /sdcard/DCIM /sdcard/Pictures /sdcard/MTXX -maxdepth 3 -type f 2>/dev/null | grep -v '/Apricot/' | xargs -r ls -t 2>/dev/null | head -n 1";
+    let find_cmd = "find /sdcard/DCIM /sdcard/Pictures /sdcard/MTXX -maxdepth 3 -type f -not -name '.*' 2>/dev/null | grep -v '/Apricot/' | xargs -r ls -t 2>/dev/null | head -n 1";
     let before_out = adb_cmd(adb).args(["shell", find_cmd]).output().ok();
     let before_file = before_out
         .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
