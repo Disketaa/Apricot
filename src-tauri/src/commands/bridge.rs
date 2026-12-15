@@ -1013,6 +1013,30 @@ pub async fn open_photo_in_meitu(
                     win32_window::MEITU_EDITOR_HEIGHT
                 )
             })?;
+            // Final dialog sweep: the unsaved-changes dialog surface can lag
+            // the geometry checks, so re-inspect after stabilization and
+            // dismiss with Back if it appeared in the meantime.
+            for _ in 0..4 {
+                let sweep_timeout =
+                    std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS);
+                match inspect_calibration_window(&adb, sweep_timeout) {
+                    Ok(state) if state.unknown_dialog.is_some() => {
+                        let dialog = state.unknown_dialog.as_deref().unwrap_or("?");
+                        diag(&format!(
+                            "диалог поверх редактора Meitu после стабилизации, нажимаем Back: {dialog}"
+                        ));
+                        let mut back = adb_cmd(&adb);
+                        back.args(["shell", "input", "keyevent", "4"]);
+                        let _ = run_command(&mut back, sweep_timeout);
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                    }
+                    Ok(_) => break,
+                    Err(e) => {
+                        diag(&format!("финальная проверка окна Meitu недоступна: {e}"));
+                        break;
+                    }
+                }
+            }
             diag(&format!(
                 "этап (calibration): requested_window={}x{}, android_frame={frame:?}, android_size={}x{}, готово",
                 win32_window::MEITU_WINDOW_WIDTH,
