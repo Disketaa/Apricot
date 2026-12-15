@@ -249,10 +249,14 @@ fn ensure_meitu_running(adb: &Path, small: bool) -> Result<bool, String> {
         if check.as_ref().is_ok_and(|o| {
             o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty()
         }) {
-            std::thread::sleep(std::time::Duration::from_millis(800));
-            let _ = adb_cmd(adb)
-                .args(["shell", "input", "keyevent", "4"])
-                .status();
+            // Legacy presses Back to leave the splash; calibration must keep
+            // the predictable initial editor state untouched.
+            if !small {
+                std::thread::sleep(std::time::Duration::from_millis(800));
+                let _ = adb_cmd(adb)
+                    .args(["shell", "input", "keyevent", "4"])
+                    .status();
+            }
             return Ok(true);
         }
     }
@@ -505,11 +509,18 @@ fn inspect_meitu_windows(adb: &Path) -> Result<([i32; 4], Option<[i32; 4]>), Str
     parse_meitu_windows(&String::from_utf8_lossy(&windows.stdout))
 }
 
-// Bounded variant for the calibration path: one dumpsys call cannot hang forever.
-fn inspect_meitu_windows_bounded(
+// One bounded dumpsys snapshot for calibration: editor visibility/surface,
+// its frame, and any other visible Meitu window (unknown dialog).
+struct CalibrationWindowState {
+    editor_frame: Option<[i32; 4]>,
+    editor_surface: bool,
+    unknown_dialog: Option<String>,
+}
+
+fn inspect_calibration_window(
     adb: &Path,
     timeout: std::time::Duration,
-) -> Result<([i32; 4], Option<[i32; 4]>), String> {
+) -> Result<CalibrationWindowState, String> {
     let mut cmd = adb_cmd(adb);
     cmd.args(["shell", "dumpsys", "window", "windows"]);
     let result = run_command(&mut cmd, timeout);
@@ -519,7 +530,43 @@ fn inspect_meitu_windows_bounded(
             describe_result(&result)
         ));
     }
-    parse_meitu_windows(&result.stdout)
+    let mut candidates: Vec<([i32; 4], bool)> = Vec::new();
+    let mut unknown_dialog: Option<String> = None;
+    for section in result.stdout.split("Window #") {
+        let mut lines = section.lines();
+        let Some(first) = lines.next() else { continue };
+        if !first.contains("com.mt.mtxx.mtxx/") {
+            continue;
+        }
+        let visible = section.contains("mViewVisibility=0x0");
+        if !visible {
+            continue;
+        }
+        let surface = section.contains("mHasSurface=true");
+        if first.contains("com.meitu.mtxx.img.IMGMainActivity") {
+            if let Some(frame) = parse_window_frame(section) {
+                candidates.push((frame, surface));
+            }
+        } else if surface && unknown_dialog.is_none() {
+            unknown_dialog = Some(first.trim().to_string());
+        }
+    }
+    candidates.sort_by_key(|(f, _)| (f[2] - f[0]) as i64 * (f[3] - f[1]) as i64);
+    let (editor_frame, editor_surface) = candidates
+        .last()
+        .map(|(f, s)| (Some(*f), *s))
+        .unwrap_or((None, false));
+    if candidates.len() > 1
+        && candidates[candidates.len() - 2].1
+        && unknown_dialog.is_none()
+    {
+        unknown_dialog = Some("дополнительное окно IMGMainActivity".to_string());
+    }
+    Ok(CalibrationWindowState {
+        editor_frame,
+        editor_surface,
+        unknown_dialog,
+    })
 }
 
 fn parse_meitu_windows(dump: &str) -> Result<([i32; 4], Option<[i32; 4]>), String> {
@@ -556,25 +603,6 @@ fn parse_meitu_windows(dump: &str) -> Result<([i32; 4], Option<[i32; 4]>), Strin
 fn get_meitu_frame(adb: &Path) -> Result<[i32; 4], String> {
     let (main, _) = inspect_meitu_windows(adb)?;
     Ok(main)
-}
-
-fn get_meitu_frame_bounded(
-    adb: &Path,
-    timeout: std::time::Duration,
-) -> Result<[i32; 4], String> {
-    let (main, _) = inspect_meitu_windows_bounded(adb, timeout)?;
-    Ok(main)
-}
-
-// Bounded variant for the calibration path; taps the same "Отмена" point as legacy.
-fn dismiss_unsaved_dialog_bounded(adb: &Path, timeout: std::time::Duration) -> bool {
-    if let Ok((_, Some(dialog))) = inspect_meitu_windows_bounded(adb, timeout)
-        && adb_tap_rel(adb, dialog, 0.28, 0.80).is_ok()
-    {
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        return true;
-    }
-    false
 }
 
 fn dismiss_unsaved_dialog_if_present(adb: &Path) -> bool {
@@ -889,49 +917,73 @@ pub async fn open_photo_in_meitu(
         if small { win32_window::ensure_meitu_small(); } else { win32_window::ensure_meitu_maximized(); }
 
         if small {
+            // One dumpsys per iteration; overall 10 s deadline including ADB
+            // time; each dumpsys capped at 5 s and at the remaining budget.
             // Require two consecutive identical rects of the exact editor
-            // size (250 ms apart) so stale/transient bounds can't slip into
-            // calibration. Absolute position is intentionally not fixed.
-            let dump_timeout = std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS);
+            // size (250 ms apart). Absolute position is intentionally not fixed.
+            let deadline =
+                std::time::Instant::now() + std::time::Duration::from_secs(10);
             let mut previous: Option<[i32; 4]> = None;
             let mut stable_frame = None;
             let mut last_actual: Option<(i32, i32)> = None;
-            for _ in 0..24 {
+            while std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(250));
-                // WSA may (re)create the editor window at a default landscape
-                // size after the EDIT intent; re-apply the target size until
-                // the Android frame actually conforms.
-                #[cfg(target_os = "windows")]
-                win32_window::ensure_meitu_small();
-                if dismiss_unsaved_dialog_bounded(&adb, dump_timeout) {
-                    diag("этап (calibration): диалог несохранённых фото закрыт");
-                    continue;
+                let remaining = deadline.saturating_duration_since(std::time::Instant::now());
+                if remaining.is_zero() {
+                    break;
                 }
-                match get_meitu_frame_bounded(&adb, dump_timeout) {
-                    Ok(f)
-                        if f[2] - f[0] == win32_window::MEITU_EDITOR_WIDTH
-                            && f[3] - f[1] == win32_window::MEITU_EDITOR_HEIGHT =>
-                    {
-                        last_actual = Some((
-                            win32_window::MEITU_EDITOR_WIDTH,
-                            win32_window::MEITU_EDITOR_HEIGHT,
-                        ));
-                        if previous == Some(f) {
-                            stable_frame = Some(f);
-                            break;
+                let dump_timeout = remaining
+                    .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
+                match inspect_calibration_window(&adb, dump_timeout) {
+                    Ok(state) => {
+                        if let (Some(_), Some(dialog)) =
+                            (state.editor_frame, &state.unknown_dialog)
+                        {
+                            diag(&format!(
+                                "ОШИБКА: неизвестный диалог поверх редактора Meitu: {dialog}"
+                            ));
+                            return Err(format!(
+                                "Неожиданный диалог поверх редактора Meitu: {dialog}. Автоматическое закрытие появится в фазе 5."
+                            ));
                         }
-                        previous = Some(f);
-                    }
-                    Ok(f) => {
-                        last_actual = Some((f[2] - f[0], f[3] - f[1]));
-                        diag(&format!(
-                            "ОШИБКА: размер Android-области Meitu: ожидался {}x{}, фактический {}x{}, frame={f:?}",
-                            win32_window::MEITU_EDITOR_WIDTH,
-                            win32_window::MEITU_EDITOR_HEIGHT,
-                            f[2] - f[0],
-                            f[3] - f[1]
-                        ));
-                        previous = None;
+                        match state.editor_frame {
+                            Some(f)
+                                if state.editor_surface
+                                    && f[2] - f[0] == win32_window::MEITU_EDITOR_WIDTH
+                                    && f[3] - f[1] == win32_window::MEITU_EDITOR_HEIGHT =>
+                            {
+                                last_actual = Some((
+                                    win32_window::MEITU_EDITOR_WIDTH,
+                                    win32_window::MEITU_EDITOR_HEIGHT,
+                                ));
+                                if previous == Some(f) {
+                                    stable_frame = Some(f);
+                                    break;
+                                }
+                                previous = Some(f);
+                            }
+                            Some(f) => {
+                                last_actual = Some((f[2] - f[0], f[3] - f[1]));
+                                diag(&format!(
+                                    "ОШИБКА: размер Android-области Meitu: ожидался {}x{}, фактический {}x{}, surface={}, frame={f:?}",
+                                    win32_window::MEITU_EDITOR_WIDTH,
+                                    win32_window::MEITU_EDITOR_HEIGHT,
+                                    f[2] - f[0],
+                                    f[3] - f[1],
+                                    state.editor_surface
+                                ));
+                                // WSA may (re)create the editor window at a
+                                // default landscape size; re-apply the target
+                                // size only on geometry mismatch.
+                                #[cfg(target_os = "windows")]
+                                win32_window::ensure_meitu_small();
+                                previous = None;
+                            }
+                            None => {
+                                diag("редактор Meitu ещё не видим");
+                                previous = None;
+                            }
+                        }
                     }
                     Err(e) => {
                         diag(&format!("граница окна Meitu недоступна: {e}"));
@@ -945,12 +997,12 @@ pub async fn open_photo_in_meitu(
                     None => "неизвестен".to_string(),
                 };
                 diag(&format!(
-                    "ОШИБКА: стабильная геометрия окна Meitu не получена за 6 с: ожидался {}x{}, последний фактический размер {actual}",
+                    "ОШИБКА: стабильная геометрия окна Meitu не получена за 10 с: ожидался {}x{}, последний фактический размер {actual}",
                     win32_window::MEITU_EDITOR_WIDTH,
                     win32_window::MEITU_EDITOR_HEIGHT
                 ));
                 format!(
-                    "Не удалось получить стабильную геометрию окна Meitu {}x{} за 6 с (фактический размер: {actual})",
+                    "Не удалось получить стабильную геометрию окна Meitu {}x{} за 10 с (фактический размер: {actual})",
                     win32_window::MEITU_EDITOR_WIDTH,
                     win32_window::MEITU_EDITOR_HEIGHT
                 )
