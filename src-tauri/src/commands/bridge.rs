@@ -626,6 +626,9 @@ fn save_meitu_photo_internal(
     if pull.status.success() {
         let local_str = local_path.to_string_lossy().to_string();
         logs.push(format!("Сохранено: {local_str}"));
+        let _ = adb_cmd(adb)
+            .args(["shell", "input", "keyevent", "4"])
+            .status();
         Ok(Some(local_str))
     } else {
         logs.push(format!(
@@ -640,6 +643,11 @@ fn save_meitu_photo_internal(
 pub async fn open_photo_in_meitu(
     app: tauri::AppHandle,
     path: String,
+    face: i32,
+    looks: i32,
+    concealer: i32,
+    texture: i32,
+    filter: i32,
 ) -> Result<MeituProcessResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut logs = Vec::new();
@@ -823,11 +831,11 @@ pub async fn open_photo_in_meitu(
                         &adb,
                         frame,
                         AutoValues {
-                            face: 100,
-                            looks: 50,
-                            concealer: 100,
-                            texture: 100,
-                            filter: 50,
+                            face,
+                            looks,
+                            concealer,
+                            texture,
+                            filter,
                         },
                         &mut logs,
                     )?;

@@ -9,6 +9,7 @@ interface EditorState {
   activeToolId: string;
   viewMode: ViewMode;
   logs: string[];
+  selectedPresetId: string | null;
   isProcessing: boolean;
   progress: MeituProgress | null;
   setPhotos: (photos: PhotoItem[]) => void;
@@ -17,6 +18,7 @@ interface EditorState {
   setActiveToolId: (id: string) => void;
   setViewMode: (mode: ViewMode) => void;
   addLog: (message: string) => void;
+  setSelectedPresetId: (id: string | null) => void;
   setProcessing: (isProcessing: boolean, progress?: MeituProgress | null) => void;
   setProgress: (progress: MeituProgress | null) => void;
   updateRecipeValue: (
@@ -34,6 +36,7 @@ export const useEditorStore = create<EditorState>((set) => ({
   activeToolId: "meitu",
   viewMode: "after",
   logs: [],
+  selectedPresetId: "standard",
   isProcessing: false,
   progress: null,
   setPhotos: (photos) =>
@@ -57,6 +60,7 @@ export const useEditorStore = create<EditorState>((set) => ({
         logs: [...state.logs.slice(-49), `[${time}] ${message}`],
       };
     }),
+  setSelectedPresetId: (selectedPresetId) => set({ selectedPresetId }),
   setProcessing: (isProcessing, progress = null) => set({ isProcessing, progress }),
   setProgress: (progress) => set({ progress }),
   updateRecipeValue: (photoId, moduleId, key, value) =>

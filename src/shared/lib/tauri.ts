@@ -29,8 +29,11 @@ export async function pickPhoto(): Promise<PhotoItem | null> {
   return invoke<PhotoItem | null>("pick_photo");
 }
 
-export async function openPhotoInMeitu(path: string): Promise<MeituProcessResult> {
-  return invoke<MeituProcessResult>("open_photo_in_meitu", { path });
+export async function openPhotoInMeitu(
+  path: string,
+  params: MeituAutoParams
+): Promise<MeituProcessResult> {
+  return invoke<MeituProcessResult>("open_photo_in_meitu", { path, ...params });
 }
 
 export async function applyMeituAuto(params: MeituAutoParams): Promise<MeituProcessResult> {

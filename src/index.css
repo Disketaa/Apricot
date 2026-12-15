@@ -34,3 +34,30 @@
 .tabular-nums {
   font-variant-numeric: tabular-nums;
 }
+
+@keyframes blur-breathe {
+  0%,
+  100% {
+    filter: blur(12px) brightness(0.72);
+  }
+  50% {
+    filter: blur(20px) brightness(0.88);
+  }
+}
+
+@keyframes shimmer-pingpong {
+  0% {
+    transform: translateX(-60%);
+  }
+  100% {
+    transform: translateX(60%);
+  }
+}
+
+.animate-blur-breathe {
+  animation: blur-breathe 2.4s ease-in-out infinite;
+}
+
+.animate-shimmer-pingpong {
+  animation: shimmer-pingpong 1.8s ease-in-out infinite alternate;
+}

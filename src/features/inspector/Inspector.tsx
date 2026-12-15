@@ -1,9 +1,16 @@
-import { meituModule } from "@features/meitu/meituModule";
-import { applyMeituAuto } from "@shared/lib/tauri";
+import { MEITU_PRESETS, meituModule, type MeituPreset } from "@features/meitu/meituModule";
+import { applyMeituAuto, openPhotoInMeitu } from "@shared/lib/tauri";
 import { StudioButton, StudioSection, StudioSlider, StudioToggle } from "@shared/ui";
+import { Feather, Sparkles, Sun } from "lucide-react";
 import React, { useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
+
+const PRESET_ICONS = {
+  Feather,
+  Sparkles,
+  Sun,
+} as const;
 
 export const Inspector: React.FC = () => {
   const [values, setValues] = useState<Record<string, number | boolean | string>>(
@@ -11,13 +18,43 @@ export const Inspector: React.FC = () => {
   );
   const logs = useEditorStore((state) => state.logs);
   const addLog = useEditorStore((state) => state.addLog);
+  const photos = useEditorStore((state) => state.photos);
   const activePhotoId = useEditorStore((state) => state.activePhotoId);
+  const selectedPresetId = useEditorStore((state) => state.selectedPresetId);
+  const setSelectedPresetId = useEditorStore((state) => state.setSelectedPresetId);
   const isProcessing = useEditorStore((state) => state.isProcessing);
   const setProcessing = useEditorStore((state) => state.setProcessing);
   const setProcessedPath = useEditorStore((state) => state.setProcessedPath);
 
+  const activePhoto = photos.find((p) => p.id === activePhotoId) ?? null;
+
   const updateValue = (key: string, value: number | boolean | string) => {
     setValues((prev) => ({ ...prev, [key]: value }));
+  };
+
+  const handleSelectPreset = async (preset: MeituPreset) => {
+    setSelectedPresetId(preset.id);
+    setValues(preset.values);
+    addLog(`Выбран пресет: ${preset.label}`);
+
+    if (!activePhoto || isProcessing) return;
+
+    setProcessing(true, {
+      stage: `Пресет «${preset.label}»...`,
+      percent: 10,
+      etaSeconds: 18,
+    });
+    try {
+      const res = await openPhotoInMeitu(activePhoto.path, preset.values);
+      res.logs.forEach((step) => addLog(step));
+      if (res.processedPath) {
+        setProcessedPath(activePhoto.id, res.processedPath);
+      }
+    } catch (err) {
+      addLog(`Ошибка пресета: ${err instanceof Error ? err.message : String(err)}`);
+    } finally {
+      setProcessing(false);
+    }
   };
 
   const applyValues = async (target: Record<string, number | boolean | string>, label: string) => {
@@ -50,8 +87,25 @@ export const Inspector: React.FC = () => {
   };
 
   return (
-    <aside className="flex h-full w-[280px] shrink-0 flex-col overflow-y-auto border-l border-white/[0.08] bg-[#1C1C1E]/85 backdrop-blur-xl">
-      <StudioSection title={meituModule.name}>
+    <aside className="flex h-full w-[280px] shrink-0 flex-col overflow-y-auto border-l border-white/[0.12] bg-[#1C1C1E]/45 backdrop-blur-2xl backdrop-saturate-180">
+      <StudioSection title="Пресеты">
+        <div className="grid grid-cols-3 gap-2">
+          {MEITU_PRESETS.map((preset) => (
+            <StudioButton
+              key={preset.id}
+              label={preset.label}
+              icon={PRESET_ICONS[preset.iconName]}
+              tile
+              variant="secondary"
+              active={selectedPresetId === preset.id}
+              disabled={isProcessing}
+              onClick={() => handleSelectPreset(preset)}
+            />
+          ))}
+        </div>
+      </StudioSection>
+
+      <StudioSection title={meituModule.name} defaultOpen={false}>
         {meituModule.controls.map((control) => {
           if (control.type === "slider") {
             return (
@@ -94,7 +148,7 @@ export const Inspector: React.FC = () => {
         </div>
       </StudioSection>
 
-      <StudioSection title="Отладочный лог" defaultOpen={true}>
+      <StudioSection title="Отладочный лог" defaultOpen={false}>
         <div className="flex max-h-60 cursor-text select-text flex-col gap-1 overflow-y-auto rounded-[6px] bg-[#111113] p-2 text-[11px] leading-4 text-white/70 tabular-nums">
           {logs.length === 0 ? (
             <span className="text-white/35">Ожидание действий...</span>
