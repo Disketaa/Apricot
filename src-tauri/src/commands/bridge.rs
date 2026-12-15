@@ -1,9 +1,11 @@
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use tauri::Emitter;
 
-const ADB_TARGET: &str = "127.0.0.1:58526";
-const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+use crate::commands::adb_connection::{
+    ADB_TARGET, CREATE_NO_WINDOW, adb_cmd, adb_connect_probe, adb_path, describe_result,
+    ensure_adb_connected, is_adb_device_ready, wsa_running,
+};
 
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -31,47 +33,9 @@ fn emit_progress(app: &tauri::AppHandle, stage: &str, percent: u8, eta_seconds: 
     );
 }
 
-fn adb_path() -> Result<PathBuf, String> {
-    Ok(Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .ok_or("Project directory not found")?
-        .join("platform-tools")
-        .join("adb.exe"))
-}
-
-fn adb_cmd(adb: &Path) -> std::process::Command {
-    use std::os::windows::process::CommandExt;
-    let mut cmd = std::process::Command::new(adb);
-    cmd.creation_flags(CREATE_NO_WINDOW)
-        .args(["-s", ADB_TARGET]);
-    cmd
-}
-
-// Raw adb without `-s`, used for `connect` before the device is available.
-fn adb_raw(adb: &Path) -> std::process::Command {
-    use std::os::windows::process::CommandExt;
-    let mut cmd = std::process::Command::new(adb);
-    cmd.creation_flags(CREATE_NO_WINDOW);
-    cmd
-}
-
 /// Diagnostics written to the terminal running `cargo run` / the dev app.
 fn diag(message: &str) {
     eprintln!("[Apricot][bridge] {message}");
-}
-
-/// Whether the WSA process is alive (even if its ADB bridge stopped listening).
-fn wsa_running() -> bool {
-    use std::os::windows::process::CommandExt;
-    std::process::Command::new("tasklist")
-        .args(["/FI", "IMAGENAME eq WsaClient.exe", "/NH"])
-        .creation_flags(CREATE_NO_WINDOW)
-        .output()
-        .is_ok_and(|out| {
-            String::from_utf8_lossy(&out.stdout)
-                .to_lowercase()
-                .contains("wsaclient.exe")
-        })
 }
 
 #[cfg(target_os = "windows")]
@@ -173,107 +137,6 @@ mod win32_window {
     }
 }
 
-static AIRPLANE_MODE_APPLIED: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-static ADB_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
-fn ensure_airplane_mode(adb: &Path) {
-    use std::sync::atomic::Ordering;
-    if AIRPLANE_MODE_APPLIED.load(Ordering::Relaxed) {
-        return;
-    }
-    let script = "cmd connectivity airplane-mode enable; \
-        UID=$(dumpsys package com.mt.mtxx.mtxx | grep userId= | sed -n '1{s/.*userId=\\([0-9]*\\).*/\\1/;p;}'); \
-        if [ -n \"$UID\" ]; then \
-          su -c \"iptables -C OUTPUT -m owner --uid-owner $UID -j REJECT 2>/dev/null || iptables -I OUTPUT 1 -m owner --uid-owner $UID -j REJECT\"; \
-        fi";
-    let ok = adb_cmd(adb)
-        .args(["shell", script])
-        .status()
-        .is_ok_and(|s| s.success());
-    if ok {
-        AIRPLANE_MODE_APPLIED.store(true, Ordering::Relaxed);
-    }
-}
-
-fn is_adb_device_ready(adb: &Path) -> bool {
-    adb_cmd(adb)
-        .args(["get-state"])
-        .output()
-        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "device")
-}
-
-fn ensure_adb_connected(adb: &Path) -> Result<(), String> {
-    let _guard = ADB_INIT_LOCK.lock().map_err(|_| "ADB lock poisoned")?;
-
-    if is_adb_device_ready(adb) {
-        diag(&format!("ADB уже подключён ({ADB_TARGET})"));
-        ensure_airplane_mode(adb);
-        return Ok(());
-    }
-
-    diag(&format!(
-        "ADB не готов, пробую connect {ADB_TARGET}; WSA: {}",
-        wsa_running()
-    ));
-    let first = adb_raw(adb).args(["connect", ADB_TARGET]).output();
-    diag(&format!(
-        "connect #1: {:?}",
-        first.as_ref().map(|out| format!(
-            "exit={:?} stdout={:?} stderr={:?}",
-            out.status.code(),
-            String::from_utf8_lossy(&out.stdout).trim(),
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
-    ));
-    if is_adb_device_ready(adb) {
-        diag("connect #1 успешен");
-        ensure_airplane_mode(adb);
-        return Ok(());
-    }
-
-    let client = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .ok_or("Project directory not found")?
-        .join("wsa")
-        .join("WsaClient")
-        .join("WsaClient.exe");
-    diag(&format!("Запуск WSA через {:?}", client));
-    use std::os::windows::process::CommandExt;
-    let launch = std::process::Command::new(client)
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["/launch", "wsa://com.android.settings"])
-        .spawn();
-    diag(&format!(
-        "WsaClient spawn: {:?}",
-        launch.as_ref().map(|c| c.id())
-    ));
-
-    for attempt in 1..=25 {
-        std::thread::sleep(std::time::Duration::from_secs(1));
-        let out = adb_raw(adb).args(["connect", ADB_TARGET]).output();
-        let ready = is_adb_device_ready(adb);
-        diag(&format!(
-            "connect #{}/25: ready={} {:?}",
-            attempt + 1,
-            ready,
-            out.as_ref()
-                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        ));
-        if ready {
-            ensure_airplane_mode(adb);
-            let _ = adb_cmd(adb)
-                .args(["shell", "am", "force-stop", "com.android.settings"])
-                .status();
-            diag("ADB подключён после ожидания WSA");
-            return Ok(());
-        }
-    }
-
-    let message = format!("Не удалось запустить WSA и подключиться к ADB ({ADB_TARGET})");
-    diag(&format!("ОШИБКА: {message}; WSA запущен={}", wsa_running()));
-    Err(message)
-}
 
 #[tauri::command]
 pub async fn stop_meitu() -> Result<(), String> {
@@ -368,7 +231,6 @@ pub async fn ensure_meitu_launched() -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let adb = adb_path()?;
         ensure_adb_connected(&adb)?;
-        ensure_airplane_mode(&adb);
         let launched = ensure_meitu_running(&adb, false)?;
         #[cfg(target_os = "windows")]
         win32_window::ensure_meitu_maximized();
@@ -395,19 +257,7 @@ pub fn check_bridge_status() -> Result<BridgeStatus, String> {
     let adb_connect_error = if adb_ready {
         String::new()
     } else {
-        adb_raw(&adb)
-            .args(["connect", ADB_TARGET])
-            .output()
-            .map(|out| {
-                format!(
-                    "{}{}",
-                    String::from_utf8_lossy(&out.stdout),
-                    String::from_utf8_lossy(&out.stderr)
-                )
-                .trim()
-                .to_string()
-            })
-            .unwrap_or_else(|e| e.to_string())
+        describe_result(&adb_connect_probe(&adb))
     };
     let meitu_pid = if adb_ready {
         adb_cmd(&adb)
@@ -830,7 +680,6 @@ pub async fn open_photo_in_meitu(
 
         emit_progress(&app, "Подключение к WSA и Meitu...", 10, 15);
         ensure_adb_connected(&adb)?;
-        ensure_airplane_mode(&adb);
         diag("этап: ADB подключён, airplane mode применён");
         emit_progress(&app, "Проверка процесса Meitu...", 18, 12);
         if ensure_meitu_running(&adb, small)? {
