@@ -1,14 +1,26 @@
 import type { MeituMacroStep } from "@shared/lib/tauri";
 
-export interface MacroAction {
+interface MacroActionBase {
   id: string;
-  type: "tap";
   name: string;
   enabled: boolean;
   x: number;
   y: number;
   delayMs: number;
 }
+
+export interface TapMacroAction extends MacroActionBase {
+  type: "tap";
+}
+
+export interface SwipeMacroAction extends MacroActionBase {
+  type: "swipe";
+  x2: number;
+  y2: number;
+  durationMs: number;
+}
+
+export type MacroAction = TapMacroAction | SwipeMacroAction;
 
 export interface Macro {
   width: number;
@@ -40,6 +52,27 @@ export const createTapAction = (
   delayMs,
 });
 
+export const createSwipeAction = (
+  stepNumber: number,
+  x: number,
+  y: number,
+  x2: number,
+  y2: number,
+  durationMs: number,
+  delayMs: number
+): MacroAction => ({
+  id: crypto.randomUUID(),
+  type: "swipe",
+  name: `Действие ${stepNumber}`,
+  enabled: true,
+  x,
+  y,
+  x2,
+  y2,
+  durationMs,
+  delayMs,
+});
+
 const isRecord = (value: unknown): value is Record<string, unknown> =>
   typeof value === "object" && value !== null && !Array.isArray(value);
 
@@ -49,7 +82,11 @@ const isFiniteNumber = (value: unknown): value is number =>
 const isMacroAction = (value: unknown): value is MacroAction =>
   isRecord(value) &&
   typeof value.id === "string" &&
-  value.type === "tap" &&
+  (value.type === "tap" ||
+    (value.type === "swipe" &&
+      isFiniteNumber(value.x2) &&
+      isFiniteNumber(value.y2) &&
+      isFiniteNumber(value.durationMs))) &&
   typeof value.name === "string" &&
   typeof value.enabled === "boolean" &&
   isFiniteNumber(value.x) &&
@@ -108,4 +145,16 @@ export const saveMacros = (macros: NamedMacro[]): void => {
 export const enabledSteps = (macro: Macro): MeituMacroStep[] =>
   macro.steps
     .filter((step) => step.enabled)
-    .map((step) => ({ x: step.x, y: step.y, delayMs: step.delayMs }));
+    .map((step) =>
+      step.type === "swipe"
+        ? {
+            x: step.x,
+            y: step.y,
+            delayMs: step.delayMs,
+            type: step.type,
+            x2: step.x2,
+            y2: step.y2,
+            durationMs: step.durationMs,
+          }
+        : { x: step.x, y: step.y, delayMs: step.delayMs, type: step.type }
+    );

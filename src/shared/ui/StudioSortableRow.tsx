@@ -1,4 +1,4 @@
-import { ChevronDown, ChevronUp, GripVertical } from "lucide-react";
+import { ChevronDown, ChevronUp } from "lucide-react";
 import React from "react";
 
 import { StudioIconButton } from "./StudioIconButton";
@@ -10,9 +10,12 @@ interface Props {
   disabled?: boolean;
   first: boolean;
   last: boolean;
+  trailing?: React.ReactNode;
   onSelect: () => void;
+  // Receives the target index the row is moved to.
   onMove: (target: number) => void;
 }
+
 export const StudioSortableRow: React.FC<Props> = ({
   index,
   label,
@@ -20,48 +23,46 @@ export const StudioSortableRow: React.FC<Props> = ({
   disabled,
   first,
   last,
+  trailing,
   onSelect,
   onMove,
 }) => (
   <div
-    draggable={!disabled}
-    onDragStart={(event) => {
-      event.dataTransfer.effectAllowed = "move";
-      event.dataTransfer.setData("text/plain", String(index));
+    onClick={(event) => {
+      if (disabled) return;
+      if ((event.target as HTMLElement).closest("[data-no-click]")) return;
+      onSelect();
     }}
-    onDragOver={(event) => {
-      if (!disabled) event.preventDefault();
-    }}
-    onDrop={(event) => {
-      event.preventDefault();
-      const raw = event.dataTransfer.getData("text/plain");
-      if (!raw) return;
-      const from = Number(raw);
-      if (Number.isInteger(from)) onMove(from);
-    }}
-    className={`flex items-center gap-1 rounded-lg p-1 ${selected ? "bg-white/10" : "bg-white/[0.03]"}`}
+    className={`ui-hover flex cursor-pointer items-center gap-1 rounded-lg p-1 ${selected ? "bg-[#0A84FF] text-white" : "bg-white/[0.03]"}`}
   >
-    <GripVertical size={16} strokeWidth={1.5} className="shrink-0 cursor-grab text-white/40" />
     <button
       type="button"
       disabled={disabled}
       onClick={onSelect}
-      className="min-w-0 flex-1 truncate px-1 text-left text-xs text-white/90"
+      className="min-w-0 flex-1 cursor-pointer truncate px-1 py-1 text-left text-xs text-white/90"
     >
-      <span className="mr-2 text-white/45 tabular-nums">{index + 1}</span>
+      <span className={`mr-2 tabular-nums ${selected ? "text-white/70" : "text-white/45"}`}>
+        {index + 1}
+      </span>
       {label}
     </button>
-    <StudioIconButton
-      icon={ChevronUp}
-      label={`Переместить ${label} выше`}
-      disabled={disabled || first}
-      onClick={() => onMove(index - 1)}
-    />
-    <StudioIconButton
-      icon={ChevronDown}
-      label={`Переместить ${label} ниже`}
-      disabled={disabled || last}
-      onClick={() => onMove(index + 1)}
-    />
+    <span data-no-click className="contents">
+      {trailing ?? (
+        <>
+          <StudioIconButton
+            icon={ChevronUp}
+            label={`Переместить ${label} выше`}
+            disabled={disabled || first}
+            onClick={() => onMove(index - 1)}
+          />
+          <StudioIconButton
+            icon={ChevronDown}
+            label={`Переместить ${label} ниже`}
+            disabled={disabled || last}
+            onClick={() => onMove(index + 1)}
+          />
+        </>
+      )}
+    </span>
   </div>
 );

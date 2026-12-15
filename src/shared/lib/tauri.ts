@@ -86,11 +86,22 @@ export interface MeituMacroStep {
   x: number;
   y: number;
   delayMs: number;
+  type?: "tap" | "swipe";
+  x2?: number;
+  y2?: number;
+  durationMs?: number;
 }
 export const getMeituPreview = () =>
   loggedInvoke<{ bytes: number[]; width: number; height: number }>("meitu_preview");
 export const tapMeituPreview = (x: number, y: number) =>
   loggedInvoke<void>("meitu_preview_tap", { x, y });
+export const swipeMeituPreview = (
+  x: number,
+  y: number,
+  x2: number,
+  y2: number,
+  durationMs: number
+) => loggedInvoke<void>("meitu_preview_swipe", { x, y, x2, y2, durationMs });
 export const replayMeituMacro = (steps: MeituMacroStep[], width: number, height: number) =>
   loggedInvoke<void>("replay_meitu_macro", { steps, width, height });
 

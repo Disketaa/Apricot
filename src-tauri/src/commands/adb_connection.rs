@@ -565,7 +565,7 @@ pub fn shutdown_wsa() -> Result<u128, String> {
     #[cfg(debug_assertions)]
     {
         log_shutdown("dev build: WSA left running, no /shutdown sent");
-        return Ok(0);
+        Ok(0)
     }
 
     #[cfg(not(debug_assertions))]

@@ -93,6 +93,131 @@
   }
 }
 
+/* Universal hover highlight for shared surfaces (rows, cards, buttons). */
+.ui-hover {
+  transition: filter 150ms ease;
+}
+
+.ui-hover:hover {
+  filter: brightness(1.1);
+}
+
+/* Macro editor workspace: right column width derives from workspace height. */
+.meitu-workspace {
+  container-type: size;
+  flex: 1;
+  min-height: 0;
+  min-width: 0;
+}
+
+.meitu-macro-grid {
+  display: grid;
+  width: 100%;
+  height: 100%;
+  min-height: 0;
+  min-width: 0;
+  gap: 16px;
+  grid-template-columns:
+    300px
+    minmax(0, 1fr)
+    calc(min((100cqh - 70px) * 374 / 805, 40cqw) + 26px);
+}
+
+.meitu-preview-box {
+  width: 100%;
+  aspect-ratio: 374 / 805;
+  flex-shrink: 0;
+  overflow: hidden;
+}
+
+@container (max-width: 1100px) {
+  .meitu-macro-grid {
+    grid-template-columns:
+      260px
+      minmax(0, 1fr)
+      calc(min((100cqh - 70px) * 374 / 805, 45cqw) + 26px);
+  }
+}
+
+@container (max-width: 760px) {
+  .meitu-macro-grid {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr) minmax(0, 2fr);
+  }
+
+  .meitu-preview-box {
+    width: calc((50cqh - 70px) * 374 / 805);
+    height: auto;
+    max-width: 100%;
+  }
+}
+
+.macro-scroll {
+  overflow-y: auto;
+  overflow-x: hidden;
+  scrollbar-width: auto;
+  scrollbar-color: auto;
+}
+
+.macro-scroll::-webkit-scrollbar {
+  width: 8px;
+}
+
+.macro-scroll::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+.macro-scroll::-webkit-scrollbar-thumb {
+  background: #3a3a3c;
+  border-radius: 8px;
+}
+
+.macro-scroll::-webkit-scrollbar-button {
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+  background: none !important;
+}
+
+/* Scrollbars: palette thumb, transparent track, no end buttons ("ears"). */
+::-webkit-scrollbar {
+  -webkit-appearance: none;
+  width: 10px;
+  height: 10px;
+}
+
+::-webkit-scrollbar-track {
+  background: transparent;
+}
+
+::-webkit-scrollbar-thumb {
+  background-color: #3a3a3c;
+  border: 2px solid transparent;
+  border-radius: 8px;
+  background-clip: padding-box;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background-color: #4a4a4e;
+}
+
+::-webkit-scrollbar-button,
+::-webkit-scrollbar-button:single-button,
+::-webkit-scrollbar-button:vertical:decrement,
+::-webkit-scrollbar-button:vertical:increment,
+::-webkit-scrollbar-button:horizontal:decrement,
+::-webkit-scrollbar-button:horizontal:increment {
+  -webkit-appearance: none;
+  display: none !important;
+  width: 0 !important;
+  height: 0 !important;
+  background: transparent;
+}
+
+::-webkit-scrollbar-corner {
+  background: transparent;
+}
+
 @media (prefers-reduced-motion: reduce) {
   .screen-transition--entering,
   .screen-transition--leaving {

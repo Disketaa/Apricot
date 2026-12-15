@@ -38,6 +38,10 @@ fn diag(message: &str) {
     eprintln!("[Apricot][bridge] {message}");
 }
 
+// Preview polling logs the missing editor window once until it reappears.
+static PREVIEW_WINDOW_MISSING: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 #[cfg(target_os = "windows")]
 mod win32_window {
     use std::ffi::c_void;
@@ -644,6 +648,48 @@ fn adb_tap_rel(adb: &Path, frame: [i32; 4], rx: f32, ry: f32) -> Result<(i32, i3
     Ok((x, y))
 }
 
+fn adb_swipe_xy(
+    adb: &Path,
+    x1: i32,
+    y1: i32,
+    x2: i32,
+    y2: i32,
+    duration_ms: u64,
+) -> Result<(), String> {
+    let status = adb_cmd(adb)
+        .args([
+            "shell",
+            "input",
+            "swipe",
+            &x1.to_string(),
+            &y1.to_string(),
+            &x2.to_string(),
+            &y2.to_string(),
+            &duration_ms.to_string(),
+        ])
+        .status()
+        .map_err(|e| format!("ADB swipe: {e}"))?;
+    if !status.success() {
+        return Err("ADB swipe failed".into());
+    }
+    Ok(())
+}
+
+fn adb_swipe_rel(
+    adb: &Path,
+    frame: [i32; 4],
+    rx1: f32,
+    ry1: f32,
+    rx2: f32,
+    ry2: f32,
+    duration_ms: u64,
+) -> Result<(), String> {
+    let (x1, y1) = rel_pt(frame, rx1, ry1);
+    let (x2, y2) = rel_pt(frame, rx2, ry2);
+    // Clamp long recorded durations: slow injected drags can snap back in the target app.
+    adb_swipe_xy(adb, x1, y1, x2, y2, duration_ms.min(500))
+}
+
 fn slider_pt(frame: [i32; 4], value: i32) -> (i32, i32) {
     let clamped = value.clamp(0, 100) as f32;
     let rx = 0.0078 + 0.9840 * (clamped / 100.0);
@@ -1227,9 +1273,12 @@ pub async fn meitu_preview() -> Result<MeituPreview, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let adb = adb_path()?;
         let frame = get_meitu_frame(&adb).map_err(|e| {
-            diag(&format!("meitu_preview: ошибка границ окна: {e}"));
+            if !PREVIEW_WINDOW_MISSING.swap(true, std::sync::atomic::Ordering::Relaxed) {
+                diag(&format!("meitu_preview: ошибка границ окна: {e}"));
+            }
             e
         })?;
+        PREVIEW_WINDOW_MISSING.store(false, std::sync::atomic::Ordering::Relaxed);
         let (w, h, rgba) = capture_rgba(&adb).ok_or_else(|| {
             diag("meitu_preview: capture_rgba вернул пустой результат");
             "Не удалось получить снимок Meitu".to_string()
@@ -1270,7 +1319,43 @@ pub async fn meitu_preview_tap(x: f32, y: f32) -> Result<(), String> {
         }
         let adb = adb_path()?;
         let frame = get_meitu_frame(&adb)?;
-        adb_tap_rel(&adb, frame, x, y)?;
+        let (abs_x, abs_y) = adb_tap_rel(&adb, frame, x, y)?;
+        diag(&format!(
+            "preview tap: frame={frame:?} rel=({x:.3}, {y:.3}) abs=({abs_x}, {abs_y})"
+        ));
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn meitu_preview_swipe(
+    x: f32,
+    y: f32,
+    x2: f32,
+    y2: f32,
+    duration_ms: u64,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let valid_coord = |value: f32| value.is_finite() && (0.0..=1.0).contains(&value);
+        if !valid_coord(x)
+            || !valid_coord(y)
+            || !valid_coord(x2)
+            || !valid_coord(y2)
+            || !(50..=5000).contains(&duration_ms)
+        {
+            return Err("Некорректные координаты".into());
+        }
+        let adb = adb_path()?;
+        let frame = get_meitu_frame(&adb)?;
+        adb_swipe_rel(&adb, frame, x, y, x2, y2, duration_ms)?;
+        diag(&format!(
+            "preview swipe: frame={frame:?} rel=({x:.3}, {y:.3})->({x2:.3}, {y2:.3}) abs={:?}->{:?} duration_ms={}",
+            rel_pt(frame, x, y),
+            rel_pt(frame, x2, y2),
+            duration_ms.min(500)
+        ));
         Ok(())
     })
     .await
@@ -1283,6 +1368,14 @@ pub struct MeituMacroStep {
     x: f32,
     y: f32,
     delay_ms: u64,
+    #[serde(default, rename = "type")]
+    step_type: Option<String>,
+    #[serde(default)]
+    x2: Option<f32>,
+    #[serde(default)]
+    y2: Option<f32>,
+    #[serde(default)]
+    duration_ms: Option<u64>,
 }
 
 #[tauri::command]
@@ -1310,7 +1403,36 @@ pub async fn replay_meitu_macro(
             if frame[2] - frame[0] != width || frame[3] - frame[1] != height {
                 return Err("Размер окна Meitu изменился: повторите настройку макроса".into());
             }
-            adb_tap_rel(&adb, frame, step.x, step.y)?;
+            match step.step_type.as_deref() {
+                None | Some("tap") => {
+                    let (abs_x, abs_y) = adb_tap_rel(&adb, frame, step.x, step.y)?;
+                    diag(&format!(
+                        "replay tap: frame={frame:?} rel=({:.3}, {:.3}) abs=({abs_x}, {abs_y})",
+                        step.x, step.y
+                    ));
+                }
+                Some("swipe") => {
+                    let valid_coord =
+                        |value: f32| value.is_finite() && (0.0..=1.0).contains(&value);
+                    let (Some(x2), Some(y2)) = (step.x2, step.y2) else {
+                        return Err("Некорректный шаг макроса".into());
+                    };
+                    let duration_ms = step.duration_ms.unwrap_or(300);
+                    if !valid_coord(x2) || !valid_coord(y2) || !(50..=5000).contains(&duration_ms) {
+                        return Err("Некорректный шаг макроса".into());
+                    }
+                    adb_swipe_rel(&adb, frame, step.x, step.y, x2, y2, duration_ms)?;
+                    diag(&format!(
+                        "replay swipe: frame={frame:?} rel=({:.3}, {:.3})->({x2:.3}, {y2:.3}) abs={:?}->{:?} duration_ms={}",
+                        step.x,
+                        step.y,
+                        rel_pt(frame, step.x, step.y),
+                        rel_pt(frame, x2, y2),
+                        duration_ms.min(500)
+                    ));
+                }
+                Some(_) => return Err("Некорректный тип шага макроса".into()),
+            }
         }
         Ok(())
     })

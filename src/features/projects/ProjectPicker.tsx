@@ -108,13 +108,15 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
       </aside>
       <section className="min-w-0 flex-1 overflow-y-auto px-12 py-12">
         {tab === "macros" ? (
-          <div className="mx-auto w-full max-w-[1800px]">
-            <p className="text-xs font-medium tracking-wide text-white/35">APRICOT / СЦЕНАРИИ</p>
-            <h1 className="mt-4 text-3xl font-semibold tracking-tight">Сценарии</h1>
-            <p className="mt-2 text-sm text-white/45">
-              Настройка действий Meitu на стандартном фото.
-            </p>
-            <div className="mt-8 rounded-xl border border-white/[0.08] bg-[#1C1C1E]">
+          <div className="mx-auto flex h-full w-full max-w-[1800px] flex-col overflow-hidden">
+            <div className="shrink-0">
+              <p className="text-xs font-medium tracking-wide text-white/35">APRICOT / СЦЕНАРИИ</p>
+              <h1 className="mt-4 text-3xl font-semibold tracking-tight">Сценарии</h1>
+              <p className="mt-2 text-sm text-white/45">
+                Настройка действий Meitu на стандартном фото.
+              </p>
+            </div>
+            <div className="mt-8 flex min-h-0 min-w-0 flex-1 overflow-hidden rounded-xl border border-white/[0.08] bg-[#1C1C1E]">
               <MeituMacroPanel />
             </div>
           </div>

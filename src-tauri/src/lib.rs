@@ -34,6 +34,7 @@ pub fn run() {
             commands::thumbnails::generate_thumbnail,
             commands::bridge::meitu_preview,
             commands::bridge::meitu_preview_tap,
+            commands::bridge::meitu_preview_swipe,
             commands::bridge::replay_meitu_macro,
             commands::bridge::stop_meitu,
             commands::bridge::check_bridge_status,

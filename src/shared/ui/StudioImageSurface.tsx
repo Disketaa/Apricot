@@ -1,42 +1,201 @@
-import React from "react";
+import React, { useEffect, useRef, useState } from "react";
 
 import { StudioLoadingGradient } from "./StudioLoadingGradient";
 
+export interface StudioImagePoint {
+  id?: string;
+  x: number;
+  y: number;
+  x2?: number;
+  y2?: number;
+  disabled?: boolean;
+}
+
+// A gesture shorter than this distance (in image fractions) counts as a tap.
+const TAP_MAX_DISTANCE = 0.03;
+// Recorded swipes replay at a fixed pace: a slow injected drag can snap back
+// in the target app, so the measured gesture duration is not reused.
+const SWIPE_DURATION_MS = 300;
+
 export const StudioImageSurface: React.FC<{
   src: string;
-  points: { x: number; y: number }[];
+  points: StudioImagePoint[];
+  highlightedId?: string | null;
   disabled?: boolean;
   loading?: boolean;
   onPoint: (x: number, y: number) => void;
-}> = ({ src, points, disabled, loading, onPoint }) => (
-  <button
-    type="button"
-    disabled={disabled}
-    aria-label="Превью Meitu: нажмите для записи действия"
-    aria-busy={loading || undefined}
-    onClick={(event) => {
-      const rect = event.currentTarget.getBoundingClientRect();
-      onPoint((event.clientX - rect.left) / rect.width, (event.clientY - rect.top) / rect.height);
-    }}
-    className="relative mx-auto block max-h-[560px] w-fit max-w-full overflow-hidden rounded-lg bg-black disabled:opacity-60"
-  >
-    <img
-      src={src}
-      className={`block h-auto max-h-[560px] w-auto max-w-full transition-[filter] duration-300 ${
-        loading ? "blur-sm brightness-75" : "blur-0"
-      }`}
-      draggable={false}
-      alt="Окно Meitu"
-    />
-    {points.map((point, index) => (
-      <span
-        key={index}
-        style={{ left: `${point.x * 100}%`, top: `${point.y * 100}%` }}
-        className="pointer-events-none absolute flex h-5 w-5 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full bg-[#0A84FF] text-[10px] text-white ring-1 ring-white tabular-nums"
+  onSwipe?: (x: number, y: number, x2: number, y2: number, durationMs: number) => void;
+}> = ({ src, points, highlightedId, disabled, loading, onPoint, onSwipe }) => {
+  const buttonRef = useRef<HTMLButtonElement>(null);
+  const gestureRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
+  const gestureHandledRef = useRef(false);
+  const [natural, setNatural] = useState<{ width: number; height: number } | null>(null);
+  const [box, setBox] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
+  useEffect(() => {
+    const element = buttonRef.current;
+    if (!element) return;
+    const observer = new ResizeObserver(() => {
+      setBox({ width: element.clientWidth, height: element.clientHeight });
+    });
+    observer.observe(element);
+    return () => observer.disconnect();
+  }, []);
+  // The image is rendered with object-contain, so clicks and markers are mapped
+  // through the actually rendered image rect, not the whole button box.
+  const imageRect = (() => {
+    if (!natural?.width || !natural.height || !box.width || !box.height)
+      return { left: 0, top: 0, width: 100, height: 100 };
+    const scale = Math.min(box.width / natural.width, box.height / natural.height);
+    const width = natural.width * scale;
+    const height = natural.height * scale;
+    return {
+      left: (((box.width - width) / 2) * 100) / box.width,
+      top: (((box.height - height) / 2) * 100) / box.height,
+      width: (width * 100) / box.width,
+      height: (height * 100) / box.height,
+    };
+  })();
+  const toImagePoint = (clientX: number, clientY: number, rect: DOMRect) => ({
+    x: (((clientX - rect.left) / rect.width) * 100 - imageRect.left) / imageRect.width,
+    y: (((clientY - rect.top) / rect.height) * 100 - imageRect.top) / imageRect.height,
+  });
+  const isHighlighted = (point: StudioImagePoint) =>
+    highlightedId !== null && highlightedId !== undefined && point.id === highlightedId;
+  return (
+    <button
+      ref={buttonRef}
+      type="button"
+      disabled={disabled}
+      aria-label="Превью Meitu: нажмите для записи действия"
+      aria-busy={loading || undefined}
+      onPointerDown={(event) => {
+        if (event.button !== 0) return;
+        const point = toImagePoint(
+          event.clientX,
+          event.clientY,
+          event.currentTarget.getBoundingClientRect()
+        );
+        if (point.x < 0 || point.x > 1 || point.y < 0 || point.y > 1) return;
+        gestureRef.current = {
+          pointerId: event.pointerId,
+          x: point.x,
+          y: point.y,
+        };
+        try {
+          event.currentTarget.setPointerCapture(event.pointerId);
+        } catch {
+          // Pointer capture is best-effort; gestures still work without it.
+        }
+      }}
+      onPointerUp={(event) => {
+        const gesture = gestureRef.current;
+        if (!gesture || gesture.pointerId !== event.pointerId) return;
+        gestureRef.current = null;
+        const end = toImagePoint(
+          event.clientX,
+          event.clientY,
+          event.currentTarget.getBoundingClientRect()
+        );
+        const endX = Math.min(1, Math.max(0, end.x));
+        const endY = Math.min(1, Math.max(0, end.y));
+        gestureHandledRef.current = true;
+        const distance = Math.hypot(endX - gesture.x, endY - gesture.y);
+        if (onSwipe && distance > TAP_MAX_DISTANCE) {
+          onSwipe(gesture.x, gesture.y, endX, endY, SWIPE_DURATION_MS);
+        } else {
+          onPoint(gesture.x, gesture.y);
+        }
+      }}
+      onPointerCancel={() => {
+        gestureRef.current = null;
+      }}
+      onClick={(event) => {
+        // Pointer gestures already reported on pointerup; this covers keyboard activation.
+        if (gestureHandledRef.current) {
+          gestureHandledRef.current = false;
+          return;
+        }
+        const point = toImagePoint(
+          event.clientX,
+          event.clientY,
+          event.currentTarget.getBoundingClientRect()
+        );
+        if (point.x < 0 || point.x > 1 || point.y < 0 || point.y > 1) return;
+        onPoint(point.x, point.y);
+      }}
+      className="relative block h-full w-full touch-none overflow-hidden rounded-lg bg-black disabled:opacity-60"
+    >
+      <img
+        src={src}
+        onLoad={(event) =>
+          setNatural({
+            width: event.currentTarget.naturalWidth,
+            height: event.currentTarget.naturalHeight,
+          })
+        }
+        className={`block h-full w-full object-contain transition-[filter] duration-300 ${
+          loading ? "blur-sm brightness-75" : "blur-0"
+        }`}
+        draggable={false}
+        alt="Окно Meitu"
+      />
+      <svg
+        className="pointer-events-none absolute inset-0 h-full w-full"
+        viewBox="0 0 100 100"
+        preserveAspectRatio="none"
+        aria-hidden="true"
       >
-        {index + 1}
-      </span>
-    ))}
-    {loading && <StudioLoadingGradient />}
-  </button>
-);
+        {points.map((point, index) => {
+          if (point.x2 === undefined || point.y2 === undefined) return null;
+          const highlighted = isHighlighted(point);
+          return (
+            <line
+              key={point.id ?? index}
+              x1={imageRect.left + point.x * imageRect.width}
+              y1={imageRect.top + point.y * imageRect.height}
+              x2={imageRect.left + point.x2 * imageRect.width}
+              y2={imageRect.top + point.y2 * imageRect.height}
+              stroke={highlighted ? "#FFFFFF" : "#0A84FF"}
+              strokeWidth={highlighted ? 3 : 2}
+              strokeLinecap="round"
+              vectorEffect="non-scaling-stroke"
+              opacity={point.disabled ? 0.4 : 0.9}
+            />
+          );
+        })}
+      </svg>
+      {points.map((point, index) => {
+        const highlighted = isHighlighted(point);
+        return (
+          <React.Fragment key={point.id ?? index}>
+            <span
+              style={{
+                left: `${imageRect.left + point.x * imageRect.width}%`,
+                top: `${imageRect.top + point.y * imageRect.height}%`,
+              }}
+              className={`pointer-events-none absolute flex h-5 w-5 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full text-[10px] ring-1 tabular-nums ${
+                highlighted
+                  ? "z-10 bg-white text-[#0A84FF] ring-2 ring-[#0A84FF] shadow-lg"
+                  : "bg-[#0A84FF] text-white ring-white"
+              } ${point.disabled ? "opacity-40" : ""}`}
+            >
+              {index + 1}
+            </span>
+            {point.x2 !== undefined && point.y2 !== undefined && (
+              <span
+                style={{
+                  left: `${imageRect.left + point.x2 * imageRect.width}%`,
+                  top: `${imageRect.top + point.y2 * imageRect.height}%`,
+                }}
+                className={`pointer-events-none absolute h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full ring-1 ring-white ${
+                  highlighted ? "bg-white" : "bg-[#0A84FF]"
+                } ${point.disabled ? "opacity-40" : ""}`}
+              />
+            )}
+          </React.Fragment>
+        );
+      })}
+      {loading && <StudioLoadingGradient />}
+    </button>
+  );
+};
