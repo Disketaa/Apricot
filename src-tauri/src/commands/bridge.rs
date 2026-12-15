@@ -45,6 +45,17 @@ mod win32_window {
     type Hwnd = *mut c_void;
     type Bool = i32;
 
+    pub const MEITU_WINDOW_WIDTH: i32 = 390;
+    pub const MEITU_WINDOW_HEIGHT: i32 = 844;
+
+    #[repr(C)]
+    struct Rect {
+        left: i32,
+        top: i32,
+        right: i32,
+        bottom: i32,
+    }
+
     const SW_MAXIMIZE: i32 = 3;
     const HWND_BOTTOM: Hwnd = 1isize as Hwnd;
     const SWP_NOSIZE: u32 = 0x0001;
@@ -70,6 +81,7 @@ mod win32_window {
             uFlags: u32,
         ) -> Bool;
         fn GetWindowTextW(hWnd: Hwnd, lpString: *mut u16, nMaxCount: i32) -> i32;
+        fn GetWindowRect(hWnd: Hwnd, lpRect: *mut Rect) -> Bool;
     }
 
     unsafe extern "system" fn enum_cb(hwnd: Hwnd, lparam: isize) -> Bool {
@@ -102,15 +114,45 @@ mod win32_window {
                     ShowWindowAsync(hwnd, 9);
                     std::thread::sleep(std::time::Duration::from_millis(300));
                 }
-                SetWindowPos(
+                let ok = SetWindowPos(
                     hwnd,
                     HWND_BOTTOM,
                     0,
                     0,
-                    960,
-                    720,
+                    MEITU_WINDOW_WIDTH,
+                    MEITU_WINDOW_HEIGHT,
                     SWP_NOMOVE | SWP_NOACTIVATE,
                 );
+                if ok == 0 {
+                    super::diag(&format!(
+                        "meitu window resize failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
+                let mut rect = Rect {
+                    left: 0,
+                    top: 0,
+                    right: 0,
+                    bottom: 0,
+                };
+                if GetWindowRect(hwnd, &mut rect) != 0 {
+                    super::diag(&format!(
+                        "meitu window geometry: requested={}x{}, actual={}x{} rect=[{},{},{},{}]",
+                        MEITU_WINDOW_WIDTH,
+                        MEITU_WINDOW_HEIGHT,
+                        rect.right - rect.left,
+                        rect.bottom - rect.top,
+                        rect.left,
+                        rect.top,
+                        rect.right,
+                        rect.bottom
+                    ));
+                } else {
+                    super::diag(&format!(
+                        "meitu window GetWindowRect failed: {}",
+                        std::io::Error::last_os_error()
+                    ));
+                }
             }
         }
     }
@@ -820,7 +862,13 @@ pub async fn open_photo_in_meitu(
                 diag("ОШИБКА: границы окна Meitu не определены за 3 с");
                 "Не удалось определить окно Meitu".to_string()
             })?;
-            diag(&format!("этап (calibration): frame={frame:?}, готово"));
+            diag(&format!(
+                "этап (calibration): requested_window={}x{}, android_frame={frame:?}, android_size={}x{}, готово",
+                win32_window::MEITU_WINDOW_WIDTH,
+                win32_window::MEITU_WINDOW_HEIGHT,
+                frame[2] - frame[0],
+                frame[3] - frame[1]
+            ));
             return Ok(MeituProcessResult { processed_path: None, logs });
         }
         let processed_path;
