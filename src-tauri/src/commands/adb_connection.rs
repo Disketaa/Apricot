@@ -546,9 +546,12 @@ fn launch_wsa_once() {
     }
     log_connection("WSA", &format!("launch requested client={client:?}"));
     use std::os::windows::process::CommandExt;
+    // No arguments: starts the subsystem itself without opening any Android
+    // app window. WSA graphics logs go to null so they don't flood the terminal.
     let mut cmd = Command::new(client);
     cmd.creation_flags(CREATE_NO_WINDOW)
-        .args(["/launch", "wsa://com.android.settings"]);
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
     match cmd.spawn() {
         Ok(child) => log_connection("WSA", &format!("launch spawned pid={}", child.id())),
         Err(e) => log_connection("WSA", &format!("launch failed: {e}")),
@@ -675,24 +678,6 @@ fn wsa_running_with_deadline(deadline: Option<Instant>) -> bool {
     result.stdout.to_lowercase().contains("wsaclient.exe")
 }
 
-fn stop_settings_after_launch(adb: &Path, deadline: Instant) {
-    let remaining = command_budget(budget_remaining(deadline));
-    if remaining.is_zero() {
-        log_connection("ADB", "settings force-stop skipped: budget exhausted");
-        return;
-    }
-    let mut cmd = adb_cmd(adb);
-    cmd.args(["shell", "am", "force-stop", "com.android.settings"]);
-    let result = run_command(&mut cmd, remaining);
-    log_connection(
-        "ADB",
-        &format!(
-            "settings force-stop exit_code={:?} duration_ms={}",
-            result.exit_code, result.duration_ms
-        ),
-    );
-}
-
 // Preserves the existing Meitu network policy; applied once per app run.
 fn ensure_airplane_mode(adb: &Path, deadline: Option<Instant>) -> bool {
     if AIRPLANE_MODE_APPLIED.load(Ordering::Relaxed) {
@@ -731,15 +716,11 @@ fn ensure_airplane_mode(adb: &Path, deadline: Option<Instant>) -> bool {
 
 fn connected(
     adb: &Path,
-    launched: bool,
     attempt: u32,
     start: Instant,
     deadline: Instant,
 ) -> Result<(), String> {
     let applied = ensure_airplane_mode(adb, Some(deadline));
-    if launched {
-        stop_settings_after_launch(adb, deadline);
-    }
     log_connection(
         "ADB",
         &format!(
@@ -832,7 +813,7 @@ pub fn ensure_adb_connected(adb: &Path) -> Result<(), String> {
         }
         log_probe("initial-get-state", attempt, start, state, &state_result);
         if state == AdbConnectionState::Ready {
-            return connected(adb, launched, attempt, start, deadline);
+            return connected(adb, attempt, start, deadline);
         }
 
         // Step 4: connect to the single allowed target.
@@ -880,7 +861,7 @@ pub fn ensure_adb_connected(adb: &Path) -> Result<(), String> {
             command_budget(budget_remaining(deadline)),
         ) {
             ConnectionDecision::Success => {
-                return connected(adb, launched, attempt, start, deadline);
+                return connected(adb, attempt, start, deadline);
             }
             ConnectionDecision::Fail => break,
             ConnectionDecision::LaunchWsa => {
