@@ -1,4 +1,5 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import React, { useRef } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
@@ -32,18 +33,25 @@ export const Filmstrip: React.FC = () => {
             {virtualizer.getVirtualItems().map((virtualItem) => {
               const photo = photos[virtualItem.index];
               const isActive = photo.id === activePhotoId;
+              const src = convertFileSrc(photo.thumbnailPath ?? photo.path);
               return (
                 <div
                   key={photo.id}
                   onClick={() => setActivePhotoId(photo.id)}
-                  className={`absolute top-0 left-0 flex h-[72px] w-[72px] cursor-pointer items-center justify-center rounded-[6px] border bg-[#2C2C2E] text-[10px] text-white/60 ${
+                  title={photo.name}
+                  className={`absolute top-0 left-0 h-[72px] w-[72px] cursor-pointer overflow-hidden rounded-[6px] border bg-[#2C2C2E] ${
                     isActive ? "border-[#0A84FF]" : "border-white/[0.08]"
                   }`}
                   style={{
                     transform: `translateX(${virtualItem.start}px)`,
                   }}
                 >
-                  {photo.name}
+                  <img
+                    src={src}
+                    alt={photo.name}
+                    className="h-full w-full object-cover"
+                    draggable={false}
+                  />
                 </div>
               );
             })}

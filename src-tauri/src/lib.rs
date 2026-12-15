@@ -7,9 +7,12 @@ pub fn run() {
         .plugin(tauri_plugin_opener::init())
         .invoke_handler(tauri::generate_handler![
             commands::fs_io::list_photos,
+            commands::fs_io::pick_photo,
             commands::thumbnails::generate_thumbnail,
             commands::bridge::check_bridge_status,
             commands::bridge::capture_meitu_preview,
+            commands::bridge::open_photo_in_meitu,
+            commands::bridge::apply_meitu_auto,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
