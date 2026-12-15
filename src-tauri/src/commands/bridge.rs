@@ -530,6 +530,9 @@ fn inspect_calibration_window(
             describe_result(&result)
         ));
     }
+    // Dialogs are APPLICATION-type windows (wrapxwrap/CENTER); activities of
+    // the task stack (MainActivity, splash, editor) are BASE_APPLICATION.
+    // Window size is not used for identification.
     let mut candidates: Vec<([i32; 4], bool)> = Vec::new();
     let mut unknown_dialog: Option<String> = None;
     for section in result.stdout.split("Window #") {
@@ -543,11 +546,12 @@ fn inspect_calibration_window(
             continue;
         }
         let surface = section.contains("mHasSurface=true");
-        if first.contains("com.meitu.mtxx.img.IMGMainActivity") {
+        let is_base = section.contains("ty=BASE_APPLICATION");
+        if first.contains("com.meitu.mtxx.img.IMGMainActivity") && is_base {
             if let Some(frame) = parse_window_frame(section) {
                 candidates.push((frame, surface));
             }
-        } else if surface && unknown_dialog.is_none() {
+        } else if surface && !is_base && unknown_dialog.is_none() {
             unknown_dialog = Some(first.trim().to_string());
         }
     }
@@ -556,12 +560,6 @@ fn inspect_calibration_window(
         .last()
         .map(|(f, s)| (Some(*f), *s))
         .unwrap_or((None, false));
-    if candidates.len() > 1
-        && candidates[candidates.len() - 2].1
-        && unknown_dialog.is_none()
-    {
-        unknown_dialog = Some("дополнительное окно IMGMainActivity".to_string());
-    }
     Ok(CalibrationWindowState {
         editor_frame,
         editor_surface,
@@ -939,12 +937,15 @@ pub async fn open_photo_in_meitu(
                         if let (Some(_), Some(dialog)) =
                             (state.editor_frame, &state.unknown_dialog)
                         {
+                            // Android Back dismisses the dialog (same as "Отмена").
                             diag(&format!(
-                                "ОШИБКА: неизвестный диалог поверх редактора Meitu: {dialog}"
+                                "диалог поверх редактора Meitu, нажимаем Back: {dialog}"
                             ));
-                            return Err(format!(
-                                "Неожиданный диалог поверх редактора Meitu: {dialog}. Автоматическое закрытие появится в фазе 5."
-                            ));
+                            let mut back = adb_cmd(&adb);
+                            back.args(["shell", "input", "keyevent", "4"]);
+                            let _ = run_command(&mut back, dump_timeout);
+                            previous = None;
+                            continue;
                         }
                         match state.editor_frame {
                             Some(f)
