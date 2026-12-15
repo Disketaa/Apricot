@@ -3,7 +3,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::sync::Mutex;
 use std::sync::TryLockError;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 // The only allowed bridge address. No port/device discovery is performed.
@@ -23,8 +23,46 @@ const LOG_FILE_NAME: &str = "adb_connection.log";
 const MAX_LOG_FRAGMENT: usize = 300;
 static ADB_INIT_LOCK: Mutex<()> = Mutex::new(());
 static WSA_COMMAND_LOCK: Mutex<()> = Mutex::new(());
-static APP_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
-static SHUTDOWN_TASK_STARTED: AtomicBool = AtomicBool::new(false);
+/// Lifecycle of application exit. A repeated ExitRequested while cleanup runs
+/// must be suppressed (prevent_exit) without starting a second cleanup; once
+/// cleanup finished, the following ExitRequested is allowed through.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum AppShutdownState {
+    Running = 0,
+    ShuttingDown = 1,
+    ShutdownComplete = 2,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExitRequestDecision {
+    /// First exit request: start cleanup exactly once.
+    StartShutdown,
+    /// Cleanup already running: call prevent_exit(), start nothing.
+    SuppressExit,
+    /// Cleanup finished: let this exit request proceed.
+    AllowExit,
+}
+
+pub(crate) fn exit_request_transition(
+    current: AppShutdownState,
+) -> (ExitRequestDecision, AppShutdownState) {
+    match current {
+        AppShutdownState::Running => {
+            (ExitRequestDecision::StartShutdown, AppShutdownState::ShuttingDown)
+        }
+        AppShutdownState::ShuttingDown => (
+            ExitRequestDecision::SuppressExit,
+            AppShutdownState::ShuttingDown,
+        ),
+        AppShutdownState::ShutdownComplete => (
+            ExitRequestDecision::AllowExit,
+            AppShutdownState::ShutdownComplete,
+        ),
+    }
+}
+
+static APP_SHUTDOWN_STATE: AtomicU8 = AtomicU8::new(AppShutdownState::Running as u8);
 static AIRPLANE_MODE_APPLIED: AtomicBool = AtomicBool::new(false);
 static LOG_FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
 static CAPTURE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -392,20 +430,49 @@ pub fn is_adb_device_ready(adb: &Path) -> bool {
     classify_get_state(&result) == AdbConnectionState::Ready
 }
 
-pub(crate) fn wsa_client_path() -> Option<PathBuf> {
+fn wsa_client_direct_path() -> Option<PathBuf> {
     project_root().map(|root| root.join("wsa").join("WsaClient").join("WsaClient.exe"))
 }
 
-pub fn begin_app_shutdown() {
-    APP_SHUTTING_DOWN.store(true, Ordering::Release);
+fn wsa_client_alias_path() -> Option<PathBuf> {
+    std::env::var_os("LOCALAPPDATA").map(|base| {
+        PathBuf::from(base)
+            .join("Microsoft")
+            .join("WindowsApps")
+            .join("WsaClient.exe")
+    })
 }
 
-pub fn begin_app_shutdown_once() -> bool {
-    if SHUTDOWN_TASK_STARTED.swap(true, Ordering::AcqRel) {
-        return false;
+fn app_shutdown_state() -> AppShutdownState {
+    match APP_SHUTDOWN_STATE.load(Ordering::Acquire) {
+        x if x == AppShutdownState::ShuttingDown as u8 => AppShutdownState::ShuttingDown,
+        x if x == AppShutdownState::ShutdownComplete as u8 => AppShutdownState::ShutdownComplete,
+        _ => AppShutdownState::Running,
     }
-    begin_app_shutdown();
-    true
+}
+
+/// Applies one ExitRequested to the global state machine.
+pub fn begin_exit_request() -> ExitRequestDecision {
+    loop {
+        let current = app_shutdown_state();
+        let (decision, next) = exit_request_transition(current);
+        if APP_SHUTDOWN_STATE
+            .compare_exchange(
+                current as u8,
+                next as u8,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return decision;
+        }
+    }
+}
+
+/// Marks cleanup finished; the next ExitRequested (from app.exit()) is allowed.
+pub fn complete_app_shutdown() {
+    APP_SHUTDOWN_STATE.store(AppShutdownState::ShutdownComplete as u8, Ordering::Release);
 }
 
 pub fn log_shutdown(message: &str) {
@@ -413,7 +480,7 @@ pub fn log_shutdown(message: &str) {
 }
 
 fn app_shutting_down() -> bool {
-    APP_SHUTTING_DOWN.load(Ordering::Acquire)
+    app_shutdown_state() != AppShutdownState::Running
 }
 
 #[cfg(not(debug_assertions))]
@@ -443,20 +510,18 @@ fn remaining_wsa_processes(deadline: Instant) -> Vec<&'static str> {
 
 /// Directly spawning the package exe bypasses WSA package activation and dies
 /// with STATUS_DLL_NOT_FOUND; the WindowsApps execution alias activates the
-/// package properly. Prefer the alias, fall back to the extracted exe.
-#[allow(dead_code)]
-fn resolve_shutdown_client(alias: Option<PathBuf>, direct: Option<PathBuf>) -> Option<PathBuf> {
+/// package properly. Shared by WSA launch and shutdown: prefer the alias,
+/// fall back to the extracted exe.
+fn resolve_wsa_client(alias: Option<PathBuf>, direct: Option<PathBuf>) -> Option<PathBuf> {
     match alias {
         Some(path) if path.is_file() => Some(path),
         _ => direct.filter(|path| path.is_file()),
     }
 }
 
-#[cfg(not(debug_assertions))]
-fn shutdown_client_path() -> Option<PathBuf> {
-    let alias = std::env::var_os("LOCALAPPDATA")
-        .map(|base| PathBuf::from(base).join("Microsoft").join("WindowsApps").join("WsaClient.exe"));
-    resolve_shutdown_client(alias, wsa_client_path())
+/// The single WsaClient resolver for both launch and shutdown.
+pub(crate) fn wsa_client_path() -> Option<PathBuf> {
+    resolve_wsa_client(wsa_client_alias_path(), wsa_client_direct_path())
 }
 
 fn launch_wsa_once() {
@@ -465,13 +530,9 @@ fn launch_wsa_once() {
         return;
     }
     let Some(client) = wsa_client_path() else {
-        log_connection("WSA", "launch skipped: project directory not found");
+        log_connection("WSA", "launch skipped: WsaClient.exe not found (WindowsApps alias or project wsa/WsaClient)");
         return;
     };
-    if !client.is_file() {
-        log_connection("WSA", "launch skipped: WsaClient.exe not found");
-        return;
-    }
     let _guard = match WSA_COMMAND_LOCK.lock() {
         Ok(guard) => guard,
         Err(_) => {
@@ -483,7 +544,7 @@ fn launch_wsa_once() {
         log_connection("WSA", "launch skipped: application shutting down");
         return;
     }
-    log_connection("WSA", "launch requested");
+    log_connection("WSA", &format!("launch requested client={client:?}"));
     use std::os::windows::process::CommandExt;
     let mut cmd = Command::new(client);
     cmd.creation_flags(CREATE_NO_WINDOW)
@@ -495,7 +556,8 @@ fn launch_wsa_once() {
 }
 
 pub fn shutdown_wsa() -> Result<u128, String> {
-    begin_app_shutdown();
+    // Idempotent: moves Running -> ShuttingDown, no-op while already shutting down.
+    let _ = begin_exit_request();
 
     #[cfg(debug_assertions)]
     {
@@ -508,7 +570,7 @@ pub fn shutdown_wsa() -> Result<u128, String> {
         let started = Instant::now();
         let deadline = started + Duration::from_secs(WSA_SHUTDOWN_TIMEOUT_SECS);
 
-        let Some(client) = shutdown_client_path() else {
+        let Some(client) = wsa_client_path() else {
             let message = "WSA shutdown failed: no usable WsaClient.exe (WindowsApps alias or project wsa/WsaClient)".to_string();
             log_shutdown(&message);
             return Err(message);
@@ -984,7 +1046,7 @@ mod tests {
     }
 
     #[test]
-    fn shutdown_client_prefers_existing_alias() {
+    fn wsa_client_prefers_existing_alias() {
         let dir = std::env::temp_dir().join(format!("apricot-wsa-alias-{}", std::process::id()));
         std::fs::create_dir_all(&dir).expect("temp dir");
         let alias = dir.join("alias-WsaClient.exe");
@@ -992,16 +1054,62 @@ mod tests {
         std::fs::write(&alias, b"").expect("alias file");
         std::fs::write(&direct, b"").expect("direct file");
         assert_eq!(
-            resolve_shutdown_client(Some(alias.clone()), Some(direct.clone())),
+            resolve_wsa_client(Some(alias.clone()), Some(direct.clone())),
             Some(alias)
         );
         let missing = dir.join("nope.exe");
         assert_eq!(
-            resolve_shutdown_client(Some(missing), Some(direct.clone())),
+            resolve_wsa_client(Some(missing), Some(direct.clone())),
             Some(direct)
         );
-        assert_eq!(resolve_shutdown_client(None, None), None);
+        assert_eq!(resolve_wsa_client(None, None), None);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn exit_request_transitions_cover_all_states() {
+        assert_eq!(
+            exit_request_transition(AppShutdownState::Running),
+            (ExitRequestDecision::StartShutdown, AppShutdownState::ShuttingDown)
+        );
+        assert_eq!(
+            exit_request_transition(AppShutdownState::ShuttingDown),
+            (ExitRequestDecision::SuppressExit, AppShutdownState::ShuttingDown)
+        );
+        assert_eq!(
+            exit_request_transition(AppShutdownState::ShutdownComplete),
+            (ExitRequestDecision::AllowExit, AppShutdownState::ShutdownComplete)
+        );
+    }
+
+    #[test]
+    fn repeated_exit_requests_never_restart_cleanup() {
+        // Simulate: first request starts cleanup, repeats are suppressed,
+        // and only after ShutdownComplete is exit allowed.
+        let mut state = AppShutdownState::Running;
+        let (decision, next) = exit_request_transition(state);
+        assert_eq!(decision, ExitRequestDecision::StartShutdown);
+        state = next;
+        for _ in 0..3 {
+            let (decision, next) = exit_request_transition(state);
+            assert_eq!(decision, ExitRequestDecision::SuppressExit);
+            state = next;
+            assert_eq!(state, AppShutdownState::ShuttingDown);
+        }
+        state = AppShutdownState::ShutdownComplete;
+        let (decision, next) = exit_request_transition(state);
+        assert_eq!(decision, ExitRequestDecision::AllowExit);
+        assert_eq!(next, AppShutdownState::ShutdownComplete);
+    }
+
+    #[test]
+    fn global_exit_request_sequence() {
+        // Only this test touches the global state.
+        assert_eq!(begin_exit_request(), ExitRequestDecision::StartShutdown);
+        assert!(app_shutting_down());
+        assert_eq!(begin_exit_request(), ExitRequestDecision::SuppressExit);
+        complete_app_shutdown();
+        assert_eq!(begin_exit_request(), ExitRequestDecision::AllowExit);
     }
 
     #[test]

@@ -46,33 +46,48 @@ pub fn run() {
         .expect("error while building tauri application")
         .run(|app, event| {
             if let tauri::RunEvent::ExitRequested { api, code, .. } = event {
-                if !commands::adb_connection::begin_app_shutdown_once() {
-                    return;
-                }
-                #[cfg(not(debug_assertions))]
-                {
-                    api.prevent_exit();
-                    let app_handle = app.clone();
-                    let exit_code = code.unwrap_or(0);
-                    tauri::async_runtime::spawn_blocking(move || {
-                        match commands::adb_connection::shutdown_wsa() {
-                            Ok(elapsed_ms) => {
-                                commands::adb_connection::log_shutdown(&format!(
-                                    "Apricot exit after WSA cleanup elapsed_ms={elapsed_ms}"
-                                ));
-                                app_handle.exit(exit_code);
-                            }
-                            Err(error) => {
-                                eprintln!("[Apricot][shutdown] {error}");
-                                app_handle.exit(1);
-                            }
+                use commands::adb_connection::ExitRequestDecision;
+                match commands::adb_connection::begin_exit_request() {
+                    ExitRequestDecision::StartShutdown => {
+                        #[cfg(not(debug_assertions))]
+                        {
+                            api.prevent_exit();
+                            let app_handle = app.clone();
+                            let exit_code = code.unwrap_or(0);
+                            tauri::async_runtime::spawn_blocking(move || {
+                                let result = commands::adb_connection::shutdown_wsa();
+                                commands::adb_connection::complete_app_shutdown();
+                                match result {
+                                    Ok(elapsed_ms) => {
+                                        commands::adb_connection::log_shutdown(&format!(
+                                            "Apricot exit after WSA cleanup elapsed_ms={elapsed_ms}"
+                                        ));
+                                        app_handle.exit(exit_code);
+                                    }
+                                    Err(error) => {
+                                        eprintln!("[Apricot][shutdown] {error}");
+                                        app_handle.exit(1);
+                                    }
+                                }
+                            });
                         }
-                    });
-                }
-                #[cfg(debug_assertions)]
-                {
-                    let _ = (api, code, app);
-                    let _ = commands::adb_connection::shutdown_wsa();
+                        #[cfg(debug_assertions)]
+                        {
+                            let _ = (api, code, app);
+                            let _ = commands::adb_connection::shutdown_wsa();
+                            commands::adb_connection::complete_app_shutdown();
+                        }
+                    }
+                    ExitRequestDecision::SuppressExit => {
+                        // Cleanup already running: hold the exit, start nothing.
+                        #[cfg(not(debug_assertions))]
+                        api.prevent_exit();
+                        #[cfg(debug_assertions)]
+                        let _ = &api;
+                    }
+                    ExitRequestDecision::AllowExit => {
+                        // Cleanup finished: let this exit request proceed.
+                    }
                 }
             }
         });
