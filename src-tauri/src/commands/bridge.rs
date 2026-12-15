@@ -3,8 +3,8 @@ use std::path::Path;
 use tauri::Emitter;
 
 use crate::commands::adb_connection::{
-    ADB_TARGET, CREATE_NO_WINDOW, adb_cmd, adb_connect_probe, adb_path, describe_result,
-    ensure_adb_connected, is_adb_device_ready, wsa_running,
+    ADB_TARGET, COMMAND_TIMEOUT_SECS, CREATE_NO_WINDOW, adb_cmd, adb_connect_probe, adb_path,
+    describe_result, ensure_adb_connected, is_adb_device_ready, run_command, wsa_running,
 };
 
 #[derive(Clone, Serialize)]
@@ -251,35 +251,46 @@ pub struct BridgeStatus {
 }
 
 #[tauri::command]
-pub fn check_bridge_status() -> Result<BridgeStatus, String> {
-    let adb = adb_path()?;
-    let adb_ready = is_adb_device_ready(&adb);
-    let adb_connect_error = if adb_ready {
-        String::new()
-    } else {
-        describe_result(&adb_connect_probe(&adb))
-    };
-    let meitu_pid = if adb_ready {
-        adb_cmd(&adb)
-            .args(["shell", "pidof", "com.mt.mtxx.mtxx"])
-            .output()
-            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
-            .unwrap_or_default()
-    } else {
-        String::new()
-    };
-    let status = BridgeStatus {
-        adb_ready,
-        adb_target: ADB_TARGET.to_string(),
-        adb_connect_error,
-        wsa_running: wsa_running(),
-        meitu_pid,
-    };
-    diag(&format!(
-        "check_bridge_status: adb_ready={} wsa={} pid={:?} error={:?}",
-        status.adb_ready, status.wsa_running, status.meitu_pid, status.adb_connect_error
-    ));
-    Ok(status)
+pub async fn check_bridge_status() -> Result<BridgeStatus, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let adb = adb_path()?;
+        let adb_ready = is_adb_device_ready(&adb);
+        let adb_connect_error = if adb_ready {
+            String::new()
+        } else {
+            describe_result(&adb_connect_probe(&adb))
+        };
+        let meitu_pid = if adb_ready {
+            let mut cmd = adb_cmd(&adb);
+            cmd.args(["shell", "pidof", "com.mt.mtxx.mtxx"]);
+            let result = run_command(
+                &mut cmd,
+                std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS),
+            );
+            if result.success {
+                result.stdout.trim().to_string()
+            } else {
+                diag(&format!("pidof failed: {}", describe_result(&result)));
+                String::new()
+            }
+        } else {
+            String::new()
+        };
+        let status = BridgeStatus {
+            adb_ready,
+            adb_target: ADB_TARGET.to_string(),
+            adb_connect_error,
+            wsa_running: wsa_running(),
+            meitu_pid,
+        };
+        diag(&format!(
+            "check_bridge_status: adb_ready={} wsa={} pid={:?} error={:?}",
+            status.adb_ready, status.wsa_running, status.meitu_pid, status.adb_connect_error
+        ));
+        Ok(status)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn capture_rgba(adb: &Path) -> Option<(i32, i32, Vec<u8>)> {
@@ -680,7 +691,7 @@ pub async fn open_photo_in_meitu(
 
         emit_progress(&app, "Подключение к WSA и Meitu...", 10, 15);
         ensure_adb_connected(&adb)?;
-        diag("этап: ADB подключён, airplane mode применён");
+        diag("этап: ADB подключён");
         emit_progress(&app, "Проверка процесса Meitu...", 18, 12);
         if ensure_meitu_running(&adb, small)? {
             logs.push("Meitu был закрыт — выполнен автозапуск".to_string());

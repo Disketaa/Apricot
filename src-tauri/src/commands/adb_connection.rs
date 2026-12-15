@@ -306,10 +306,14 @@ fn append_log(line: &str) {
     let Some(path) = project_root().map(|root| root.join("logs").join(LOG_FILE_NAME)) else {
         return;
     };
-    if let Ok(mut file) = std::fs::OpenOptions::new()
-        .create(true)
-        .append(true)
-        .open(&path)
+    let directory_ready = path
+        .parent()
+        .is_some_and(|parent| std::fs::create_dir_all(parent).is_ok());
+    if directory_ready
+        && let Ok(mut file) = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
         && writeln!(file, "{line}").is_ok()
     {
         return;
@@ -854,5 +858,6 @@ mod tests {
             "[LIVE] successes={successes}/3 wsa_running={}",
             wsa_running()
         );
+        assert_eq!(successes, 3, "Expected 3 successful WSA connections");
     }
 }
