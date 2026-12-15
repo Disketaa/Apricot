@@ -47,6 +47,8 @@ mod win32_window {
 
     pub const MEITU_WINDOW_WIDTH: i32 = 390;
     pub const MEITU_WINDOW_HEIGHT: i32 = 844;
+    pub const MEITU_EDITOR_WIDTH: i32 = 374;
+    pub const MEITU_EDITOR_HEIGHT: i32 = 805;
 
     #[repr(C)]
     struct Rect {
@@ -500,8 +502,27 @@ fn inspect_meitu_windows(adb: &Path) -> Result<([i32; 4], Option<[i32; 4]>), Str
     if !windows.status.success() {
         return Err("Cannot read Android window bounds".into());
     }
-    let dump = String::from_utf8_lossy(&windows.stdout);
+    parse_meitu_windows(&String::from_utf8_lossy(&windows.stdout))
+}
 
+// Bounded variant for the calibration path: one dumpsys call cannot hang forever.
+fn inspect_meitu_windows_bounded(
+    adb: &Path,
+    timeout: std::time::Duration,
+) -> Result<([i32; 4], Option<[i32; 4]>), String> {
+    let mut cmd = adb_cmd(adb);
+    cmd.args(["shell", "dumpsys", "window", "windows"]);
+    let result = run_command(&mut cmd, timeout);
+    if !result.success {
+        return Err(format!(
+            "Cannot read Android window bounds: {}",
+            describe_result(&result)
+        ));
+    }
+    parse_meitu_windows(&result.stdout)
+}
+
+fn parse_meitu_windows(dump: &str) -> Result<([i32; 4], Option<[i32; 4]>), String> {
     let mut main_frame: Option<[i32; 4]> = None;
     let mut main_area: i64 = 0;
     let mut dialog_frame: Option<[i32; 4]> = None;
@@ -534,6 +555,14 @@ fn inspect_meitu_windows(adb: &Path) -> Result<([i32; 4], Option<[i32; 4]>), Str
 
 fn get_meitu_frame(adb: &Path) -> Result<[i32; 4], String> {
     let (main, _) = inspect_meitu_windows(adb)?;
+    Ok(main)
+}
+
+fn get_meitu_frame_bounded(
+    adb: &Path,
+    timeout: std::time::Duration,
+) -> Result<[i32; 4], String> {
+    let (main, _) = inspect_meitu_windows_bounded(adb, timeout)?;
     Ok(main)
 }
 
@@ -849,14 +878,24 @@ pub async fn open_photo_in_meitu(
         if small { win32_window::ensure_meitu_small(); } else { win32_window::ensure_meitu_maximized(); }
 
         if small {
-            // Require two consecutive identical portrait rects (250 ms apart)
-            // so stale pre-resize bounds can't slip into calibration.
+            // Require two consecutive identical rects of the exact editor
+            // size (250 ms apart) so stale/transient bounds can't slip into
+            // calibration. Absolute position is intentionally not fixed.
+            let dump_timeout = std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS);
             let mut previous: Option<[i32; 4]> = None;
             let mut stable_frame = None;
-            for _ in 0..12 {
+            let mut last_actual: Option<(i32, i32)> = None;
+            for _ in 0..24 {
                 std::thread::sleep(std::time::Duration::from_millis(250));
-                match get_meitu_frame(&adb) {
-                    Ok(f) if f[3] - f[1] > f[2] - f[0] => {
+                match get_meitu_frame_bounded(&adb, dump_timeout) {
+                    Ok(f)
+                        if f[2] - f[0] == win32_window::MEITU_EDITOR_WIDTH
+                            && f[3] - f[1] == win32_window::MEITU_EDITOR_HEIGHT =>
+                    {
+                        last_actual = Some((
+                            win32_window::MEITU_EDITOR_WIDTH,
+                            win32_window::MEITU_EDITOR_HEIGHT,
+                        ));
                         if previous == Some(f) {
                             stable_frame = Some(f);
                             break;
@@ -864,8 +903,13 @@ pub async fn open_photo_in_meitu(
                         previous = Some(f);
                     }
                     Ok(f) => {
+                        last_actual = Some((f[2] - f[0], f[3] - f[1]));
                         diag(&format!(
-                            "ОШИБКА: граница окна Meitu не портретная: {f:?}"
+                            "ОШИБКА: размер Android-области Meitu: ожидался {}x{}, фактический {}x{}, frame={f:?}",
+                            win32_window::MEITU_EDITOR_WIDTH,
+                            win32_window::MEITU_EDITOR_HEIGHT,
+                            f[2] - f[0],
+                            f[3] - f[1]
                         ));
                         previous = None;
                     }
@@ -876,8 +920,20 @@ pub async fn open_photo_in_meitu(
                 }
             }
             let frame = stable_frame.ok_or_else(|| {
-                diag("ОШИБКА: стабильные границы окна Meitu не получены за 3 с");
-                "Не удалось получить стабильные границы окна Meitu".to_string()
+                let actual = match last_actual {
+                    Some((w, h)) => format!("{w}x{h}"),
+                    None => "неизвестен".to_string(),
+                };
+                diag(&format!(
+                    "ОШИБКА: стабильная геометрия окна Meitu не получена за 6 с: ожидался {}x{}, последний фактический размер {actual}",
+                    win32_window::MEITU_EDITOR_WIDTH,
+                    win32_window::MEITU_EDITOR_HEIGHT
+                ));
+                format!(
+                    "Не удалось получить стабильную геометрию окна Meitu {}x{} за 6 с (фактический размер: {actual})",
+                    win32_window::MEITU_EDITOR_WIDTH,
+                    win32_window::MEITU_EDITOR_HEIGHT
+                )
             })?;
             diag(&format!(
                 "этап (calibration): requested_window={}x{}, android_frame={frame:?}, android_size={}x{}, готово",
