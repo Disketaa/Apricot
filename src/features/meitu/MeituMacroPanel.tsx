@@ -3,7 +3,6 @@ import {
   checkBridgeStatus,
   getMacroReferencePhoto,
   getMeituPreview,
-  type MeituMacroStep,
   openPhotoInMeitu,
   replayMeituMacro,
   stopMeitu,
@@ -21,32 +20,15 @@ import React, { useEffect, useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
 
-interface Macro {
-  width: number;
-  height: number;
-  steps: MeituMacroStep[];
-}
-interface NamedMacro extends Macro {
-  id: string;
-  name: string;
-}
-const STORAGE_KEY = "apricot:meitu-macros";
-const emptyMacro = (): Macro => ({ width: 0, height: 0, steps: [] });
-function loadMacros(): NamedMacro[] {
-  try {
-    const saved = localStorage.getItem(STORAGE_KEY);
-    if (saved !== null) {
-      const parsed = JSON.parse(saved);
-      return Array.isArray(parsed) ? parsed : [];
-    }
-    const legacy = JSON.parse(
-      localStorage.getItem("apricot:meitu-macro") || "null"
-    ) as Macro | null;
-    return legacy?.steps?.length ? [{ ...legacy, id: crypto.randomUUID(), name: "Макрос 1" }] : [];
-  } catch {
-    return [];
-  }
-}
+import {
+  createTapAction,
+  emptyMacro,
+  enabledSteps,
+  loadMacros,
+  type Macro,
+  type NamedMacro,
+  saveMacros,
+} from "./macroModel";
 export const MeituMacroPanel: React.FC = () => {
   const processing = useEditorStore((s) => s.isProcessing);
   const setProcessing = useEditorStore((s) => s.setProcessing);
@@ -64,7 +46,7 @@ export const MeituMacroPanel: React.FC = () => {
     else setDraft(update);
   };
   useEffect(() => {
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(macros));
+    saveMacros(macros);
   }, [macros]);
   const create = () => {
     const trimmed = name.trim();
@@ -191,7 +173,7 @@ export const MeituMacroPanel: React.FC = () => {
       setMacro((m) => ({
         width: p.width,
         height: p.height,
-        steps: [...m.steps, { x, y, delayMs: delay }],
+        steps: [...m.steps, createTapAction(m.steps.length + 1, x, y, delay)],
       }));
       await refresh();
     } catch (e) {
@@ -206,7 +188,7 @@ export const MeituMacroPanel: React.FC = () => {
     setError("");
     try {
       console.log("[Apricot][scenario] запуск макроса:", macro.steps.length, "шагов");
-      await replayMeituMacro(macro.steps, macro.width, macro.height);
+      await replayMeituMacro(enabledSteps(macro), macro.width, macro.height);
       await refresh();
     } catch (e) {
       console.error("[Apricot][scenario] макрос не выполнился:", e);
@@ -419,10 +401,10 @@ export const MeituMacroPanel: React.FC = () => {
         </div>
         <div className="grid grid-cols-1 gap-3 md:grid-cols-2 xl:grid-cols-3">
           {macro.steps.map((step, index) => (
-            <div key={index} className="rounded-xl border border-white/10 bg-[#242426] p-4">
+            <div key={step.id} className="rounded-xl border border-white/10 bg-[#242426] p-4">
               <StudioSortableRow
                 index={index}
-                label={`Клик ${index + 1}`}
+                label={step.name}
                 selected={false}
                 disabled={busy}
                 first={index === 0}
@@ -448,8 +430,8 @@ export const MeituMacroPanel: React.FC = () => {
                 onChange={(value) =>
                   setMacro((m) => ({
                     ...m,
-                    steps: m.steps.map((item, i) =>
-                      i === index ? { ...item, delayMs: value } : item
+                    steps: m.steps.map((item) =>
+                      item.id === step.id ? { ...item, delayMs: value } : item
                     ),
                   }))
                 }
@@ -459,7 +441,7 @@ export const MeituMacroPanel: React.FC = () => {
                 variant="secondary"
                 disabled={busy}
                 onClick={() =>
-                  setMacro((m) => ({ ...m, steps: m.steps.filter((_, i) => i !== index) }))
+                  setMacro((m) => ({ ...m, steps: m.steps.filter((item) => item.id !== step.id) }))
                 }
               />
             </div>
