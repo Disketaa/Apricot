@@ -1,21 +1,33 @@
 import React from "react";
+
+import { StudioLoadingGradient } from "./StudioLoadingGradient";
+
 export const StudioImageSurface: React.FC<{
   src: string;
   points: { x: number; y: number }[];
   disabled?: boolean;
+  loading?: boolean;
   onPoint: (x: number, y: number) => void;
-}> = ({ src, points, disabled, onPoint }) => (
+}> = ({ src, points, disabled, loading, onPoint }) => (
   <button
     type="button"
     disabled={disabled}
     aria-label="Превью Meitu: нажмите для записи действия"
+    aria-busy={loading || undefined}
     onClick={(event) => {
       const rect = event.currentTarget.getBoundingClientRect();
       onPoint((event.clientX - rect.left) / rect.width, (event.clientY - rect.top) / rect.height);
     }}
-    className="relative block w-full overflow-hidden rounded-lg bg-black disabled:opacity-60"
+    className="relative mx-auto block max-h-[560px] w-fit max-w-full overflow-hidden rounded-lg bg-black disabled:opacity-60"
   >
-    <img src={src} className="block w-full" draggable={false} alt="Окно Meitu" />
+    <img
+      src={src}
+      className={`block h-auto max-h-[560px] w-auto max-w-full transition-[filter] duration-300 ${
+        loading ? "blur-sm brightness-75" : "blur-0"
+      }`}
+      draggable={false}
+      alt="Окно Meitu"
+    />
     {points.map((point, index) => (
       <span
         key={index}
@@ -25,5 +37,6 @@ export const StudioImageSurface: React.FC<{
         {index + 1}
       </span>
     ))}
+    {loading && <StudioLoadingGradient />}
   </button>
 );

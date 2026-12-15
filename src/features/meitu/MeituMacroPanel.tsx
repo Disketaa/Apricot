@@ -1,6 +1,6 @@
 import {
-  checkBridgeStatus,
   type BridgeStatus,
+  checkBridgeStatus,
   getMacroReferencePhoto,
   getMeituPreview,
   type MeituMacroStep,
@@ -98,6 +98,7 @@ export const MeituMacroPanel: React.FC = () => {
   const [started, setStarted] = useState(false);
   const [diagnostics, setDiagnostics] = useState<BridgeStatus | null>(null);
   const url = useRef("");
+  const [refreshing, setRefreshing] = useState(false);
   useEffect(
     () => () => {
       if (url.current) URL.revokeObjectURL(url.current);
@@ -105,12 +106,17 @@ export const MeituMacroPanel: React.FC = () => {
     []
   );
   const refresh = async () => {
-    const p = await getMeituPreview();
-    const next = URL.createObjectURL(new Blob([new Uint8Array(p.bytes)], { type: "image/png" }));
-    if (url.current) URL.revokeObjectURL(url.current);
-    url.current = next;
-    setSrc(next);
-    return p;
+    setRefreshing(true);
+    try {
+      const p = await getMeituPreview();
+      const next = URL.createObjectURL(new Blob([new Uint8Array(p.bytes)], { type: "image/png" }));
+      if (url.current) URL.revokeObjectURL(url.current);
+      url.current = next;
+      setSrc(next);
+      return p;
+    } finally {
+      setRefreshing(false);
+    }
   };
   useEffect(() => {
     if (!started || busy) return;
@@ -335,6 +341,7 @@ export const MeituMacroPanel: React.FC = () => {
               src={src}
               points={macro.steps}
               disabled={busy}
+              loading={refreshing}
               onPoint={(x, y) => void click(x, y)}
             />
           ) : (

@@ -1,6 +1,6 @@
 import { uploadAndProcessPhoto } from "@features/meitu/uploadPhoto";
 import type { ViewMode } from "@shared/types";
-import { StudioButton } from "@shared/ui";
+import { StudioButton, StudioLoadingGradient } from "@shared/ui";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { FolderOpen } from "lucide-react";
 import React, { useEffect, useRef, useState } from "react";
@@ -300,7 +300,7 @@ export const Viewport: React.FC = () => {
 
           {isActivePhotoProcessing ? (
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center overflow-hidden">
-              <div className="animate-shimmer-pingpong absolute inset-y-0 w-[120%] bg-gradient-to-r from-transparent via-white/[0.12] to-transparent" />
+              <StudioLoadingGradient bandClassName="w-[120%] via-white/[0.12]" />
               <div className="relative flex w-[320px] flex-col gap-2.5 rounded-[12px] border border-white/[0.10] bg-[#1C1C1E]/85 p-4 backdrop-blur-xl">
                 <div className="flex items-center justify-between gap-3 text-[12px]">
                   <span className="truncate font-medium text-white/90">

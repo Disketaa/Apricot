@@ -1,6 +1,6 @@
 import { deleteProjectPhoto } from "@shared/lib/tauri";
 import type { PhotoItem } from "@shared/types";
-import { StudioConfirmDialog, StudioIconButton } from "@shared/ui";
+import { StudioConfirmDialog, StudioIconButton, StudioLoadingGradient } from "@shared/ui";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { X } from "lucide-react";
@@ -121,11 +121,7 @@ export const Filmstrip: React.FC = () => {
                       />
                     </div>
                   )}
-                  {isCurrentProcessing && (
-                    <div className="pointer-events-none absolute inset-0 overflow-hidden">
-                      <div className="animate-shimmer-pingpong absolute inset-y-0 w-[140%] bg-gradient-to-r from-transparent via-white/[0.22] to-transparent" />
-                    </div>
-                  )}
+                  {isCurrentProcessing && <StudioLoadingGradient />}
                 </div>
               );
             })}
