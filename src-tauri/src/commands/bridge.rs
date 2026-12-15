@@ -59,7 +59,7 @@ mod win32_window {
     }
 
     const SW_MAXIMIZE: i32 = 3;
-    const HWND_TOP: Hwnd = 0isize as Hwnd;
+    const HWND_TOPMOST: Hwnd = -1isize as Hwnd;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
     const SM_CXSCREEN: i32 = 0;
@@ -123,7 +123,7 @@ mod win32_window {
                 let y = ((GetSystemMetrics(SM_CYSCREEN) - MEITU_WINDOW_HEIGHT) / 2).max(0);
                 let ok = SetWindowPos(
                     hwnd,
-                    HWND_TOP,
+                    HWND_TOPMOST,
                     x,
                     y,
                     MEITU_WINDOW_WIDTH,
@@ -174,7 +174,7 @@ mod win32_window {
                 }
                 SetWindowPos(
                     hwnd,
-                    HWND_TOP,
+                    HWND_TOPMOST,
                     0,
                     0,
                     0,
