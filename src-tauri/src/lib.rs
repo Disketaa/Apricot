@@ -27,7 +27,9 @@ pub fn run() {
             commands::bridge::save_meitu_photo,
         ])
         .on_window_event(|window, event| {
-            if window.label() == "main" && matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
+            if window.label() == "main"
+                && matches!(event, tauri::WindowEvent::CloseRequested { .. })
+            {
                 commands::bridge::shutdown_wsa();
             }
         })

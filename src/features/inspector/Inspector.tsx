@@ -40,11 +40,15 @@ export const Inspector: React.FC = () => {
 
     if (!activePhoto || !project || isProcessing) return;
 
-    setProcessing(true, {
-      stage: `Пресет «${preset.label}»...`,
-      percent: 10,
-      etaSeconds: 18,
-    }, activePhoto.id);
+    setProcessing(
+      true,
+      {
+        stage: `Пресет «${preset.label}»...`,
+        percent: 10,
+        etaSeconds: 18,
+      },
+      activePhoto.id
+    );
     try {
       const res = await openPhotoInMeitu(activePhoto.path, preset.values);
       res.logs.forEach((step) => addLog(step));
@@ -56,7 +60,11 @@ export const Inspector: React.FC = () => {
     } catch (err) {
       addLog(`Ошибка пресета: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      try { await stopMeitu(); } catch (error) { addLog(`Не удалось закрыть Meitu: ${String(error)}`); }
+      try {
+        await stopMeitu();
+      } catch (error) {
+        addLog(`Не удалось закрыть Meitu: ${String(error)}`);
+      }
       setProcessing(false);
     }
   };
@@ -82,7 +90,11 @@ export const Inspector: React.FC = () => {
     } catch (err) {
       addLog(`Ошибка применения: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      try { await stopMeitu(); } catch (error) { addLog(`Не удалось закрыть Meitu: ${String(error)}`); }
+      try {
+        await stopMeitu();
+      } catch (error) {
+        addLog(`Не удалось закрыть Meitu: ${String(error)}`);
+      }
       setProcessing(false);
     }
   };

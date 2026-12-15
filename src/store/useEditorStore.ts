@@ -47,7 +47,8 @@ interface EditorState {
 
 export const useEditorStore = create<EditorState>((set) => ({
   project: null,
-  setProject: (project) => set({ project, photos: project?.photos ?? [], activePhotoId: project?.photos[0]?.id ?? null }),
+  setProject: (project) =>
+    set({ project, photos: project?.photos ?? [], activePhotoId: project?.photos[0]?.id ?? null }),
   photos: [],
   activePhotoId: null,
   recipes: {},

@@ -157,7 +157,17 @@ pub async fn macro_reference_photo(app: tauri::AppHandle) -> Result<String, Stri
         std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
         let path = dir.join("macro-reference.jpg");
         let bytes = include_bytes!("../../resources/macro-reference.jpg");
-        if !path.exists() { std::fs::write(&path, bytes).map_err(|e| e.to_string())?; }
+        eprintln!(
+            "[Apricot][fs_io] macro_reference_photo: cache={:?} bytes={} exists={}",
+            path,
+            bytes.len(),
+            path.exists()
+        );
+        if !path.exists() {
+            std::fs::write(&path, bytes).map_err(|e| e.to_string())?;
+        }
         Ok(path.to_string_lossy().to_string())
-    }).await.map_err(|e| e.to_string())?
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }

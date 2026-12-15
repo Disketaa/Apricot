@@ -1,11 +1,24 @@
 import { MEITU_PRESETS } from "@features/meitu/meituModule";
-import { importProjectPhotos, openPhotoInMeitu, pickPhotos, saveProjectResult, stopMeitu } from "@shared/lib/tauri";
+import {
+  importProjectPhotos,
+  openPhotoInMeitu,
+  pickPhotos,
+  saveProjectResult,
+  stopMeitu,
+} from "@shared/lib/tauri";
 
 import { useEditorStore } from "@/store/useEditorStore";
 
 export async function uploadAndProcessPhoto(): Promise<void> {
-  const { selectedPresetId, addLog, setPhotos, setProcessing, setProcessedPath, project, isProcessing } =
-    useEditorStore.getState();
+  const {
+    selectedPresetId,
+    addLog,
+    setPhotos,
+    setProcessing,
+    setProcessedPath,
+    project,
+    isProcessing,
+  } = useEditorStore.getState();
 
   if (!project || isProcessing) return;
   const preset = MEITU_PRESETS.find((p) => p.id === selectedPresetId);
@@ -58,7 +71,11 @@ export async function uploadAndProcessPhoto(): Promise<void> {
   } catch (err) {
     addLog(`Ошибка: ${err instanceof Error ? err.message : String(err)}`);
   } finally {
-    try { await stopMeitu(); } catch (error) { addLog(`Не удалось закрыть Meitu: ${String(error)}`); }
+    try {
+      await stopMeitu();
+    } catch (error) {
+      addLog(`Не удалось закрыть Meitu: ${String(error)}`);
+    }
     setProcessing(false, null, null, null);
   }
 }

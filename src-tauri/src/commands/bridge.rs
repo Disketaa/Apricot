@@ -47,6 +47,33 @@ fn adb_cmd(adb: &Path) -> std::process::Command {
     cmd
 }
 
+// Raw adb without `-s`, used for `connect` before the device is available.
+fn adb_raw(adb: &Path) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new(adb);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+/// Diagnostics written to the terminal running `cargo run` / the dev app.
+fn diag(message: &str) {
+    eprintln!("[Apricot][bridge] {message}");
+}
+
+/// Whether the WSA process is alive (even if its ADB bridge stopped listening).
+fn wsa_running() -> bool {
+    use std::os::windows::process::CommandExt;
+    std::process::Command::new("tasklist")
+        .args(["/FI", "IMAGENAME eq WsaClient.exe", "/NH"])
+        .creation_flags(CREATE_NO_WINDOW)
+        .output()
+        .is_ok_and(|out| {
+            String::from_utf8_lossy(&out.stdout)
+                .to_lowercase()
+                .contains("wsaclient.exe")
+        })
+}
+
 #[cfg(target_os = "windows")]
 mod win32_window {
     use std::ffi::c_void;
@@ -107,8 +134,19 @@ mod win32_window {
             let mut target: Option<Hwnd> = None;
             EnumWindows(enum_cb, (&mut target as *mut Option<Hwnd>) as isize);
             if let Some(hwnd) = target {
-                if IsZoomed(hwnd) != 0 { ShowWindowAsync(hwnd, 9); std::thread::sleep(std::time::Duration::from_millis(300)); }
-                SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 960, 720, SWP_NOMOVE | SWP_NOACTIVATE);
+                if IsZoomed(hwnd) != 0 {
+                    ShowWindowAsync(hwnd, 9);
+                    std::thread::sleep(std::time::Duration::from_millis(300));
+                }
+                SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    960,
+                    720,
+                    SWP_NOMOVE | SWP_NOACTIVATE,
+                );
             }
         }
     }
@@ -166,66 +204,106 @@ fn is_adb_device_ready(adb: &Path) -> bool {
 }
 
 fn ensure_adb_connected(adb: &Path) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
     let _guard = ADB_INIT_LOCK.lock().map_err(|_| "ADB lock poisoned")?;
 
     if is_adb_device_ready(adb) {
+        diag(&format!("ADB уже подключён ({ADB_TARGET})"));
         ensure_airplane_mode(adb);
         return Ok(());
     }
 
-    let _ = std::process::Command::new(adb)
-        .creation_flags(CREATE_NO_WINDOW)
-        .args(["connect", ADB_TARGET])
-        .output();
+    diag(&format!(
+        "ADB не готов, пробую connect {ADB_TARGET}; WSA: {}",
+        wsa_running()
+    ));
+    let first = adb_raw(adb).args(["connect", ADB_TARGET]).output();
+    diag(&format!(
+        "connect #1: {:?}",
+        first.as_ref().map(|out| format!(
+            "exit={:?} stdout={:?} stderr={:?}",
+            out.status.code(),
+            String::from_utf8_lossy(&out.stdout).trim(),
+            String::from_utf8_lossy(&out.stderr).trim()
+        ))
+    ));
     if is_adb_device_ready(adb) {
+        diag("connect #1 успешен");
         ensure_airplane_mode(adb);
         return Ok(());
     }
 
-    let client = Path::new(env!("CARGO_MANIFEST_DIR")).parent().ok_or("Project directory not found")?.join("wsa").join("WsaClient").join("WsaClient.exe");
-    let _ = std::process::Command::new(client)
+    let client = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or("Project directory not found")?
+        .join("wsa")
+        .join("WsaClient")
+        .join("WsaClient.exe");
+    diag(&format!("Запуск WSA через {:?}", client));
+    use std::os::windows::process::CommandExt;
+    let launch = std::process::Command::new(client)
         .creation_flags(CREATE_NO_WINDOW)
         .args(["/launch", "wsa://com.android.settings"])
         .spawn();
+    diag(&format!(
+        "WsaClient spawn: {:?}",
+        launch.as_ref().map(|c| c.id())
+    ));
 
-    for _ in 0..25 {
+    for attempt in 1..=25 {
         std::thread::sleep(std::time::Duration::from_secs(1));
-        let _ = std::process::Command::new(adb)
-            .creation_flags(CREATE_NO_WINDOW)
-            .args(["connect", ADB_TARGET])
-            .output();
-        if is_adb_device_ready(adb) {
+        let out = adb_raw(adb).args(["connect", ADB_TARGET]).output();
+        let ready = is_adb_device_ready(adb);
+        diag(&format!(
+            "connect #{}/25: ready={} {:?}",
+            attempt + 1,
+            ready,
+            out.as_ref()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        ));
+        if ready {
             ensure_airplane_mode(adb);
             let _ = adb_cmd(adb)
                 .args(["shell", "am", "force-stop", "com.android.settings"])
                 .status();
+            diag("ADB подключён после ожидания WSA");
             return Ok(());
         }
     }
 
-    Err(format!(
-        "Не удалось запустить WSA и подключиться к ADB ({ADB_TARGET})"
-    ))
+    let message = format!("Не удалось запустить WSA и подключиться к ADB ({ADB_TARGET})");
+    diag(&format!("ОШИБКА: {message}; WSA запущен={}", wsa_running()));
+    Err(message)
 }
 
 #[tauri::command]
 pub async fn stop_meitu() -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(|| {
         let adb = adb_path()?;
-        if !is_adb_device_ready(&adb) { return Ok(()); }
-        let status = adb_cmd(&adb).args(["shell", "am", "force-stop", "com.mt.mtxx.mtxx"])
-            .status().map_err(|e| e.to_string())?;
-        if status.success() { Ok(()) } else { Err("Не удалось закрыть Meitu".into()) }
-    }).await.map_err(|e| e.to_string())?
+        if !is_adb_device_ready(&adb) {
+            return Ok(());
+        }
+        let status = adb_cmd(&adb)
+            .args(["shell", "am", "force-stop", "com.mt.mtxx.mtxx"])
+            .status()
+            .map_err(|e| e.to_string())?;
+        if status.success() {
+            Ok(())
+        } else {
+            Err("Не удалось закрыть Meitu".into())
+        }
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 pub fn shutdown_wsa() {
     use std::os::windows::process::CommandExt;
     if let Some(project) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
         let client = project.join("wsa").join("WsaClient").join("WsaClient.exe");
-        let _ = std::process::Command::new(client).creation_flags(CREATE_NO_WINDOW)
-            .arg("/shutdown").spawn();
+        let _ = std::process::Command::new(client)
+            .creation_flags(CREATE_NO_WINDOW)
+            .arg("/shutdown")
+            .spawn();
     }
 }
 
@@ -238,11 +316,16 @@ fn ensure_meitu_running(adb: &Path, small: bool) -> Result<bool, String> {
     let is_running = pid
         .as_ref()
         .is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty());
+    diag(&format!(
+        "pidof com.mt.mtxx.mtxx: running={is_running} out={:?}",
+        pid.as_ref()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+    ));
     if is_running {
         return Ok(false);
     }
 
-    let _ = adb_cmd(adb)
+    let start = adb_cmd(adb)
         .args([
             "shell",
             "am",
@@ -251,11 +334,19 @@ fn ensure_meitu_running(adb: &Path, small: bool) -> Result<bool, String> {
             "com.mt.mtxx.mtxx/.alias.MainActivity",
         ])
         .status();
+    diag(&format!(
+        "am start MainActivity: {:?}",
+        start.as_ref().map(|s| s.to_string())
+    ));
 
     for _ in 0..16 {
         std::thread::sleep(std::time::Duration::from_millis(250));
         #[cfg(target_os = "windows")]
-        if small { win32_window::ensure_meitu_small(); } else { win32_window::ensure_meitu_maximized(); }
+        if small {
+            win32_window::ensure_meitu_small();
+        } else {
+            win32_window::ensure_meitu_maximized();
+        }
         let check = adb_cmd(adb)
             .args(["shell", "pidof", "com.mt.mtxx.mtxx"])
             .output();
@@ -287,10 +378,58 @@ pub async fn ensure_meitu_launched() -> Result<bool, String> {
     .map_err(|e| e.to_string())?
 }
 
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BridgeStatus {
+    pub adb_ready: bool,
+    pub adb_target: String,
+    pub adb_connect_error: String,
+    pub wsa_running: bool,
+    pub meitu_pid: String,
+}
+
 #[tauri::command]
-pub fn check_bridge_status() -> Result<bool, String> {
+pub fn check_bridge_status() -> Result<BridgeStatus, String> {
     let adb = adb_path()?;
-    Ok(is_adb_device_ready(&adb))
+    let adb_ready = is_adb_device_ready(&adb);
+    let adb_connect_error = if adb_ready {
+        String::new()
+    } else {
+        adb_raw(&adb)
+            .args(["connect", ADB_TARGET])
+            .output()
+            .map(|out| {
+                format!(
+                    "{}{}",
+                    String::from_utf8_lossy(&out.stdout),
+                    String::from_utf8_lossy(&out.stderr)
+                )
+                .trim()
+                .to_string()
+            })
+            .unwrap_or_else(|e| e.to_string())
+    };
+    let meitu_pid = if adb_ready {
+        adb_cmd(&adb)
+            .args(["shell", "pidof", "com.mt.mtxx.mtxx"])
+            .output()
+            .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
+            .unwrap_or_default()
+    } else {
+        String::new()
+    };
+    let status = BridgeStatus {
+        adb_ready,
+        adb_target: ADB_TARGET.to_string(),
+        adb_connect_error,
+        wsa_running: wsa_running(),
+        meitu_pid,
+    };
+    diag(&format!(
+        "check_bridge_status: adb_ready={} wsa={} pid={:?} error={:?}",
+        status.adb_ready, status.wsa_running, status.meitu_pid, status.adb_connect_error
+    ));
+    Ok(status)
 }
 
 fn capture_rgba(adb: &Path) -> Option<(i32, i32, Vec<u8>)> {
@@ -684,13 +823,21 @@ pub async fn open_photo_in_meitu(
     tauri::async_runtime::spawn_blocking(move || {
         let mut logs = Vec::new();
         let adb = adb_path()?;
+        let small = calibration.unwrap_or(false);
+        diag(&format!(
+            "▶ open_photo_in_meitu: path={path:?} calibration={small} adb={adb:?}"
+        ));
 
         emit_progress(&app, "Подключение к WSA и Meitu...", 10, 15);
         ensure_adb_connected(&adb)?;
         ensure_airplane_mode(&adb);
+        diag("этап: ADB подключён, airplane mode применён");
         emit_progress(&app, "Проверка процесса Meitu...", 18, 12);
-        if ensure_meitu_running(&adb, calibration.unwrap_or(false))? {
+        if ensure_meitu_running(&adb, small)? {
             logs.push("Meitu был закрыт — выполнен автозапуск".to_string());
+            diag("этап: Meitu был не запущен, выполнен автозапуск");
+        } else {
+            diag("этап: Meitu уже запущен");
         }
 
         emit_progress(&app, "Отправка фото в Android...", 25, 10);
@@ -716,12 +863,17 @@ pub async fn open_photo_in_meitu(
             .output()
             .map_err(|e| format!("ADB push: {e}"))?;
         if !push.status.success() {
+            diag(&format!(
+                "ОШИБКА adb push: {}",
+                String::from_utf8_lossy(&push.stderr).trim()
+            ));
             return Err(format!(
                 "ADB push failed: {}",
                 String::from_utf8_lossy(&push.stderr)
             ));
         }
         logs.push(format!("Файл отправлен: {remote_path}"));
+        diag(&format!("этап: файл отправлен {remote_path}"));
 
         let _ = adb_cmd(&adb)
             .args([
@@ -760,8 +912,12 @@ pub async fn open_photo_in_meitu(
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
 
-        let id = media_id.ok_or("Photo was pushed, but MediaStore did not index it in time")?;
+        let id = media_id.ok_or_else(|| {
+            diag("ОШИБКА: MediaStore не проиндексировал фото вовремя");
+            "Photo was pushed, but MediaStore did not index it in time".to_string()
+        })?;
         let content_uri = format!("content://media/external/images/media/{id}");
+        diag(&format!("этап: MediaStore id={id}, uri={content_uri}"));
 
         emit_progress(&app, "Открытие редактора Meitu...", 40, 8);
         let start = adb_cmd(&adb)
@@ -783,14 +939,23 @@ pub async fn open_photo_in_meitu(
             .output()
             .map_err(|e| format!("ADB start: {e}"))?;
         if !start.status.success() {
+            diag(&format!(
+                "ОШИБКА запуска activity: stdout={:?} stderr={:?}",
+                String::from_utf8_lossy(&start.stdout).trim(),
+                String::from_utf8_lossy(&start.stderr).trim()
+            ));
             return Err(format!(
                 "Failed to open photo in Meitu: {}",
                 String::from_utf8_lossy(&start.stderr)
             ));
         }
+        diag(&format!(
+            "этап: activity запущена, stdout={:?}",
+            String::from_utf8_lossy(&start.stdout).trim()
+        ));
 
         #[cfg(target_os = "windows")]
-        if calibration.unwrap_or(false) { win32_window::ensure_meitu_small(); } else { win32_window::ensure_meitu_maximized(); }
+        if small { win32_window::ensure_meitu_small(); } else { win32_window::ensure_meitu_maximized(); }
 
         let mut frame = None;
         for _ in 0..12 {
@@ -801,17 +966,23 @@ pub async fn open_photo_in_meitu(
             }
         }
 
-        if calibration.unwrap_or(false) {
-            frame.ok_or("Не удалось определить окно Meitu")?;
+        if small {
+            let frame = frame.ok_or_else(|| {
+                diag("ОШИБКА: границы окна Meitu не определены за 3 с");
+                "Не удалось определить окно Meitu".to_string()
+            })?;
+            diag(&format!("этап (calibration): frame={frame:?}, готово"));
             return Ok(MeituProcessResult { processed_path: None, logs });
         }
         let processed_path;
         if let Some(frame) = frame {
+            diag(&format!("этап: границы окна Meitu {frame:?}"));
             emit_progress(&app, "Переключение в «Ретушь»...", 55, 6);
             let mut retouch_pt = None;
             for _ in 0..16 {
                 if dismiss_unsaved_dialog_if_present(&adb) {
                     logs.push("Диалог несохранённых фото: нажата «Отмена»".to_string());
+                    diag("этап: диалог несохранённых фото закрыт");
                 }
                 if let Some(pt) = find_retouch_button_center(&adb, frame) {
                     retouch_pt = Some(pt);
@@ -819,6 +990,7 @@ pub async fn open_photo_in_meitu(
                 }
                 std::thread::sleep(std::time::Duration::from_millis(150));
             }
+            diag(&format!("этап: кнопка «Ретушь» найдена = {retouch_pt:?}"));
 
             let mut switched_to_retouch = false;
             if let Some((rx, ry)) = retouch_pt {
@@ -842,6 +1014,7 @@ pub async fn open_photo_in_meitu(
                 }
             }
 
+            diag(&format!("этап: переключение в «Ретушь» = {switched_to_retouch}"));
             if switched_to_retouch {
                 emit_progress(&app, "Запуск «Авто»...", 68, 4);
                 std::thread::sleep(std::time::Duration::from_millis(400));
@@ -877,18 +1050,22 @@ pub async fn open_photo_in_meitu(
                         return Err(logs.join("\n"));
                     }
                 } else {
+                    diag(&format!("ОШИБКА: ползунок «Авто» не найден, frame={frame:?}"));
                     logs.push(format!("Не удалось открыть или распознать ползунок «Авто». Границы окна Meitu: {frame:?}"));
                     return Err(logs.join("\n"));
                 }
             } else {
+                diag(&format!("ОШИБКА: раздел «Ретушь» не открыт, frame={frame:?}"));
                 logs.push(format!("Не удалось открыть раздел «Ретушь». Границы окна Meitu: {frame:?}"));
                 return Err(logs.join("\n"));
             }
         } else {
+            diag("ОШИБКА: границы окна редактора Meitu не определены");
             logs.push("Не удалось определить границы окна редактора Meitu".to_string());
             return Err(logs.join("\n"));
         }
 
+        diag(&format!("✓ open_photo_in_meitu: processed_path={processed_path:?}"));
         emit_progress(&app, "Готово", 100, 0);
         Ok(MeituProcessResult {
             processed_path,
@@ -956,52 +1133,106 @@ pub async fn save_meitu_photo() -> Result<MeituProcessResult, String> {
     .map_err(|e| e.to_string())?
 }
 
-
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
-pub struct MeituPreview { bytes: Vec<u8>, width: u32, height: u32 }
+pub struct MeituPreview {
+    bytes: Vec<u8>,
+    width: u32,
+    height: u32,
+}
 
 #[tauri::command]
 pub async fn meitu_preview() -> Result<MeituPreview, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let adb = adb_path()?;
-        let frame = get_meitu_frame(&adb)?;
-        let (w, h, rgba) = capture_rgba(&adb).ok_or("Не удалось получить снимок Meitu")?;
-        if frame[0] < 0 || frame[1] < 0 || frame[2] > w || frame[3] > h { return Err("Окно Meitu за пределами экрана Android".into()); }
-        let image = image::RgbaImage::from_raw(w as u32, h as u32, rgba).ok_or("Некорректный снимок")?;
-        let width = (frame[2]-frame[0]) as u32; let height = (frame[3]-frame[1]) as u32;
-        let crop = image::imageops::crop_imm(&image, frame[0] as u32, frame[1] as u32, width, height).to_image();
+        let frame = get_meitu_frame(&adb).map_err(|e| {
+            diag(&format!("meitu_preview: ошибка границ окна: {e}"));
+            e
+        })?;
+        let (w, h, rgba) = capture_rgba(&adb).ok_or_else(|| {
+            diag("meitu_preview: capture_rgba вернул пустой результат");
+            "Не удалось получить снимок Meitu".to_string()
+        })?;
+        if frame[0] < 0 || frame[1] < 0 || frame[2] > w || frame[3] > h {
+            return Err("Окно Meitu за пределами экрана Android".into());
+        }
+        let image =
+            image::RgbaImage::from_raw(w as u32, h as u32, rgba).ok_or("Некорректный снимок")?;
+        let width = (frame[2] - frame[0]) as u32;
+        let height = (frame[3] - frame[1]) as u32;
+        let crop =
+            image::imageops::crop_imm(&image, frame[0] as u32, frame[1] as u32, width, height)
+                .to_image();
         let mut bytes = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(crop).write_to(&mut bytes, image::ImageFormat::Png).map_err(|e| e.to_string())?;
-        Ok(MeituPreview { bytes: bytes.into_inner(), width, height })
-    }).await.map_err(|e| e.to_string())?
+        image::DynamicImage::ImageRgba8(crop)
+            .write_to(&mut bytes, image::ImageFormat::Png)
+            .map_err(|e| e.to_string())?;
+        Ok(MeituPreview {
+            bytes: bytes.into_inner(),
+            width,
+            height,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub async fn meitu_preview_tap(x: f32, y: f32) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        if !x.is_finite() || !y.is_finite() || !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) { return Err("Некорректные координаты".into()); }
-        let adb = adb_path()?; let frame = get_meitu_frame(&adb)?;
-        adb_tap_rel(&adb, frame, x, y)?; Ok(())
-    }).await.map_err(|e| e.to_string())?
+        if !x.is_finite()
+            || !y.is_finite()
+            || !(0.0..=1.0).contains(&x)
+            || !(0.0..=1.0).contains(&y)
+        {
+            return Err("Некорректные координаты".into());
+        }
+        let adb = adb_path()?;
+        let frame = get_meitu_frame(&adb)?;
+        adb_tap_rel(&adb, frame, x, y)?;
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
-pub struct MeituMacroStep { x: f32, y: f32, delay_ms: u64 }
+pub struct MeituMacroStep {
+    x: f32,
+    y: f32,
+    delay_ms: u64,
+}
 
 #[tauri::command]
-pub async fn replay_meitu_macro(steps: Vec<MeituMacroStep>, width: i32, height: i32) -> Result<(), String> {
+pub async fn replay_meitu_macro(
+    steps: Vec<MeituMacroStep>,
+    width: i32,
+    height: i32,
+) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        if steps.is_empty() || steps.len() > 200 { return Err("Макрос должен содержать от 1 до 200 шагов".into()); }
+        if steps.is_empty() || steps.len() > 200 {
+            return Err("Макрос должен содержать от 1 до 200 шагов".into());
+        }
         let adb = adb_path()?;
         for step in steps {
-            if !step.x.is_finite() || !step.y.is_finite() || !(0.0..=1.0).contains(&step.x) || !(0.0..=1.0).contains(&step.y) || step.delay_ms > 30000 { return Err("Некорректный шаг макроса".into()); }
+            if !step.x.is_finite()
+                || !step.y.is_finite()
+                || !(0.0..=1.0).contains(&step.x)
+                || !(0.0..=1.0).contains(&step.y)
+                || step.delay_ms > 30000
+            {
+                return Err("Некорректный шаг макроса".into());
+            }
             std::thread::sleep(std::time::Duration::from_millis(step.delay_ms));
             let frame = get_meitu_frame(&adb)?;
-            if frame[2]-frame[0] != width || frame[3]-frame[1] != height { return Err("Размер окна Meitu изменился: повторите настройку макроса".into()); }
+            if frame[2] - frame[0] != width || frame[3] - frame[1] != height {
+                return Err("Размер окна Meitu изменился: повторите настройку макроса".into());
+            }
             adb_tap_rel(&adb, frame, step.x, step.y)?;
         }
         Ok(())
-    }).await.map_err(|e| e.to_string())?
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }

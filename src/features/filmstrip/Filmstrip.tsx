@@ -38,24 +38,39 @@ export const Filmstrip: React.FC = () => {
 
   const confirmDelete = async () => {
     if (!project || !deleting || deleteBusy || useEditorStore.getState().isProcessing) return;
-    setDeleteBusy(true); setDeleteError("");
+    setDeleteBusy(true);
+    setDeleteError("");
     try {
       const updated = await deleteProjectPhoto(project.id, deleting.id);
       useEditorStore.setState((state) => {
         if (state.project?.id !== project.id) return state;
         const deletedIndex = state.photos.findIndex((photo) => photo.id === deleting.id);
-        const nextId = state.activePhotoId === deleting.id
-          ? updated.photos[Math.min(deletedIndex, updated.photos.length - 1)]?.id ?? null
-          : state.activePhotoId;
+        const nextId =
+          state.activePhotoId === deleting.id
+            ? (updated.photos[Math.min(deletedIndex, updated.photos.length - 1)]?.id ?? null)
+            : state.activePhotoId;
         return { project: updated, photos: updated.photos, activePhotoId: nextId };
       });
       setDeleting(null);
-    } catch (error) { setDeleteError(String(error)); } finally { setDeleteBusy(false); }
+    } catch (error) {
+      setDeleteError(String(error));
+    } finally {
+      setDeleteBusy(false);
+    }
   };
 
   return (
     <footer className="flex h-24 w-full shrink-0 items-center border-t border-white/[0.12] bg-[#1C1C1E]/45 px-3 backdrop-blur-2xl backdrop-saturate-180">
-      {deleting && <StudioConfirmDialog title="Удалить фотографию?" description={`Фото «${deleting.name}», его исходник и все обработанные версии будут удалены из проекта с диска без возможности восстановления. Оригинальный файл, выбранный при импорте, останется на месте.`} busy={deleteBusy} error={deleteError} onCancel={() => setDeleting(null)} onConfirm={() => void confirmDelete()} />}
+      {deleting && (
+        <StudioConfirmDialog
+          title="Удалить фотографию?"
+          description={`Фото «${deleting.name}», его исходник и все обработанные версии будут удалены из проекта с диска без возможности восстановления. Оригинальный файл, выбранный при импорте, останется на месте.`}
+          busy={deleteBusy}
+          error={deleteError}
+          onCancel={() => setDeleting(null)}
+          onConfirm={() => void confirmDelete()}
+        />
+      )}
       {photos.length === 0 ? (
         <div className="flex h-full w-full items-center justify-center text-[12px] text-white/25" />
       ) : (
@@ -91,9 +106,21 @@ export const Filmstrip: React.FC = () => {
                     }`}
                     draggable={false}
                   />
-                  {!isProcessing && <div className="absolute right-0 top-0 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100" onClick={(event) => event.stopPropagation()}>
-                    <StudioIconButton icon={X} label={`Удалить фото ${photo.name}`} onClick={() => { setDeleteError(""); setDeleting(photo); }} />
-                  </div>}
+                  {!isProcessing && (
+                    <div
+                      className="absolute right-0 top-0 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100"
+                      onClick={(event) => event.stopPropagation()}
+                    >
+                      <StudioIconButton
+                        icon={X}
+                        label={`Удалить фото ${photo.name}`}
+                        onClick={() => {
+                          setDeleteError("");
+                          setDeleting(photo);
+                        }}
+                      />
+                    </div>
+                  )}
                   {isCurrentProcessing && (
                     <div className="pointer-events-none absolute inset-0 overflow-hidden">
                       <div className="animate-shimmer-pingpong absolute inset-y-0 w-[140%] bg-gradient-to-r from-transparent via-white/[0.22] to-transparent" />

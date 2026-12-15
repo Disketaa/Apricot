@@ -24,9 +24,9 @@ export const StudioButton: React.FC<StudioButtonProps> = ({
     ? "bg-[#0A84FF]/20 text-white ring-1 ring-inset ring-[#0A84FF]"
     : variant === "destructive"
       ? "bg-[#C93636] text-white ring-1 ring-inset ring-white/15 hover:bg-[#E04444]"
-    : variant === "primary"
-      ? "bg-[#0A84FF] text-white ring-1 ring-inset ring-white/20 hover:bg-[#1E8EFF]"
-      : "bg-[#2C2C2E]/90 text-white/90 ring-1 ring-inset ring-white/[0.08] hover:bg-[#3A3A3C] hover:text-white";
+      : variant === "primary"
+        ? "bg-[#0A84FF] text-white ring-1 ring-inset ring-white/20 hover:bg-[#1E8EFF]"
+        : "bg-[#2C2C2E]/90 text-white/90 ring-1 ring-inset ring-white/[0.08] hover:bg-[#3A3A3C] hover:text-white";
 
   const layoutClass = tile
     ? "aspect-square w-full flex-col gap-1.5 px-1.5 py-2 text-[11px]"

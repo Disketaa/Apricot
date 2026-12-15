@@ -21,8 +21,28 @@ export interface MeituAutoParams {
   filter: number;
 }
 
+export interface BridgeStatus {
+  adbReady: boolean;
+  adbTarget: string;
+  adbConnectError: string;
+  wsaRunning: boolean;
+  meituPid: string;
+}
+
+async function loggedInvoke<T>(command: string, args: Record<string, unknown> = {}): Promise<T> {
+  console.log(`[Apricot][tauri] -> ${command}`, args);
+  try {
+    const result = await invoke<T>(command, args);
+    console.log(`[Apricot][tauri] <- ${command}: ok`);
+    return result;
+  } catch (error) {
+    console.error(`[Apricot][tauri] !! ${command}:`, error);
+    throw error;
+  }
+}
+
 export async function ensureMeituLaunched(): Promise<boolean> {
-  return invoke<boolean>("ensure_meitu_launched");
+  return loggedInvoke<boolean>("ensure_meitu_launched");
 }
 
 export async function pickPhotos(): Promise<PhotoItem[]> {
@@ -34,15 +54,15 @@ export async function openPhotoInMeitu(
   params: MeituAutoParams,
   calibration = false
 ): Promise<MeituProcessResult> {
-  return invoke<MeituProcessResult>("open_photo_in_meitu", { path, params, calibration });
+  return loggedInvoke<MeituProcessResult>("open_photo_in_meitu", { path, params, calibration });
 }
 
 export async function applyMeituAuto(params: MeituAutoParams): Promise<MeituProcessResult> {
-  return invoke<MeituProcessResult>("apply_meitu_auto", { ...params });
+  return loggedInvoke<MeituProcessResult>("apply_meitu_auto", { ...params });
 }
 
 export async function saveMeituPhoto(): Promise<MeituProcessResult> {
-  return invoke<MeituProcessResult>("save_meitu_photo");
+  return loggedInvoke<MeituProcessResult>("save_meitu_photo");
 }
 
 export function onMeituProgress(handler: (progress: MeituProgress) => void): Promise<UnlistenFn> {
@@ -56,14 +76,23 @@ export const importProjectPhotos = (projectId: string, photos: PhotoItem[]) =>
 export const saveProjectResult = (projectId: string, photoId: string, source: string) =>
   invoke<Project>("save_project_result", { projectId, photoId, source });
 
-export const stopMeitu = () => invoke<void>("stop_meitu");
+export const stopMeitu = () => loggedInvoke<void>("stop_meitu");
 
 export const deleteProject = (projectId: string) => invoke<void>("delete_project", { projectId });
-export const deleteProjectPhoto = (projectId: string, photoId: string) => invoke<Project>("delete_project_photo", { projectId, photoId });
+export const deleteProjectPhoto = (projectId: string, photoId: string) =>
+  invoke<Project>("delete_project_photo", { projectId, photoId });
 
-export interface MeituMacroStep { x: number; y: number; delayMs: number }
-export const getMeituPreview = () => invoke<{ bytes: number[]; width: number; height: number }>("meitu_preview");
-export const tapMeituPreview = (x: number, y: number) => invoke<void>("meitu_preview_tap", { x, y });
-export const replayMeituMacro = (steps: MeituMacroStep[], width: number, height: number) => invoke<void>("replay_meitu_macro", { steps, width, height });
+export interface MeituMacroStep {
+  x: number;
+  y: number;
+  delayMs: number;
+}
+export const getMeituPreview = () =>
+  loggedInvoke<{ bytes: number[]; width: number; height: number }>("meitu_preview");
+export const tapMeituPreview = (x: number, y: number) =>
+  loggedInvoke<void>("meitu_preview_tap", { x, y });
+export const replayMeituMacro = (steps: MeituMacroStep[], width: number, height: number) =>
+  loggedInvoke<void>("replay_meitu_macro", { steps, width, height });
 
-export const getMacroReferencePhoto = () => invoke<string>("macro_reference_photo");
+export const getMacroReferencePhoto = () => loggedInvoke<string>("macro_reference_photo");
+export const checkBridgeStatus = () => loggedInvoke<BridgeStatus>("check_bridge_status");
