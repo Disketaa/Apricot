@@ -15,11 +15,16 @@ pub const RETRY_INTERVAL_MS: u64 = 1000;
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const POLL_INTERVAL_MS: u64 = 25;
+#[cfg(not(debug_assertions))]
+const WSA_SHUTDOWN_TIMEOUT_SECS: u64 = 30;
+#[cfg(not(debug_assertions))]
+const WSA_SHUTDOWN_POLL_MS: u64 = 500;
 const LOG_FILE_NAME: &str = "adb_connection.log";
 const MAX_LOG_FRAGMENT: usize = 300;
 static ADB_INIT_LOCK: Mutex<()> = Mutex::new(());
 static WSA_COMMAND_LOCK: Mutex<()> = Mutex::new(());
 static APP_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
+static SHUTDOWN_TASK_STARTED: AtomicBool = AtomicBool::new(false);
 static AIRPLANE_MODE_APPLIED: AtomicBool = AtomicBool::new(false);
 static LOG_FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
 static CAPTURE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -395,8 +400,63 @@ pub fn begin_app_shutdown() {
     APP_SHUTTING_DOWN.store(true, Ordering::Release);
 }
 
+pub fn begin_app_shutdown_once() -> bool {
+    if SHUTDOWN_TASK_STARTED.swap(true, Ordering::AcqRel) {
+        return false;
+    }
+    begin_app_shutdown();
+    true
+}
+
+pub fn log_shutdown(message: &str) {
+    log_connection("SHUTDOWN", message);
+}
+
 fn app_shutting_down() -> bool {
     APP_SHUTTING_DOWN.load(Ordering::Acquire)
+}
+
+#[cfg(not(debug_assertions))]
+fn process_running(image: &str, deadline: Instant) -> bool {
+    let timeout = command_budget(budget_remaining(deadline));
+    if timeout.is_zero() {
+        return true; // unknown past the deadline: assume still running
+    }
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new("tasklist");
+    cmd.args(["/FI", &format!("IMAGENAME eq {image}"), "/NH"])
+        .creation_flags(CREATE_NO_WINDOW);
+    let result = run_command(&mut cmd, timeout);
+    if result.timed_out || result.exit_code != Some(0) {
+        return true; // unknown: never claim released on a failed probe
+    }
+    result.stdout.to_lowercase().contains(&image.to_lowercase())
+}
+
+#[cfg(not(debug_assertions))]
+fn remaining_wsa_processes(deadline: Instant) -> Vec<&'static str> {
+    ["WsaClient.exe", "vmmemWSA"]
+        .into_iter()
+        .filter(|image| process_running(image, deadline))
+        .collect()
+}
+
+/// Directly spawning the package exe bypasses WSA package activation and dies
+/// with STATUS_DLL_NOT_FOUND; the WindowsApps execution alias activates the
+/// package properly. Prefer the alias, fall back to the extracted exe.
+#[allow(dead_code)]
+fn resolve_shutdown_client(alias: Option<PathBuf>, direct: Option<PathBuf>) -> Option<PathBuf> {
+    match alias {
+        Some(path) if path.is_file() => Some(path),
+        _ => direct.filter(|path| path.is_file()),
+    }
+}
+
+#[cfg(not(debug_assertions))]
+fn shutdown_client_path() -> Option<PathBuf> {
+    let alias = std::env::var_os("LOCALAPPDATA")
+        .map(|base| PathBuf::from(base).join("Microsoft").join("WindowsApps").join("WsaClient.exe"));
+    resolve_shutdown_client(alias, wsa_client_path())
 }
 
 fn launch_wsa_once() {
@@ -434,29 +494,101 @@ fn launch_wsa_once() {
     }
 }
 
-pub fn shutdown_wsa() {
+pub fn shutdown_wsa() -> Result<u128, String> {
     begin_app_shutdown();
-    let Some(client) = wsa_client_path() else {
-        log_connection("WSA", "shutdown skipped: project directory not found");
-        return;
-    };
-    if !client.is_file() {
-        log_connection("WSA", "shutdown skipped: WsaClient.exe not found");
-        return;
+
+    #[cfg(debug_assertions)]
+    {
+        log_shutdown("dev build: WSA left running, no /shutdown sent");
+        return Ok(0);
     }
-    let _guard = match WSA_COMMAND_LOCK.lock() {
-        Ok(guard) => guard,
-        Err(_) => {
-            log_connection("WSA", "shutdown skipped: WSA command lock poisoned");
-            return;
+
+    #[cfg(not(debug_assertions))]
+    {
+        let started = Instant::now();
+        let deadline = started + Duration::from_secs(WSA_SHUTDOWN_TIMEOUT_SECS);
+
+        let Some(client) = shutdown_client_path() else {
+            let message = "WSA shutdown failed: no usable WsaClient.exe (WindowsApps alias or project wsa/WsaClient)".to_string();
+            log_shutdown(&message);
+            return Err(message);
+        };
+        log_shutdown(&format!(
+            "WsaClient path={:?} exists={}",
+            client,
+            client.is_file()
+        ));
+        if !client.is_file() {
+            let message = format!(
+                "WSA shutdown failed: WsaClient.exe not found at {}",
+                client.display()
+            );
+            log_shutdown(&message);
+            return Err(message);
         }
-    };
-    use std::os::windows::process::CommandExt;
-    let mut cmd = Command::new(client);
-    cmd.creation_flags(CREATE_NO_WINDOW).arg("/shutdown");
-    match cmd.spawn() {
-        Ok(child) => log_connection("WSA", &format!("shutdown spawned pid={}", child.id())),
-        Err(e) => log_connection("WSA", &format!("shutdown failed: {e}")),
+
+        let guard = match WSA_COMMAND_LOCK.lock() {
+            Ok(guard) => guard,
+            Err(_) => {
+                let message = "WSA shutdown failed: WSA command lock poisoned".to_string();
+                log_shutdown(&message);
+                return Err(message);
+            }
+        };
+        use std::os::windows::process::CommandExt;
+        let mut cmd = Command::new(&client);
+        cmd.creation_flags(CREATE_NO_WINDOW).arg("/shutdown");
+        // /shutdown itself waits for the VM to stop (measured ~11.4 s), so it
+        // gets the whole remaining budget, not the 5 s ADB command cap.
+        let shutdown_budget = budget_remaining(deadline)
+            .saturating_sub(Duration::from_millis(100));
+        let result = run_command(&mut cmd, shutdown_budget);
+        log_connection(
+            "WSA",
+            &format!(
+                "shutdown command exit_code={:?} duration_ms={} stdout={:?} stderr={:?}",
+                result.exit_code,
+                result.duration_ms,
+                truncate(&result.stdout),
+                truncate(&result.stderr)
+            ),
+        );
+        drop(guard);
+
+        if !result.success {
+            let remaining = remaining_wsa_processes(deadline);
+            let message = format!(
+                "WSA /shutdown failed exit_code={:?} timed_out={} detail={}: remaining={remaining:?}",
+                result.exit_code,
+                result.timed_out,
+                describe_result(&result)
+            );
+            log_shutdown(&message);
+            return Err(message);
+        }
+
+        loop {
+            let remaining = remaining_wsa_processes(deadline);
+            let elapsed_ms = started.elapsed().as_millis();
+            log_shutdown(&format!(
+                "poll elapsed_ms={elapsed_ms} remaining={remaining:?}"
+            ));
+            if remaining.is_empty() {
+                log_shutdown(&format!("WSA resources released elapsed_ms={elapsed_ms}"));
+                return Ok(elapsed_ms);
+            }
+            if Instant::now() >= deadline {
+                let message = format!(
+                    "WSA shutdown budget exceeded ({} ms): remaining={remaining:?}; reason=WsaClient/vmmemWSA still running after /shutdown",
+                    WSA_SHUTDOWN_TIMEOUT_SECS * 1000
+                );
+                log_shutdown(&message);
+                return Err(message);
+            }
+            sleep_bounded(
+                Duration::from_millis(WSA_SHUTDOWN_POLL_MS).min(budget_remaining(deadline)),
+            );
+        }
     }
 }
 
@@ -570,6 +702,10 @@ pub(crate) fn format_connection_error(
 }
 
 pub fn ensure_adb_connected(adb: &Path) -> Result<(), String> {
+    if app_shutting_down() {
+        log_connection("ADB", "connection refused: application shutting down");
+        return Err("Application is shutting down".to_string());
+    }
     let start = Instant::now();
     let deadline = start + Duration::from_secs(CONNECTION_TIMEOUT_SECS);
 
@@ -845,6 +981,27 @@ mod tests {
     #[test]
     fn command_budget_zero_when_remaining_too_small() {
         assert_eq!(command_budget(Duration::from_millis(50)), Duration::ZERO);
+    }
+
+    #[test]
+    fn shutdown_client_prefers_existing_alias() {
+        let dir = std::env::temp_dir().join(format!("apricot-wsa-alias-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).expect("temp dir");
+        let alias = dir.join("alias-WsaClient.exe");
+        let direct = dir.join("direct-WsaClient.exe");
+        std::fs::write(&alias, b"").expect("alias file");
+        std::fs::write(&direct, b"").expect("direct file");
+        assert_eq!(
+            resolve_shutdown_client(Some(alias.clone()), Some(direct.clone())),
+            Some(alias)
+        );
+        let missing = dir.join("nope.exe");
+        assert_eq!(
+            resolve_shutdown_client(Some(missing), Some(direct.clone())),
+            Some(direct)
+        );
+        assert_eq!(resolve_shutdown_client(None, None), None);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

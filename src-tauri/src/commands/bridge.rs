@@ -159,10 +159,6 @@ pub async fn stop_meitu() -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
-pub fn shutdown_wsa() {
-    crate::commands::adb_connection::shutdown_wsa();
-}
-
 fn ensure_meitu_running(adb: &Path, small: bool) -> Result<bool, String> {
     ensure_adb_connected(adb)?;
 
