@@ -848,19 +848,36 @@ pub async fn open_photo_in_meitu(
         #[cfg(target_os = "windows")]
         if small { win32_window::ensure_meitu_small(); } else { win32_window::ensure_meitu_maximized(); }
 
-        let mut frame = None;
-        for _ in 0..12 {
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            if let Ok(f) = get_meitu_frame(&adb) {
-                frame = Some(f);
-                break;
-            }
-        }
-
         if small {
-            let frame = frame.ok_or_else(|| {
-                diag("ОШИБКА: границы окна Meitu не определены за 3 с");
-                "Не удалось определить окно Meitu".to_string()
+            // Require two consecutive identical portrait rects (250 ms apart)
+            // so stale pre-resize bounds can't slip into calibration.
+            let mut previous: Option<[i32; 4]> = None;
+            let mut stable_frame = None;
+            for _ in 0..12 {
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                match get_meitu_frame(&adb) {
+                    Ok(f) if f[3] - f[1] > f[2] - f[0] => {
+                        if previous == Some(f) {
+                            stable_frame = Some(f);
+                            break;
+                        }
+                        previous = Some(f);
+                    }
+                    Ok(f) => {
+                        diag(&format!(
+                            "ОШИБКА: граница окна Meitu не портретная: {f:?}"
+                        ));
+                        previous = None;
+                    }
+                    Err(e) => {
+                        diag(&format!("граница окна Meitu недоступна: {e}"));
+                        previous = None;
+                    }
+                }
+            }
+            let frame = stable_frame.ok_or_else(|| {
+                diag("ОШИБКА: стабильные границы окна Meitu не получены за 3 с");
+                "Не удалось получить стабильные границы окна Meitu".to_string()
             })?;
             diag(&format!(
                 "этап (calibration): requested_window={}x{}, android_frame={frame:?}, android_size={}x{}, готово",
@@ -870,6 +887,15 @@ pub async fn open_photo_in_meitu(
                 frame[3] - frame[1]
             ));
             return Ok(MeituProcessResult { processed_path: None, logs });
+        }
+
+        let mut frame = None;
+        for _ in 0..12 {
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            if let Ok(f) = get_meitu_frame(&adb) {
+                frame = Some(f);
+                break;
+            }
         }
         let processed_path;
         if let Some(frame) = frame {
