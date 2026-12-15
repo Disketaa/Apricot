@@ -98,6 +98,7 @@ export const MeituMacroPanel: React.FC = () => {
   const [started, setStarted] = useState(false);
   const [diagnostics, setDiagnostics] = useState<BridgeStatus | null>(null);
   const url = useRef("");
+  const lastBytes = useRef<Uint8Array<ArrayBuffer> | null>(null);
   const [refreshing, setRefreshing] = useState(false);
   useEffect(
     () => () => {
@@ -105,13 +106,21 @@ export const MeituMacroPanel: React.FC = () => {
     },
     []
   );
-  const refresh = async () => {
-    setRefreshing(true);
+  const refresh = async (indicate = false) => {
+    if (indicate) setRefreshing(true);
     try {
       const p = await getMeituPreview();
-      const next = URL.createObjectURL(new Blob([new Uint8Array(p.bytes)], { type: "image/png" }));
+      const bytes = new Uint8Array(p.bytes);
+      const same =
+        lastBytes.current !== null &&
+        lastBytes.current.length === bytes.length &&
+        bytes.every((b, i) => b === lastBytes.current?.[i]);
+      if (same) return p;
+      lastBytes.current = bytes;
+      const next = URL.createObjectURL(new Blob([bytes], { type: "image/png" }));
       if (url.current) URL.revokeObjectURL(url.current);
       url.current = next;
+      if (!indicate) setRefreshing(true);
       setSrc(next);
       return p;
     } finally {
@@ -146,7 +155,7 @@ export const MeituMacroPanel: React.FC = () => {
         { face: 100, looks: 50, concealer: 100, texture: 100, filter: 50 },
         true
       );
-      const p = await refresh();
+      const p = await refresh(true);
       console.log("[Apricot][scenario] превью получено:", p.width, p.height);
       setMacro((m) => ({
         ...m,
@@ -190,7 +199,7 @@ export const MeituMacroPanel: React.FC = () => {
         height: p.height,
         steps: [...m.steps, { x, y, delayMs: delay }],
       }));
-      await refresh();
+      await refresh(true);
     } catch (e) {
       console.error("[Apricot][scenario] клик не удался:", e);
       setError(String(e));
@@ -204,7 +213,7 @@ export const MeituMacroPanel: React.FC = () => {
     try {
       console.log("[Apricot][scenario] запуск макроса:", macro.steps.length, "шагов");
       await replayMeituMacro(macro.steps, macro.width, macro.height);
-      await refresh();
+      await refresh(true);
     } catch (e) {
       console.error("[Apricot][scenario] макрос не выполнился:", e);
       setError(String(e));
@@ -354,7 +363,7 @@ export const MeituMacroPanel: React.FC = () => {
               label="Обновить превью"
               variant="secondary"
               disabled={!started || busy}
-              onClick={() => void refresh().catch((e) => setError(String(e)))}
+              onClick={() => void refresh(true).catch((e) => setError(String(e)))}
             />
             {started && (
               <StudioButton
