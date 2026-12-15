@@ -59,10 +59,11 @@ mod win32_window {
     }
 
     const SW_MAXIMIZE: i32 = 3;
-    const HWND_BOTTOM: Hwnd = 1isize as Hwnd;
+    const HWND_TOP: Hwnd = 0isize as Hwnd;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
-    const SWP_NOACTIVATE: u32 = 0x0010;
+    const SM_CXSCREEN: i32 = 0;
+    const SM_CYSCREEN: i32 = 1;
 
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -84,6 +85,7 @@ mod win32_window {
         ) -> Bool;
         fn GetWindowTextW(hWnd: Hwnd, lpString: *mut u16, nMaxCount: i32) -> i32;
         fn GetWindowRect(hWnd: Hwnd, lpRect: *mut Rect) -> Bool;
+        fn GetSystemMetrics(nIndex: i32) -> i32;
     }
 
     unsafe extern "system" fn enum_cb(hwnd: Hwnd, lparam: isize) -> Bool {
@@ -116,14 +118,17 @@ mod win32_window {
                     ShowWindowAsync(hwnd, 9);
                     std::thread::sleep(std::time::Duration::from_millis(300));
                 }
+                // Center on the primary screen and bring to the front.
+                let x = ((GetSystemMetrics(SM_CXSCREEN) - MEITU_WINDOW_WIDTH) / 2).max(0);
+                let y = ((GetSystemMetrics(SM_CYSCREEN) - MEITU_WINDOW_HEIGHT) / 2).max(0);
                 let ok = SetWindowPos(
                     hwnd,
-                    HWND_BOTTOM,
-                    0,
-                    0,
+                    HWND_TOP,
+                    x,
+                    y,
                     MEITU_WINDOW_WIDTH,
                     MEITU_WINDOW_HEIGHT,
-                    SWP_NOMOVE | SWP_NOACTIVATE,
+                    0,
                 );
                 if ok == 0 {
                     super::diag(&format!(
@@ -169,12 +174,12 @@ mod win32_window {
                 }
                 SetWindowPos(
                     hwnd,
-                    HWND_BOTTOM,
+                    HWND_TOP,
                     0,
                     0,
                     0,
                     0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                    SWP_NOMOVE | SWP_NOSIZE,
                 );
             }
         }
