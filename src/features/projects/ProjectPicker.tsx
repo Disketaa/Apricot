@@ -1,12 +1,17 @@
-import apricotLogo from "../../../src-tauri/icons/128x128.png";
+import { MeituMacroPanel } from "@features/meitu/MeituMacroPanel";
 import { createProject, deleteProject, listProjects } from "@shared/lib/tauri";
 import type { Project } from "@shared/types";
 import { StudioButton, StudioConfirmDialog, StudioIconButton, StudioTextInput } from "@shared/ui";
 import { ArrowLeft, FolderOpen, Plus, X } from "lucide-react";
 import React, { useEffect, useState } from "react";
+
 import { useEditorStore } from "@/store/useEditorStore";
 
+import apricotLogo from "../../../src-tauri/icons/128x128.png";
+
 export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) => {
+  const [tab, setTab] = useState<"projects" | "macros">("projects");
+  const processing = useEditorStore((state) => state.isProcessing);
   const [projects, setProjects] = useState<Project[]>([]);
   const [deleting, setDeleting] = useState<Project | null>(null);
   const [deleteError, setDeleteError] = useState("");
@@ -39,11 +44,14 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
     <aside className="flex w-60 shrink-0 flex-col border-r border-white/[0.08] bg-[#171719] p-6">
       <div className="flex items-center gap-3 text-base font-semibold"><img src={apricotLogo} alt="" className="h-9 w-9 object-contain" />Apricot</div>
       <div className="mt-12 text-xs font-medium text-white/40">РАБОЧЕЕ ПРОСТРАНСТВО</div>
-      <div className="mt-4 rounded-lg bg-white/[0.06] px-3 py-2 text-sm text-white/90">Проекты</div>
-      {current && <div className="mt-auto"><StudioButton icon={ArrowLeft} label="Вернуться в редактор" variant="secondary" onClick={onClose} /></div>}
+      <div className="mt-4 flex flex-col gap-2">
+        <StudioButton label="Проекты" variant="secondary" active={tab === "projects"} disabled={processing} onClick={() => setTab("projects")} />
+        <StudioButton label="Сценарии" variant="secondary" active={tab === "macros"} onClick={() => setTab("macros")} />
+      </div>
+      {current && <div className="mt-auto"><StudioButton icon={ArrowLeft} label="Вернуться в редактор" variant="secondary" disabled={processing} onClick={onClose} /></div>}
     </aside>
     <section className="min-w-0 flex-1 overflow-y-auto px-12 py-12">
-      <div className="mx-auto max-w-4xl">
+      {tab === "macros" ? <div className="mx-auto max-w-6xl"><p className="text-xs font-medium tracking-wide text-white/35">APRICOT / СЦЕНАРИИ</p><h1 className="mt-4 text-3xl font-semibold tracking-tight">Сценарии</h1><p className="mt-2 text-sm text-white/45">Настройка действий Meitu на стандартном фото.</p><div className="mt-8 rounded-xl border border-white/[0.08] bg-[#1C1C1E]"><MeituMacroPanel /></div></div> : <div className="mx-auto max-w-4xl">
         <p className="text-xs font-medium tracking-wide text-white/35">APRICOT / ПРОЕКТЫ</p>
         <h1 className="mt-4 text-3xl font-semibold tracking-tight">Ваши проекты</h1>
         <p className="mt-2 text-sm text-white/45">Создайте проект или продолжите работу с фотографиями.</p>
@@ -61,7 +69,7 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
           </div>)}
         </div>
         {!loading && projects.length === 0 && <div className="mt-4 rounded-xl border border-dashed border-white/10 py-12 text-center text-sm text-white/35">Здесь появятся ваши проекты</div>}
-      </div>
+      </div>}
     </section>
   </main>;
 };

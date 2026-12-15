@@ -1,7 +1,7 @@
-import { ProjectPicker } from "@features/projects/ProjectPicker";
 import { Filmstrip } from "@features/filmstrip/Filmstrip";
 import { Inspector } from "@features/inspector/Inspector";
 import { uploadAndProcessPhoto } from "@features/meitu/uploadPhoto";
+import { ProjectPicker } from "@features/projects/ProjectPicker";
 import { Viewport } from "@features/viewport/Viewport";
 import { onMeituProgress } from "@shared/lib/tauri";
 import type { ViewMode } from "@shared/types";

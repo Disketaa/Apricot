@@ -14,7 +14,11 @@ pub fn run() {
             commands::projects::save_project_result,
             commands::fs_io::list_photos,
             commands::fs_io::pick_photos,
+            commands::fs_io::macro_reference_photo,
             commands::thumbnails::generate_thumbnail,
+            commands::bridge::meitu_preview,
+            commands::bridge::meitu_preview_tap,
+            commands::bridge::replay_meitu_macro,
             commands::bridge::stop_meitu,
             commands::bridge::check_bridge_status,
             commands::bridge::ensure_meitu_launched,
@@ -22,11 +26,11 @@ pub fn run() {
             commands::bridge::apply_meitu_auto,
             commands::bridge::save_meitu_photo,
         ])
-        .build(tauri::generate_context!())
-        .expect("error while building tauri application")
-        .run(|_app, event| {
-            if matches!(event, tauri::RunEvent::Exit) {
+        .on_window_event(|window, event| {
+            if window.label() == "main" && matches!(event, tauri::WindowEvent::CloseRequested { .. }) {
                 commands::bridge::shutdown_wsa();
             }
-        });
+        })
+        .run(tauri::generate_context!())
+        .expect("error while running tauri application");
 }

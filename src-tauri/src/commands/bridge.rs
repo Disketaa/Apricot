@@ -1,4 +1,4 @@
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 use tauri::Emitter;
 
@@ -99,6 +99,17 @@ mod win32_window {
                 return 0;
             }
             1
+        }
+    }
+
+    pub fn ensure_meitu_small() {
+        unsafe {
+            let mut target: Option<Hwnd> = None;
+            EnumWindows(enum_cb, (&mut target as *mut Option<Hwnd>) as isize);
+            if let Some(hwnd) = target {
+                if IsZoomed(hwnd) != 0 { ShowWindowAsync(hwnd, 9); std::thread::sleep(std::time::Duration::from_millis(300)); }
+                SetWindowPos(hwnd, HWND_BOTTOM, 0, 0, 960, 720, SWP_NOMOVE | SWP_NOACTIVATE);
+            }
         }
     }
 
@@ -218,7 +229,7 @@ pub fn shutdown_wsa() {
     }
 }
 
-fn ensure_meitu_running(adb: &Path) -> Result<bool, String> {
+fn ensure_meitu_running(adb: &Path, small: bool) -> Result<bool, String> {
     ensure_adb_connected(adb)?;
 
     let pid = adb_cmd(adb)
@@ -244,7 +255,7 @@ fn ensure_meitu_running(adb: &Path) -> Result<bool, String> {
     for _ in 0..16 {
         std::thread::sleep(std::time::Duration::from_millis(250));
         #[cfg(target_os = "windows")]
-        win32_window::ensure_meitu_maximized();
+        if small { win32_window::ensure_meitu_small(); } else { win32_window::ensure_meitu_maximized(); }
         let check = adb_cmd(adb)
             .args(["shell", "pidof", "com.mt.mtxx.mtxx"])
             .output();
@@ -267,7 +278,7 @@ pub async fn ensure_meitu_launched() -> Result<bool, String> {
         let adb = adb_path()?;
         ensure_adb_connected(&adb)?;
         ensure_airplane_mode(&adb);
-        let launched = ensure_meitu_running(&adb)?;
+        let launched = ensure_meitu_running(&adb, false)?;
         #[cfg(target_os = "windows")]
         win32_window::ensure_meitu_maximized();
         Ok(launched)
@@ -537,7 +548,9 @@ fn slider_pt(frame: [i32; 4], value: i32) -> (i32, i32) {
     rel_pt(frame, rx, 0.8094)
 }
 
-struct AutoValues {
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AutoValues {
     face: i32,
     looks: i32,
     concealer: i32,
@@ -665,11 +678,8 @@ fn save_meitu_photo_internal(
 pub async fn open_photo_in_meitu(
     app: tauri::AppHandle,
     path: String,
-    face: i32,
-    looks: i32,
-    concealer: i32,
-    texture: i32,
-    filter: i32,
+    params: AutoValues,
+    calibration: Option<bool>,
 ) -> Result<MeituProcessResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut logs = Vec::new();
@@ -679,7 +689,7 @@ pub async fn open_photo_in_meitu(
         ensure_adb_connected(&adb)?;
         ensure_airplane_mode(&adb);
         emit_progress(&app, "Проверка процесса Meitu...", 18, 12);
-        if ensure_meitu_running(&adb)? {
+        if ensure_meitu_running(&adb, calibration.unwrap_or(false))? {
             logs.push("Meitu был закрыт — выполнен автозапуск".to_string());
         }
 
@@ -780,7 +790,7 @@ pub async fn open_photo_in_meitu(
         }
 
         #[cfg(target_os = "windows")]
-        win32_window::ensure_meitu_maximized();
+        if calibration.unwrap_or(false) { win32_window::ensure_meitu_small(); } else { win32_window::ensure_meitu_maximized(); }
 
         let mut frame = None;
         for _ in 0..12 {
@@ -791,6 +801,10 @@ pub async fn open_photo_in_meitu(
             }
         }
 
+        if calibration.unwrap_or(false) {
+            frame.ok_or("Не удалось определить окно Meitu")?;
+            return Ok(MeituProcessResult { processed_path: None, logs });
+        }
         let processed_path;
         if let Some(frame) = frame {
             emit_progress(&app, "Переключение в «Ретушь»...", 55, 6);
@@ -853,13 +867,7 @@ pub async fn open_photo_in_meitu(
                     apply_auto_values(
                         &adb,
                         frame,
-                        AutoValues {
-                            face,
-                            looks,
-                            concealer,
-                            texture,
-                            filter,
-                        },
+                        params,
                         &mut logs,
                     )?;
                     emit_progress(&app, "Автосохранение результата...", 92, 1);
@@ -946,4 +954,54 @@ pub async fn save_meitu_photo() -> Result<MeituProcessResult, String> {
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeituPreview { bytes: Vec<u8>, width: u32, height: u32 }
+
+#[tauri::command]
+pub async fn meitu_preview() -> Result<MeituPreview, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let adb = adb_path()?;
+        let frame = get_meitu_frame(&adb)?;
+        let (w, h, rgba) = capture_rgba(&adb).ok_or("Не удалось получить снимок Meitu")?;
+        if frame[0] < 0 || frame[1] < 0 || frame[2] > w || frame[3] > h { return Err("Окно Meitu за пределами экрана Android".into()); }
+        let image = image::RgbaImage::from_raw(w as u32, h as u32, rgba).ok_or("Некорректный снимок")?;
+        let width = (frame[2]-frame[0]) as u32; let height = (frame[3]-frame[1]) as u32;
+        let crop = image::imageops::crop_imm(&image, frame[0] as u32, frame[1] as u32, width, height).to_image();
+        let mut bytes = std::io::Cursor::new(Vec::new());
+        image::DynamicImage::ImageRgba8(crop).write_to(&mut bytes, image::ImageFormat::Png).map_err(|e| e.to_string())?;
+        Ok(MeituPreview { bytes: bytes.into_inner(), width, height })
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn meitu_preview_tap(x: f32, y: f32) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if !x.is_finite() || !y.is_finite() || !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) { return Err("Некорректные координаты".into()); }
+        let adb = adb_path()?; let frame = get_meitu_frame(&adb)?;
+        adb_tap_rel(&adb, frame, x, y)?; Ok(())
+    }).await.map_err(|e| e.to_string())?
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeituMacroStep { x: f32, y: f32, delay_ms: u64 }
+
+#[tauri::command]
+pub async fn replay_meitu_macro(steps: Vec<MeituMacroStep>, width: i32, height: i32) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        if steps.is_empty() || steps.len() > 200 { return Err("Макрос должен содержать от 1 до 200 шагов".into()); }
+        let adb = adb_path()?;
+        for step in steps {
+            if !step.x.is_finite() || !step.y.is_finite() || !(0.0..=1.0).contains(&step.x) || !(0.0..=1.0).contains(&step.y) || step.delay_ms > 30000 { return Err("Некорректный шаг макроса".into()); }
+            std::thread::sleep(std::time::Duration::from_millis(step.delay_ms));
+            let frame = get_meitu_frame(&adb)?;
+            if frame[2]-frame[0] != width || frame[3]-frame[1] != height { return Err("Размер окна Meitu изменился: повторите настройку макроса".into()); }
+            adb_tap_rel(&adb, frame, step.x, step.y)?;
+        }
+        Ok(())
+    }).await.map_err(|e| e.to_string())?
 }

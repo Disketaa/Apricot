@@ -148,3 +148,16 @@ pub async fn pick_photos() -> Result<Vec<PhotoItem>, String> {
     .await
     .map_err(|e| e.to_string())?
 }
+
+#[tauri::command]
+pub async fn macro_reference_photo(app: tauri::AppHandle) -> Result<String, String> {
+    use tauri::Manager;
+    tauri::async_runtime::spawn_blocking(move || {
+        let dir = app.path().app_cache_dir().map_err(|e| e.to_string())?;
+        std::fs::create_dir_all(&dir).map_err(|e| e.to_string())?;
+        let path = dir.join("macro-reference.jpg");
+        let bytes = include_bytes!("../../resources/macro-reference.jpg");
+        if !path.exists() { std::fs::write(&path, bytes).map_err(|e| e.to_string())?; }
+        Ok(path.to_string_lossy().to_string())
+    }).await.map_err(|e| e.to_string())?
+}

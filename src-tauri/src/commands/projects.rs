@@ -63,21 +63,18 @@ fn migrate_project_paths(id: &str) -> Result<(), String> {
         }
         for photo in &mut project.photos {
             if let Some(tail) = photo.original.strip_prefix(&format!("{old}/")) { photo.original = format!("{new}/{tail}"); }
-            if let Some(path) = &mut photo.processed {
-                if let Some(tail) = path.strip_prefix(&format!("{old}/")) { *path = format!("{new}/{tail}"); }
-            }
+            if let Some(path) = &mut photo.processed
+                && let Some(tail) = path.strip_prefix(&format!("{old}/")) { *path = format!("{new}/{tail}"); }
         }
     }
-    if !renamed.is_empty() {
-        if let Err(error) = write(&project) {
-            for (from, to) in renamed.into_iter().rev() { let _ = fs::rename(to, from); }
-            return Err(error);
-        }
+    if !renamed.is_empty() && let Err(error) = write(&project) {
+        for (from, to) in renamed.into_iter().rev() { let _ = fs::rename(to, from); }
+        return Err(error);
     }
     Ok(())
 }
 #[tauri::command]
-pub async fn list_projects() -> Result<Vec<ProjectData>, String> { tauri::async_runtime::spawn_blocking(|| { let _guard = PROJECT_IO_LOCK.lock().map_err(|e| e.to_string())?; migrate_legacy_projects()?; let root=root()?; fs::create_dir_all(&root).map_err(|e| e.to_string())?; let mut projects=Vec::new(); for item in fs::read_dir(root).map_err(|e| e.to_string())?.flatten() { if item.path().join("project.json").is_file() { let id=item.file_name().to_string_lossy().to_string(); migrate_project_paths(&id)?; if let Ok(p)=read(&id) { projects.push(view(p)?); } } } projects.sort_by(|a,b| a.name.to_lowercase().cmp(&b.name.to_lowercase())); Ok(projects) }).await.map_err(|e| e.to_string())? }
+pub async fn list_projects() -> Result<Vec<ProjectData>, String> { tauri::async_runtime::spawn_blocking(|| { let _guard = PROJECT_IO_LOCK.lock().map_err(|e| e.to_string())?; migrate_legacy_projects()?; let root=root()?; fs::create_dir_all(&root).map_err(|e| e.to_string())?; let mut projects=Vec::new(); for item in fs::read_dir(root).map_err(|e| e.to_string())?.flatten() { if item.path().join("project.json").is_file() { let id=item.file_name().to_string_lossy().to_string(); migrate_project_paths(&id)?; if let Ok(p)=read(&id) { projects.push(view(p)?); } } } projects.sort_by_key(|a| a.name.to_lowercase()); Ok(projects) }).await.map_err(|e| e.to_string())? }
 #[tauri::command]
 pub async fn create_project(name:String) -> Result<ProjectData,String> { tauri::async_runtime::spawn_blocking(move || { let _guard = PROJECT_IO_LOCK.lock().map_err(|e| e.to_string())?; let name=name.trim().to_string(); let folder=dir(&name)?; if folder.exists() { return Err("Проект с таким именем уже существует".into()); } fs::create_dir_all(folder.join("before")).map_err(|e| e.to_string())?; fs::create_dir_all(folder.join("after")).map_err(|e| e.to_string())?; fs::create_dir_all(folder.join(".thumbnails")).map_err(|e| e.to_string())?; let p=Project { id:name.clone(),name,photos:vec![] }; write(&p)?; view(p) }).await.map_err(|e| e.to_string())? }
 #[tauri::command]

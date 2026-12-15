@@ -31,9 +31,10 @@ export async function pickPhotos(): Promise<PhotoItem[]> {
 
 export async function openPhotoInMeitu(
   path: string,
-  params: MeituAutoParams
+  params: MeituAutoParams,
+  calibration = false
 ): Promise<MeituProcessResult> {
-  return invoke<MeituProcessResult>("open_photo_in_meitu", { path, ...params });
+  return invoke<MeituProcessResult>("open_photo_in_meitu", { path, params, calibration });
 }
 
 export async function applyMeituAuto(params: MeituAutoParams): Promise<MeituProcessResult> {
@@ -59,3 +60,10 @@ export const stopMeitu = () => invoke<void>("stop_meitu");
 
 export const deleteProject = (projectId: string) => invoke<void>("delete_project", { projectId });
 export const deleteProjectPhoto = (projectId: string, photoId: string) => invoke<Project>("delete_project_photo", { projectId, photoId });
+
+export interface MeituMacroStep { x: number; y: number; delayMs: number }
+export const getMeituPreview = () => invoke<{ bytes: number[]; width: number; height: number }>("meitu_preview");
+export const tapMeituPreview = (x: number, y: number) => invoke<void>("meitu_preview_tap", { x, y });
+export const replayMeituMacro = (steps: MeituMacroStep[], width: number, height: number) => invoke<void>("replay_meitu_macro", { steps, width, height });
+
+export const getMacroReferencePhoto = () => invoke<string>("macro_reference_photo");

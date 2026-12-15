@@ -1,10 +1,10 @@
 export { StudioButton } from "./StudioButton";
+export { StudioConfirmDialog } from "./StudioConfirmDialog";
 export { StudioIconButton } from "./StudioIconButton";
+export { StudioImageSurface } from "./StudioImageSurface";
 export { StudioSection } from "./StudioSection";
 export { type SegmentedOption, StudioSegmentedControl } from "./StudioSegmentedControl";
 export { StudioSlider } from "./StudioSlider";
-export { StudioToggle } from "./StudioToggle";
-
+export { StudioSortableRow } from "./StudioSortableRow";
 export { StudioTextInput } from "./StudioTextInput";
-
-export { StudioConfirmDialog } from "./StudioConfirmDialog";
+export { StudioToggle } from "./StudioToggle";
