@@ -1,4 +1,4 @@
-import type { PhotoItem } from "@shared/types";
+import type { PhotoItem, Project } from "@shared/types";
 import { invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
@@ -25,8 +25,8 @@ export async function ensureMeituLaunched(): Promise<boolean> {
   return invoke<boolean>("ensure_meitu_launched");
 }
 
-export async function pickPhoto(): Promise<PhotoItem | null> {
-  return invoke<PhotoItem | null>("pick_photo");
+export async function pickPhotos(): Promise<PhotoItem[]> {
+  return invoke<PhotoItem[]>("pick_photos");
 }
 
 export async function openPhotoInMeitu(
@@ -47,3 +47,15 @@ export async function saveMeituPhoto(): Promise<MeituProcessResult> {
 export function onMeituProgress(handler: (progress: MeituProgress) => void): Promise<UnlistenFn> {
   return listen<MeituProgress>("meitu://progress", (event) => handler(event.payload));
 }
+
+export const listProjects = () => invoke<Project[]>("list_projects");
+export const createProject = (name: string) => invoke<Project>("create_project", { name });
+export const importProjectPhotos = (projectId: string, photos: PhotoItem[]) =>
+  invoke<Project>("import_project_photos", { projectId, photos });
+export const saveProjectResult = (projectId: string, photoId: string, source: string) =>
+  invoke<Project>("save_project_result", { projectId, photoId, source });
+
+export const stopMeitu = () => invoke<void>("stop_meitu");
+
+export const deleteProject = (projectId: string) => invoke<void>("delete_project", { projectId });
+export const deleteProjectPhoto = (projectId: string, photoId: string) => invoke<Project>("delete_project_photo", { projectId, photoId });

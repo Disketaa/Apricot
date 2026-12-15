@@ -61,3 +61,27 @@
 .animate-shimmer-pingpong {
   animation: shimmer-pingpong 1.8s ease-in-out infinite alternate;
 }
+
+.screen-transition--entering {
+  animation: screen-enter 180ms ease-out both;
+}
+
+.screen-transition--leaving {
+  animation: screen-leave 160ms ease-in both;
+  pointer-events: none;
+}
+
+@keyframes screen-enter {
+  from { opacity: 0; transform: translateY(4px); }
+  to { opacity: 1; transform: translateY(0); }
+}
+
+@keyframes screen-leave {
+  from { opacity: 1; transform: translateY(0); }
+  to { opacity: 0; transform: translateY(-4px); }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .screen-transition--entering,
+  .screen-transition--leaving { animation: none; }
+}

@@ -39,13 +39,15 @@ mod win32_dialog {
     const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
     const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
     const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+    const OFN_ALLOWMULTISELECT: u32 = 0x0000_0200;
+    const OFN_EXPLORER: u32 = 0x0008_0000;
 
-    pub fn open_image_file() -> Option<String> {
+    pub fn open_image_files() -> Vec<String> {
         let filter: Vec<u16> = "Изображения (*.jpg;*.jpeg;*.png;*.webp)\0*.jpg;*.jpeg;*.png;*.webp\0Все файлы (*.*)\0*.*\0\0"
             .encode_utf16()
             .collect();
         let title: Vec<u16> = "Выберите фото\0".encode_utf16().collect();
-        let mut file_buf = vec![0u16; 1024];
+        let mut file_buf = vec![0u16; 65536];
 
         let mut ofn = OpenFileNameW {
             l_struct_size: std::mem::size_of::<OpenFileNameW>() as u32,
@@ -61,7 +63,11 @@ mod win32_dialog {
             n_max_file_title: 0,
             lpstr_initial_dir: std::ptr::null(),
             lpstr_title: title.as_ptr(),
-            flags: OFN_PATHMUSTEXIST | OFN_FILEMUSTEXIST | OFN_NOCHANGEDIR,
+            flags: OFN_PATHMUSTEXIST
+                | OFN_FILEMUSTEXIST
+                | OFN_NOCHANGEDIR
+                | OFN_ALLOWMULTISELECT
+                | OFN_EXPLORER,
             n_file_offset: 0,
             n_file_extension: 0,
             lpstr_def_ext: std::ptr::null(),
@@ -75,13 +81,31 @@ mod win32_dialog {
 
         let ok = unsafe { GetOpenFileNameW(&mut ofn) };
         if ok == 0 {
-            return None;
+            return Vec::new();
         }
-        let end = file_buf
+
+        let mut parts = Vec::new();
+        let mut start = 0;
+        while start < file_buf.len() {
+            let Some(rel_end) = file_buf[start..].iter().position(|&c| c == 0) else {
+                break;
+            };
+            if rel_end == 0 {
+                break;
+            }
+            parts.push(String::from_utf16_lossy(&file_buf[start..start + rel_end]));
+            start += rel_end + 1;
+        }
+
+        if parts.len() <= 1 {
+            return parts;
+        }
+
+        let dir = std::path::Path::new(&parts[0]);
+        parts[1..]
             .iter()
-            .position(|&c| c == 0)
-            .unwrap_or(file_buf.len());
-        Some(String::from_utf16_lossy(&file_buf[..end]))
+            .map(|name| dir.join(name).to_string_lossy().into_owned())
+            .collect()
     }
 }
 
@@ -91,26 +115,30 @@ pub fn list_photos(_dir_path: String) -> Result<Vec<PhotoItem>, String> {
 }
 
 #[tauri::command]
-pub async fn pick_photo() -> Result<Option<PhotoItem>, String> {
+pub async fn pick_photos() -> Result<Vec<PhotoItem>, String> {
     tauri::async_runtime::spawn_blocking(|| {
         #[cfg(target_os = "windows")]
         {
-            let Some(path) = win32_dialog::open_image_file() else {
-                return Ok(None);
-            };
-            let name = std::path::Path::new(&path)
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or("photo.jpg")
-                .to_string();
-            Ok(Some(PhotoItem {
-                id: path.clone(),
-                name,
-                path,
-                thumbnail_path: None,
-                width: 0,
-                height: 0,
-            }))
+            let paths = win32_dialog::open_image_files();
+            let items = paths
+                .into_iter()
+                .map(|path| {
+                    let name = std::path::Path::new(&path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .unwrap_or("photo.jpg")
+                        .to_string();
+                    PhotoItem {
+                        id: path.clone(),
+                        name,
+                        path,
+                        thumbnail_path: None,
+                        width: 0,
+                        height: 0,
+                    }
+                })
+                .collect();
+            Ok(items)
         }
         #[cfg(not(target_os = "windows"))]
         {

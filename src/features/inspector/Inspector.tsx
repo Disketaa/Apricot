@@ -1,5 +1,5 @@
 import { MEITU_PRESETS, meituModule, type MeituPreset } from "@features/meitu/meituModule";
-import { applyMeituAuto, openPhotoInMeitu } from "@shared/lib/tauri";
+import { openPhotoInMeitu, saveProjectResult, stopMeitu } from "@shared/lib/tauri";
 import { StudioButton, StudioSection, StudioSlider, StudioToggle } from "@shared/ui";
 import { Feather, Sparkles, Sun } from "lucide-react";
 import React, { useState } from "react";
@@ -16,6 +16,7 @@ export const Inspector: React.FC = () => {
   const [values, setValues] = useState<Record<string, number | boolean | string>>(
     meituModule.defaultValues
   );
+  const project = useEditorStore((state) => state.project);
   const logs = useEditorStore((state) => state.logs);
   const addLog = useEditorStore((state) => state.addLog);
   const photos = useEditorStore((state) => state.photos);
@@ -37,31 +38,35 @@ export const Inspector: React.FC = () => {
     setValues(preset.values);
     addLog(`Выбран пресет: ${preset.label}`);
 
-    if (!activePhoto || isProcessing) return;
+    if (!activePhoto || !project || isProcessing) return;
 
     setProcessing(true, {
       stage: `Пресет «${preset.label}»...`,
       percent: 10,
       etaSeconds: 18,
-    });
+    }, activePhoto.id);
     try {
       const res = await openPhotoInMeitu(activePhoto.path, preset.values);
       res.logs.forEach((step) => addLog(step));
       if (res.processedPath) {
-        setProcessedPath(activePhoto.id, res.processedPath);
+        const saved = await saveProjectResult(project.id, activePhoto.id, res.processedPath);
+        const result = saved.photos.find((item) => item.id === activePhoto.id);
+        if (result?.processedPath) setProcessedPath(activePhoto.id, result.processedPath);
       }
     } catch (err) {
       addLog(`Ошибка пресета: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
+      try { await stopMeitu(); } catch (error) { addLog(`Не удалось закрыть Meitu: ${String(error)}`); }
       setProcessing(false);
     }
   };
 
   const applyValues = async (target: Record<string, number | boolean | string>, label: string) => {
-    setProcessing(true, { stage: label, percent: 20, etaSeconds: 4 });
+    if (!activePhoto || !project || isProcessing) return;
+    setProcessing(true, { stage: label, percent: 20, etaSeconds: 18 }, activePhoto.id);
     addLog(label);
     try {
-      const res = await applyMeituAuto({
+      const res = await openPhotoInMeitu(activePhoto.path, {
         face: Number(target.face ?? 100),
         looks: Number(target.looks ?? 50),
         concealer: Number(target.concealer ?? 100),
@@ -69,12 +74,15 @@ export const Inspector: React.FC = () => {
         filter: Number(target.filter ?? 50),
       });
       res.logs.forEach((step) => addLog(step));
-      if (activePhotoId && res.processedPath) {
-        setProcessedPath(activePhotoId, res.processedPath);
+      if (project && activePhotoId && res.processedPath) {
+        const saved = await saveProjectResult(project.id, activePhotoId, res.processedPath);
+        const result = saved.photos.find((item) => item.id === activePhotoId);
+        if (result?.processedPath) setProcessedPath(activePhotoId, result.processedPath);
       }
     } catch (err) {
       addLog(`Ошибка применения: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
+      try { await stopMeitu(); } catch (error) { addLog(`Не удалось закрыть Meitu: ${String(error)}`); }
       setProcessing(false);
     }
   };

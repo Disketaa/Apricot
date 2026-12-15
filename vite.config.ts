@@ -27,7 +27,9 @@ export default defineConfig(async () => ({
         }
       : undefined,
     watch: {
-      ignored: ["**/src-tauri/**"],
+      ignored: ["src-tauri", "projects", "output", "logs", "wsa", "platform-tools"].map(
+        (directory) => `${path.resolve(import.meta.dirname, directory).replaceAll("\\", "/")}/**`
+      ),
     },
   },
 }));

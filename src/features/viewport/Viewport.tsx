@@ -17,6 +17,8 @@ export const Viewport: React.FC = () => {
   const viewMode = useEditorStore((state) => state.viewMode);
   const setViewMode = useEditorStore((state) => state.setViewMode);
   const isProcessing = useEditorStore((state) => state.isProcessing);
+  const processingPhotoId = useEditorStore((state) => state.processingPhotoId);
+  const batchProgress = useEditorStore((state) => state.batchProgress);
   const progress = useEditorStore((state) => state.progress);
   const selectedPresetId = useEditorStore((state) => state.selectedPresetId);
 
@@ -36,8 +38,21 @@ export const Viewport: React.FC = () => {
   const progressRef = useRef(progress);
   progressRef.current = progress;
 
+  const activePhoto = photos.find((p) => p.id === activePhotoId) ?? null;
+
   useEffect(() => {
-    if (!isProcessing) {
+    setView({ scale: 1, x: 0, y: 0 });
+  }, [activePhotoId]);
+  const isActivePhotoProcessing = isProcessing && processingPhotoId === activePhoto?.id;
+  const isActivePhotoQueued =
+    isProcessing &&
+    Boolean(activePhoto) &&
+    !activePhoto?.processedPath &&
+    processingPhotoId !== activePhoto?.id;
+  const isActivePhotoLocked = isActivePhotoProcessing || isActivePhotoQueued;
+
+  useEffect(() => {
+    if (!isActivePhotoProcessing) {
       etaInitializedRef.current = false;
       setSmoothPercent(0);
       setEtaLeft(0);
@@ -50,10 +65,10 @@ export const Viewport: React.FC = () => {
         setEtaLeft(progress.etaSeconds);
       }
     }
-  }, [isProcessing, progress]);
+  }, [isActivePhotoProcessing, processingPhotoId, progress]);
 
   useEffect(() => {
-    if (!isProcessing) return;
+    if (!isActivePhotoProcessing) return;
     const tickPercent = setInterval(() => {
       setSmoothPercent((prev) => {
         const floor = progressRef.current?.percent ?? 5;
@@ -70,16 +85,15 @@ export const Viewport: React.FC = () => {
       clearInterval(tickPercent);
       clearInterval(tickEta);
     };
-  }, [isProcessing]);
+  }, [isActivePhotoProcessing, processingPhotoId]);
 
-  const activePhoto = photos.find((p) => p.id === activePhotoId) ?? null;
   const beforeSrc = activePhoto ? convertFileSrc(activePhoto.path) : "";
   const afterSrc = activePhoto?.processedPath
     ? convertFileSrc(activePhoto.processedPath)
     : beforeSrc;
 
   const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!activePhoto || isProcessing) return;
+    if (!activePhoto || isActivePhotoLocked) return;
     if (e.button === 2) {
       e.preventDefault();
       if (peekReturnModeRef.current === null) {
@@ -161,7 +175,7 @@ export const Viewport: React.FC = () => {
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (!activePhoto || isProcessing || e.deltaY === 0) return;
+    if (!activePhoto || isActivePhotoLocked || e.deltaY === 0) return;
     const factor = Math.exp(-e.deltaY * WHEEL_ZOOM_SENSITIVITY);
     setView((prev) => {
       const nextScale = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, prev.scale * factor));
@@ -176,7 +190,7 @@ export const Viewport: React.FC = () => {
   };
 
   const handleDoubleClick = () => {
-    if (!activePhoto || isProcessing) return;
+    if (!activePhoto || isActivePhotoLocked) return;
     setView({ scale: 1, x: 0, y: 0 });
   };
 
@@ -214,6 +228,7 @@ export const Viewport: React.FC = () => {
         </div>
       ) : (
         <div
+          key={activePhoto.id}
           ref={splitContainerRef}
           style={{
             transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})`,
@@ -223,7 +238,7 @@ export const Viewport: React.FC = () => {
         >
           <div
             className={`relative flex items-center justify-center transition-[filter] duration-300 ${
-              isProcessing ? "animate-blur-breathe" : "blur-0 brightness-100"
+              isActivePhotoLocked ? "animate-blur-breathe" : "blur-0 brightness-100"
             }`}
           >
             {viewMode === "split" && activePhoto.processedPath ? (
@@ -265,7 +280,7 @@ export const Viewport: React.FC = () => {
                   decoding="sync"
                   draggable={false}
                   className={`max-h-[calc(100vh-172px)] max-w-[calc(100vw-360px)] object-contain ${
-                    viewMode === "before" ? "opacity-0" : "opacity-100"
+                    viewMode === "before" && activePhoto.processedPath ? "opacity-0" : "opacity-100"
                   }`}
                 />
                 {activePhoto.processedPath && (
@@ -283,7 +298,7 @@ export const Viewport: React.FC = () => {
             )}
           </div>
 
-          {isProcessing && (
+          {isActivePhotoProcessing ? (
             <div className="pointer-events-none absolute inset-0 flex items-center justify-center overflow-hidden">
               <div className="animate-shimmer-pingpong absolute inset-y-0 w-[120%] bg-gradient-to-r from-transparent via-white/[0.12] to-transparent" />
               <div className="relative flex w-[320px] flex-col gap-2.5 rounded-[12px] border border-white/[0.10] bg-[#1C1C1E]/85 p-4 backdrop-blur-xl">
@@ -300,12 +315,24 @@ export const Viewport: React.FC = () => {
                   />
                 </div>
                 <div className="flex items-center justify-between text-[11px] text-white/50 tabular-nums">
-                  <span>Обработка фото</span>
+                  <span>
+                    {batchProgress
+                      ? `Обработка ${batchProgress.current} из ${batchProgress.total}`
+                      : "Обработка фото"}
+                  </span>
                   <span>{etaText}</span>
                 </div>
               </div>
             </div>
-          )}
+          ) : isActivePhotoQueued ? (
+            <div className="pointer-events-none absolute inset-0 flex items-center justify-center overflow-hidden">
+              <div className="relative rounded-[12px] border border-white/[0.10] bg-[#1C1C1E]/85 px-4 py-2.5 text-[12px] font-medium text-white/85 backdrop-blur-xl tabular-nums">
+                {batchProgress
+                  ? `В очереди (${batchProgress.current} из ${batchProgress.total})...`
+                  : "В очереди на обработку..."}
+              </div>
+            </div>
+          ) : null}
         </div>
       )}
     </main>

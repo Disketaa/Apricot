@@ -1,8 +1,15 @@
 import type { MeituProgress } from "@shared/lib/tauri";
-import type { AdjustmentRecipe, PhotoItem, ViewMode } from "@shared/types";
+import type { AdjustmentRecipe, PhotoItem, Project, ViewMode } from "@shared/types";
 import { create } from "zustand";
 
+export interface BatchProgress {
+  current: number;
+  total: number;
+}
+
 interface EditorState {
+  project: Project | null;
+  setProject: (project: Project | null) => void;
   photos: PhotoItem[];
   activePhotoId: string | null;
   recipes: Record<string, AdjustmentRecipe>;
@@ -11,15 +18,24 @@ interface EditorState {
   logs: string[];
   selectedPresetId: string | null;
   isProcessing: boolean;
+  processingPhotoId: string | null;
+  batchProgress: BatchProgress | null;
   progress: MeituProgress | null;
   setPhotos: (photos: PhotoItem[]) => void;
   setActivePhotoId: (id: string | null) => void;
+  selectNextPhoto: () => void;
+  selectPrevPhoto: () => void;
   setProcessedPath: (photoId: string, processedPath: string) => void;
   setActiveToolId: (id: string) => void;
   setViewMode: (mode: ViewMode) => void;
   addLog: (message: string) => void;
   setSelectedPresetId: (id: string | null) => void;
-  setProcessing: (isProcessing: boolean, progress?: MeituProgress | null) => void;
+  setProcessing: (
+    isProcessing: boolean,
+    progress?: MeituProgress | null,
+    processingPhotoId?: string | null,
+    batchProgress?: BatchProgress | null
+  ) => void;
   setProgress: (progress: MeituProgress | null) => void;
   updateRecipeValue: (
     photoId: string,
@@ -30,6 +46,8 @@ interface EditorState {
 }
 
 export const useEditorStore = create<EditorState>((set) => ({
+  project: null,
+  setProject: (project) => set({ project, photos: project?.photos ?? [], activePhotoId: project?.photos[0]?.id ?? null }),
   photos: [],
   activePhotoId: null,
   recipes: {},
@@ -38,6 +56,8 @@ export const useEditorStore = create<EditorState>((set) => ({
   logs: [],
   selectedPresetId: "standard",
   isProcessing: false,
+  processingPhotoId: null,
+  batchProgress: null,
   progress: null,
   setPhotos: (photos) =>
     set({
@@ -45,6 +65,20 @@ export const useEditorStore = create<EditorState>((set) => ({
       activePhotoId: photos.length > 0 ? photos[0].id : null,
     }),
   setActivePhotoId: (activePhotoId) => set({ activePhotoId }),
+  selectNextPhoto: () =>
+    set((state) => {
+      if (state.photos.length === 0) return state;
+      const idx = state.photos.findIndex((p) => p.id === state.activePhotoId);
+      const nextIdx = idx < 0 ? 0 : Math.min(state.photos.length - 1, idx + 1);
+      return { activePhotoId: state.photos[nextIdx].id };
+    }),
+  selectPrevPhoto: () =>
+    set((state) => {
+      if (state.photos.length === 0) return state;
+      const idx = state.photos.findIndex((p) => p.id === state.activePhotoId);
+      const prevIdx = idx <= 0 ? 0 : idx - 1;
+      return { activePhotoId: state.photos[prevIdx].id };
+    }),
   setProcessedPath: (photoId, processedPath) =>
     set((state) => ({
       photos: state.photos.map((photo) =>
@@ -61,7 +95,8 @@ export const useEditorStore = create<EditorState>((set) => ({
       };
     }),
   setSelectedPresetId: (selectedPresetId) => set({ selectedPresetId }),
-  setProcessing: (isProcessing, progress = null) => set({ isProcessing, progress }),
+  setProcessing: (isProcessing, progress = null, processingPhotoId = null, batchProgress = null) =>
+    set({ isProcessing, progress, processingPhotoId, batchProgress }),
   setProgress: (progress) => set({ progress }),
   updateRecipeValue: (photoId, moduleId, key, value) =>
     set((state) => {

@@ -134,7 +134,7 @@ fn ensure_airplane_mode(adb: &Path) {
         return;
     }
     let script = "cmd connectivity airplane-mode enable; \
-        UID=$(dumpsys package com.mt.mtxx.mtxx | grep -m1 userId= | sed 's/.*userId=\\([0-9]*\\).*/\\1/'); \
+        UID=$(dumpsys package com.mt.mtxx.mtxx | grep userId= | sed -n '1{s/.*userId=\\([0-9]*\\).*/\\1/;p;}'); \
         if [ -n \"$UID\" ]; then \
           su -c \"iptables -C OUTPUT -m owner --uid-owner $UID -j REJECT 2>/dev/null || iptables -I OUTPUT 1 -m owner --uid-owner $UID -j REJECT\"; \
         fi";
@@ -172,7 +172,8 @@ fn ensure_adb_connected(adb: &Path) -> Result<(), String> {
         return Ok(());
     }
 
-    let _ = std::process::Command::new("WsaClient.exe")
+    let client = Path::new(env!("CARGO_MANIFEST_DIR")).parent().ok_or("Project directory not found")?.join("wsa").join("WsaClient").join("WsaClient.exe");
+    let _ = std::process::Command::new(client)
         .creation_flags(CREATE_NO_WINDOW)
         .args(["/launch", "wsa://com.android.settings"])
         .spawn();
@@ -195,6 +196,26 @@ fn ensure_adb_connected(adb: &Path) -> Result<(), String> {
     Err(format!(
         "Не удалось запустить WSA и подключиться к ADB ({ADB_TARGET})"
     ))
+}
+
+#[tauri::command]
+pub async fn stop_meitu() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let adb = adb_path()?;
+        if !is_adb_device_ready(&adb) { return Ok(()); }
+        let status = adb_cmd(&adb).args(["shell", "am", "force-stop", "com.mt.mtxx.mtxx"])
+            .status().map_err(|e| e.to_string())?;
+        if status.success() { Ok(()) } else { Err("Не удалось закрыть Meitu".into()) }
+    }).await.map_err(|e| e.to_string())?
+}
+
+pub fn shutdown_wsa() {
+    use std::os::windows::process::CommandExt;
+    if let Some(project) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
+        let client = project.join("wsa").join("WsaClient").join("WsaClient.exe");
+        let _ = std::process::Command::new(client).creation_flags(CREATE_NO_WINDOW)
+            .arg("/shutdown").spawn();
+    }
 }
 
 fn ensure_meitu_running(adb: &Path) -> Result<bool, String> {
@@ -611,7 +632,8 @@ fn save_meitu_photo_internal(
     let output_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .parent()
         .ok_or("Project directory not found")?
-        .join("output");
+        .join("projects")
+        .join(".meitu-temp");
     let _ = std::fs::create_dir_all(&output_dir);
     let file_name = Path::new(&remote_file)
         .file_name()
@@ -745,7 +767,8 @@ pub async fn open_photo_in_meitu(
                 &content_uri,
                 "-t",
                 "image/*",
-                "--activity-clear-top",
+                "-f",
+                "0x10008000",
             ])
             .output()
             .map_err(|e| format!("ADB start: {e}"))?;
@@ -768,7 +791,7 @@ pub async fn open_photo_in_meitu(
             }
         }
 
-        let mut processed_path = None;
+        let processed_path;
         if let Some(frame) = frame {
             emit_progress(&app, "Переключение в «Ретушь»...", 55, 6);
             let mut retouch_pt = None;
@@ -841,8 +864,21 @@ pub async fn open_photo_in_meitu(
                     )?;
                     emit_progress(&app, "Автосохранение результата...", 92, 1);
                     processed_path = save_meitu_photo_internal(&adb, frame, &mut logs)?;
+                    if processed_path.is_none() {
+                        logs.push("Не удалось получить сохранённое фото из Meitu".to_string());
+                        return Err(logs.join("\n"));
+                    }
+                } else {
+                    logs.push(format!("Не удалось открыть или распознать ползунок «Авто». Границы окна Meitu: {frame:?}"));
+                    return Err(logs.join("\n"));
                 }
+            } else {
+                logs.push(format!("Не удалось открыть раздел «Ретушь». Границы окна Meitu: {frame:?}"));
+                return Err(logs.join("\n"));
             }
+        } else {
+            logs.push("Не удалось определить границы окна редактора Meitu".to_string());
+            return Err(logs.join("\n"));
         }
 
         emit_progress(&app, "Готово", 100, 0);

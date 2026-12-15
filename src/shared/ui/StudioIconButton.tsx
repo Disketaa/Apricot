@@ -5,6 +5,7 @@ interface StudioIconButtonProps {
   icon: LucideIcon;
   label: string;
   active?: boolean;
+  disabled?: boolean;
   onClick?: () => void;
 }
 
@@ -12,15 +13,17 @@ export const StudioIconButton: React.FC<StudioIconButtonProps> = ({
   icon: Icon,
   label,
   active = false,
+  disabled = false,
   onClick,
 }) => {
   return (
     <button
       type="button"
+      disabled={disabled}
       title={label}
       aria-label={label}
       onClick={onClick}
-      className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-[8px] backdrop-blur-md transition-all duration-150 active:scale-95 ${
+      className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-[8px] backdrop-blur-md transition-all duration-150 active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed ${
         active
           ? "bg-[#0A84FF] text-white ring-1 ring-inset ring-white/20"
           : "bg-[#2C2C2E]/85 text-white/75 ring-1 ring-inset ring-white/[0.08] hover:bg-[#3A3A3C] hover:text-white"

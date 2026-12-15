@@ -41,3 +41,9 @@ export interface ToolModule {
   controls: ToolControlSchema[];
   defaultValues: Record<string, number | boolean | string>;
 }
+
+export interface Project {
+  id: string;
+  name: string;
+  photos: PhotoItem[];
+}
