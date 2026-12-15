@@ -233,7 +233,7 @@ export const MeituMacroPanel: React.FC = () => {
     }
   };
   return (
-    <div className="flex h-[min(46rem,calc(100vh-16rem))] min-h-[30rem] min-w-0 flex-col gap-4 p-4 max-md:h-auto">
+    <div className="flex h-[calc(100vh-14rem)] min-h-[32rem] min-w-0 flex-col gap-4 p-4 max-md:h-auto">
       <div className="flex flex-wrap items-center gap-2">
         <div className="min-w-40 flex-1">
           <StudioButton
@@ -296,10 +296,7 @@ export const MeituMacroPanel: React.FC = () => {
           )}
           <div className="flex flex-col gap-2">
             {macros.map((item, index) => (
-              <div
-                key={item.id}
-                className="rounded-lg border border-white/10 bg-white/[0.03] p-2"
-              >
+              <div key={item.id} className="rounded-lg border border-white/10 bg-white/[0.03] p-2">
                 <StudioSortableRow
                   index={index}
                   label={item.name}

@@ -108,7 +108,7 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
       </aside>
       <section className="min-w-0 flex-1 overflow-y-auto px-12 py-12">
         {tab === "macros" ? (
-          <div className="mx-auto max-w-6xl">
+          <div className="mx-auto w-full max-w-[1800px]">
             <p className="text-xs font-medium tracking-wide text-white/35">APRICOT / СЦЕНАРИИ</p>
             <h1 className="mt-4 text-3xl font-semibold tracking-tight">Сценарии</h1>
             <p className="mt-2 text-sm text-white/45">
