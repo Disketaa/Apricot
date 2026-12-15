@@ -72,7 +72,7 @@ const resetMacros = (reason: string): NamedMacro[] => {
   try {
     localStorage.setItem(MACRO_STORAGE_KEY, "[]");
   } catch {
-    // Хранилище недоступно — список всё равно считаем пустым.
+    // Storage unavailable — treat the list as empty anyway.
   }
   return [];
 };

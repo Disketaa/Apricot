@@ -10,8 +10,31 @@ export default tseslint.config(
     files: ["**/*.{ts,tsx}"],
     plugins: {
       "simple-import-sort": simpleImportSort,
+      apricot: {
+        rules: {
+          "english-comments": {
+            meta: { type: "problem", schema: [] },
+            create(context) {
+              return {
+                Program() {
+                  for (const comment of context.sourceCode.getAllComments()) {
+                    if (/[Ѐ-ӿԀ-ԯꙀ-ꙟ]/.test(comment.value)) {
+                      context.report({
+                        loc: comment.loc,
+                        message:
+                          "English-only comments required: non-English comment text is not allowed.",
+                      });
+                    }
+                  }
+                },
+              };
+            },
+          },
+        },
+      },
     },
     rules: {
+      "apricot/english-comments": "error",
       "@typescript-eslint/no-explicit-any": "error",
       "simple-import-sort/imports": "error",
       "simple-import-sort/exports": "error",

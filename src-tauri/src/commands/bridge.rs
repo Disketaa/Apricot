@@ -942,7 +942,7 @@ pub async fn open_photo_in_meitu(
                         if let (Some(_), Some(dialog)) =
                             (state.editor_frame, &state.unknown_dialog)
                         {
-                            // Android Back dismisses the dialog (same as "Отмена").
+                            // Android Back dismisses the dialog (same as "Cancel").
                             diag(&format!(
                                 "диалог поверх редактора Meitu, нажимаем Back: {dialog}"
                             ));
