@@ -38,10 +38,7 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
       </div>
       <div className="relative flex h-4 items-center">
         <div className="h-[3px] w-full rounded-full bg-white/15 overflow-hidden">
-          <div
-            className="h-full bg-[#0A84FF]"
-            style={{ width: `${percentage}%` }}
-          />
+          <div className="h-full bg-[#0A84FF]" style={{ width: `${percentage}%` }} />
         </div>
         <input
           type="range"

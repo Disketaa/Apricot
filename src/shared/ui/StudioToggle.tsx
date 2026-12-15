@@ -6,11 +6,7 @@ interface StudioToggleProps {
   onChange: (checked: boolean) => void;
 }
 
-export const StudioToggle: React.FC<StudioToggleProps> = ({
-  label,
-  checked,
-  onChange,
-}) => {
+export const StudioToggle: React.FC<StudioToggleProps> = ({ label, checked, onChange }) => {
   return (
     <div className="flex items-center justify-between py-1">
       <span className="text-[12px] font-medium text-white/80">{label}</span>

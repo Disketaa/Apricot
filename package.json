@@ -4,10 +4,18 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
+    "predev": "powershell -NoProfile -Command \"$c = Get-NetTCPConnection -LocalPort 1420 -ErrorAction SilentlyContinue; if ($c) { $c.OwningProcess | Select-Object -Unique | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue } }; exit 0\"",
     "dev": "vite",
     "build": "tsc && vite build",
     "preview": "vite preview",
-    "tauri": "tauri"
+    "pretauri": "powershell -NoProfile -Command \"Stop-Process -Name _tauri_init -Force -ErrorAction SilentlyContinue; exit 0\"",
+    "tauri": "tauri",
+    "typecheck": "tsc --noEmit",
+    "lint:js": "oxlint src scripts vite.config.ts && eslint src",
+    "lint:rust": "cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
+    "lint": "npm run typecheck && npm run lint:js && npm run lint:rust",
+    "format": "node scripts/format.mjs",
+    "format:check": "node scripts/format.mjs --check"
   },
   "dependencies": {
     "@tanstack/react-virtual": "^3.15.0",
@@ -28,6 +36,7 @@
     "eslint": "^10.17.0",
     "eslint-config-prettier": "^10.2.0",
     "eslint-plugin-simple-import-sort": "^14.0.0",
+    "oxlint": "^1.98.0",
     "prettier": "^3.10.3",
     "tailwindcss": "^4.3.5",
     "typescript": "~6.0.3",

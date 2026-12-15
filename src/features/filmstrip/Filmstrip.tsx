@@ -19,17 +19,14 @@ export const Filmstrip: React.FC = () => {
   });
 
   return (
-    <footer className="flex h-24 w-full shrink-0 items-center border-t border-white/[0.08] bg-[#1C1C1E] px-3">
+    <footer className="flex h-24 w-full shrink-0 items-center border-t border-white/[0.08] bg-[#1C1C1E]/85 px-3 backdrop-blur-xl">
       {photos.length === 0 ? (
         <div className="flex h-full w-full items-center justify-center text-[12px] text-white/40">
           Нет загруженных снимков
         </div>
       ) : (
         <div ref={parentRef} className="h-[72px] w-full overflow-x-auto overflow-y-hidden">
-          <div
-            className="relative h-full"
-            style={{ width: `${virtualizer.getTotalSize()}px` }}
-          >
+          <div className="relative h-full" style={{ width: `${virtualizer.getTotalSize()}px` }}>
             {virtualizer.getVirtualItems().map((virtualItem) => {
               const photo = photos[virtualItem.index];
               const isActive = photo.id === activePhotoId;

@@ -4,6 +4,7 @@ export interface PhotoItem {
   id: string;
   name: string;
   path: string;
+  processedPath?: string;
   thumbnailPath?: string;
   width: number;
   height: number;

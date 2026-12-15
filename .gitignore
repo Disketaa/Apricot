@@ -21,6 +21,7 @@ test_photos/
 cache/
 thumbnails/
 logs/
+output/
 
 # OS & IDE
 .DS_Store

@@ -1,26 +1,6 @@
+import type { MeituProgress } from "@shared/lib/tauri";
 import type { AdjustmentRecipe, PhotoItem, ViewMode } from "@shared/types";
 import { create } from "zustand";
-
-interface RetouchCoords {
-  rx: number;
-  ry: number;
-}
-
-const DEFAULT_RETOUCH_COORDS: RetouchCoords = { rx: 0.9892, ry: 0.9478 };
-
-function loadRetouchCoords(): RetouchCoords {
-  try {
-    const raw = localStorage.getItem("apricot_retouch_coords");
-    if (!raw) return DEFAULT_RETOUCH_COORDS;
-    const parsed = JSON.parse(raw) as Partial<RetouchCoords>;
-    if (typeof parsed.rx === "number" && typeof parsed.ry === "number") {
-      return { rx: parsed.rx, ry: parsed.ry };
-    }
-  } catch {
-    // ignore storage errors
-  }
-  return DEFAULT_RETOUCH_COORDS;
-}
 
 interface EditorState {
   photos: PhotoItem[];
@@ -29,15 +9,16 @@ interface EditorState {
   activeToolId: string;
   viewMode: ViewMode;
   logs: string[];
-  calibrationTarget: "retouch" | null;
-  retouchCoords: RetouchCoords;
+  isProcessing: boolean;
+  progress: MeituProgress | null;
   setPhotos: (photos: PhotoItem[]) => void;
   setActivePhotoId: (id: string | null) => void;
+  setProcessedPath: (photoId: string, processedPath: string) => void;
   setActiveToolId: (id: string) => void;
   setViewMode: (mode: ViewMode) => void;
   addLog: (message: string) => void;
-  setCalibrationTarget: (target: "retouch" | null) => void;
-  setRetouchCoords: (coords: RetouchCoords) => void;
+  setProcessing: (isProcessing: boolean, progress?: MeituProgress | null) => void;
+  setProgress: (progress: MeituProgress | null) => void;
   updateRecipeValue: (
     photoId: string,
     moduleId: string,
@@ -53,14 +34,20 @@ export const useEditorStore = create<EditorState>((set) => ({
   activeToolId: "meitu",
   viewMode: "after",
   logs: [],
-  calibrationTarget: null,
-  retouchCoords: loadRetouchCoords(),
+  isProcessing: false,
+  progress: null,
   setPhotos: (photos) =>
     set({
       photos,
       activePhotoId: photos.length > 0 ? photos[0].id : null,
     }),
   setActivePhotoId: (activePhotoId) => set({ activePhotoId }),
+  setProcessedPath: (photoId, processedPath) =>
+    set((state) => ({
+      photos: state.photos.map((photo) =>
+        photo.id === photoId ? { ...photo, processedPath } : photo
+      ),
+    })),
   setActiveToolId: (activeToolId) => set({ activeToolId }),
   setViewMode: (viewMode) => set({ viewMode }),
   addLog: (message) =>
@@ -70,15 +57,8 @@ export const useEditorStore = create<EditorState>((set) => ({
         logs: [...state.logs.slice(-49), `[${time}] ${message}`],
       };
     }),
-  setCalibrationTarget: (calibrationTarget) => set({ calibrationTarget }),
-  setRetouchCoords: (retouchCoords) => {
-    try {
-      localStorage.setItem("apricot_retouch_coords", JSON.stringify(retouchCoords));
-    } catch {
-      // ignore storage errors
-    }
-    set({ retouchCoords });
-  },
+  setProcessing: (isProcessing, progress = null) => set({ isProcessing, progress }),
+  setProgress: (progress) => set({ progress }),
   updateRecipeValue: (photoId, moduleId, key, value) =>
     set((state) => {
       const existing = state.recipes[photoId] ?? {

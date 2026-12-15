@@ -1,0 +1,9 @@
+# Generated files
+/package-lock.json
+/dist/
+/logs/
+/platform-tools/
+/wsa/
+
+# Documentation
+**/*.md

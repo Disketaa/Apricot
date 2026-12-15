@@ -1,3 +1,52 @@
+use serde::Serialize;
+use std::path::{Path, PathBuf};
+use tauri::Emitter;
+
+const ADB_TARGET: &str = "127.0.0.1:58526";
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeituProgress {
+    pub stage: String,
+    pub percent: u8,
+    pub eta_seconds: u8,
+}
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeituProcessResult {
+    pub processed_path: Option<String>,
+    pub logs: Vec<String>,
+}
+
+fn emit_progress(app: &tauri::AppHandle, stage: &str, percent: u8, eta_seconds: u8) {
+    let _ = app.emit(
+        "meitu://progress",
+        MeituProgress {
+            stage: stage.to_string(),
+            percent,
+            eta_seconds,
+        },
+    );
+}
+
+fn adb_path() -> Result<PathBuf, String> {
+    Ok(Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or("Project directory not found")?
+        .join("platform-tools")
+        .join("adb.exe"))
+}
+
+fn adb_cmd(adb: &Path) -> std::process::Command {
+    use std::os::windows::process::CommandExt;
+    let mut cmd = std::process::Command::new(adb);
+    cmd.creation_flags(CREATE_NO_WINDOW)
+        .args(["-s", ADB_TARGET]);
+    cmd
+}
+
 #[cfg(target_os = "windows")]
 mod win32_window {
     use std::ffi::c_void;
@@ -6,6 +55,10 @@ mod win32_window {
     type Bool = i32;
 
     const SW_MAXIMIZE: i32 = 3;
+    const HWND_BOTTOM: Hwnd = 1isize as Hwnd;
+    const SWP_NOSIZE: u32 = 0x0001;
+    const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_NOACTIVATE: u32 = 0x0010;
 
     #[link(name = "user32")]
     unsafe extern "system" {
@@ -16,6 +69,15 @@ mod win32_window {
         fn IsWindowVisible(hWnd: Hwnd) -> Bool;
         fn IsZoomed(hWnd: Hwnd) -> Bool;
         fn ShowWindowAsync(hWnd: Hwnd, nCmdShow: i32) -> Bool;
+        fn SetWindowPos(
+            hWnd: Hwnd,
+            hWndInsertAfter: Hwnd,
+            x: i32,
+            y: i32,
+            cx: i32,
+            cy: i32,
+            uFlags: u32,
+        ) -> Bool;
         fn GetWindowTextW(hWnd: Hwnd, lpString: *mut u16, nMaxCount: i32) -> i32;
     }
 
@@ -48,6 +110,15 @@ mod win32_window {
                 if IsZoomed(hwnd) == 0 {
                     ShowWindowAsync(hwnd, SW_MAXIMIZE);
                 }
+                SetWindowPos(
+                    hwnd,
+                    HWND_BOTTOM,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                );
             }
         }
     }
@@ -55,27 +126,271 @@ mod win32_window {
 
 static AIRPLANE_MODE_APPLIED: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
+static ADB_INIT_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-fn ensure_airplane_mode(adb: &std::path::Path) {
-    use std::os::windows::process::CommandExt;
+fn ensure_airplane_mode(adb: &Path) {
     use std::sync::atomic::Ordering;
     if AIRPLANE_MODE_APPLIED.load(Ordering::Relaxed) {
         return;
     }
-    if let Ok(status) = std::process::Command::new(adb)
-        .creation_flags(0x08000000)
-        .args(["-s", "127.0.0.1:58526", "shell", "cmd", "connectivity", "airplane-mode", "enable"])
+    let script = "cmd connectivity airplane-mode enable; \
+        UID=$(dumpsys package com.mt.mtxx.mtxx | grep -m1 userId= | sed 's/.*userId=\\([0-9]*\\).*/\\1/'); \
+        if [ -n \"$UID\" ]; then \
+          su -c \"iptables -C OUTPUT -m owner --uid-owner $UID -j REJECT 2>/dev/null || iptables -I OUTPUT 1 -m owner --uid-owner $UID -j REJECT\"; \
+        fi";
+    let ok = adb_cmd(adb)
+        .args(["shell", script])
         .status()
-    {
-        if status.success() {
-            AIRPLANE_MODE_APPLIED.store(true, Ordering::Relaxed);
+        .is_ok_and(|s| s.success());
+    if ok {
+        AIRPLANE_MODE_APPLIED.store(true, Ordering::Relaxed);
+    }
+}
+
+fn is_adb_device_ready(adb: &Path) -> bool {
+    adb_cmd(adb)
+        .args(["get-state"])
+        .output()
+        .is_ok_and(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "device")
+}
+
+fn ensure_adb_connected(adb: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let _guard = ADB_INIT_LOCK.lock().map_err(|_| "ADB lock poisoned")?;
+
+    if is_adb_device_ready(adb) {
+        ensure_airplane_mode(adb);
+        return Ok(());
+    }
+
+    let _ = std::process::Command::new(adb)
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["connect", ADB_TARGET])
+        .output();
+    if is_adb_device_ready(adb) {
+        ensure_airplane_mode(adb);
+        return Ok(());
+    }
+
+    let _ = std::process::Command::new("WsaClient.exe")
+        .creation_flags(CREATE_NO_WINDOW)
+        .args(["/launch", "wsa://com.android.settings"])
+        .spawn();
+
+    for _ in 0..25 {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        let _ = std::process::Command::new(adb)
+            .creation_flags(CREATE_NO_WINDOW)
+            .args(["connect", ADB_TARGET])
+            .output();
+        if is_adb_device_ready(adb) {
+            ensure_airplane_mode(adb);
+            let _ = adb_cmd(adb)
+                .args(["shell", "am", "force-stop", "com.android.settings"])
+                .status();
+            return Ok(());
         }
     }
+
+    Err(format!(
+        "Не удалось запустить WSA и подключиться к ADB ({ADB_TARGET})"
+    ))
+}
+
+fn ensure_meitu_running(adb: &Path) -> Result<bool, String> {
+    ensure_adb_connected(adb)?;
+
+    let pid = adb_cmd(adb)
+        .args(["shell", "pidof", "com.mt.mtxx.mtxx"])
+        .output();
+    let is_running = pid
+        .as_ref()
+        .is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty());
+    if is_running {
+        return Ok(false);
+    }
+
+    let _ = adb_cmd(adb)
+        .args([
+            "shell",
+            "am",
+            "start",
+            "-n",
+            "com.mt.mtxx.mtxx/.alias.MainActivity",
+        ])
+        .status();
+
+    for _ in 0..16 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        #[cfg(target_os = "windows")]
+        win32_window::ensure_meitu_maximized();
+        let check = adb_cmd(adb)
+            .args(["shell", "pidof", "com.mt.mtxx.mtxx"])
+            .output();
+        if check.as_ref().is_ok_and(|o| {
+            o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty()
+        }) {
+            std::thread::sleep(std::time::Duration::from_millis(800));
+            let _ = adb_cmd(adb)
+                .args(["shell", "input", "keyevent", "4"])
+                .status();
+            return Ok(true);
+        }
+    }
+    Err("Не удалось дождаться запуска процесса Meitu".into())
+}
+
+#[tauri::command]
+pub async fn ensure_meitu_launched() -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let adb = adb_path()?;
+        ensure_adb_connected(&adb)?;
+        ensure_airplane_mode(&adb);
+        let launched = ensure_meitu_running(&adb)?;
+        #[cfg(target_os = "windows")]
+        win32_window::ensure_meitu_maximized();
+        Ok(launched)
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
 pub fn check_bridge_status() -> Result<bool, String> {
-    Ok(false)
+    let adb = adb_path()?;
+    Ok(is_adb_device_ready(&adb))
+}
+
+fn capture_rgba(adb: &Path) -> Option<(i32, i32, Vec<u8>)> {
+    let out = adb_cmd(adb)
+        .args(["exec-out", "screencap", "-p"])
+        .output()
+        .ok()?;
+    if !out.status.success() || !out.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
+        return None;
+    }
+    let decoder = png::Decoder::new(std::io::Cursor::new(&out.stdout));
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0; reader.output_buffer_size()?];
+    let info = reader.next_frame(&mut buf).ok()?;
+    if info.color_type != png::ColorType::Rgba {
+        return None;
+    }
+    Some((info.width as i32, info.height as i32, buf))
+}
+
+fn find_retouch_button_center(adb: &Path, frame: [i32; 4]) -> Option<(i32, i32)> {
+    let (w, h, buf) = capture_rgba(adb)?;
+    let x_start = (frame[0] + ((frame[2] - frame[0]) as f32 * 0.96) as i32).max(0);
+    let x_end = frame[2].min(w);
+    let y_start = (frame[1] + ((frame[3] - frame[1]) as f32 * 0.90) as i32).max(0);
+    let y_end = frame[3].min(h);
+
+    let mut sum_x: i64 = 0;
+    let mut sum_y: i64 = 0;
+    let mut count: i64 = 0;
+    for y in y_start..y_end {
+        for x in x_start..x_end {
+            let idx = ((y * w + x) as usize) * 4;
+            if idx + 2 < buf.len() && buf[idx] > 150 && buf[idx + 1] < 60 && buf[idx + 2] < 60 {
+                sum_x += x as i64;
+                sum_y += y as i64;
+                count += 1;
+            }
+        }
+    }
+    if count >= 15 {
+        Some(((sum_x / count) as i32, (sum_y / count) as i32))
+    } else {
+        None
+    }
+}
+
+fn is_auto_slider_visible(adb: &Path, frame: [i32; 4]) -> bool {
+    let Some((w, h, buf)) = capture_rgba(adb) else {
+        return false;
+    };
+    let y = (frame[1] + ((frame[3] - frame[1]) as f32 * 0.8094).round() as i32).clamp(15, h - 15);
+    let y_above = y - 12;
+    let y_below = y + 12;
+    let x_start = (frame[0] + 100).max(0);
+    let x_end = (frame[2] - 100).min(w);
+    let mut line_hits = 0;
+    for x in (x_start..x_end).step_by(30) {
+        let idx = ((y * w + x) as usize) * 4;
+        let idx_a = ((y_above * w + x) as usize) * 4;
+        let idx_b = ((y_below * w + x) as usize) * 4;
+        if idx + 2 < buf.len() && idx_a + 2 < buf.len() && idx_b + 2 < buf.len() {
+            let on_line = buf[idx] > 160 && buf[idx + 1] > 160 && buf[idx + 2] > 160;
+            let dark_above = buf[idx_a] < 45 && buf[idx_a + 1] < 45 && buf[idx_a + 2] < 45;
+            let dark_below = buf[idx_b] < 45 && buf[idx_b + 1] < 45 && buf[idx_b + 2] < 45;
+            if on_line && dark_above && dark_below {
+                line_hits += 1;
+            }
+        }
+    }
+    line_hits >= 5
+}
+
+fn sample_toolbar_patch(adb: &Path, frame: [i32; 4]) -> Option<Vec<u8>> {
+    let (w, h, buf) = capture_rgba(adb)?;
+    let x_start = (frame[0] + 120).clamp(0, w - 1);
+    let x_end = (frame[0] + 900).clamp(x_start + 1, w);
+    let y_start = (frame[1] + ((frame[3] - frame[1]) as f32 * 0.94) as i32).clamp(0, h - 1);
+    let y_end = (y_start + 28).min(h);
+    let mut patch = Vec::with_capacity(1000);
+    for y in (y_start..y_end).step_by(2) {
+        for x in (x_start..x_end).step_by(4) {
+            let idx = ((y * w + x) as usize) * 4;
+            if idx + 2 < buf.len() {
+                patch.push(buf[idx]);
+            }
+        }
+    }
+    Some(patch)
+}
+
+fn patches_differ(a: &[u8], b: &[u8], min_diff_pixels: usize) -> bool {
+    a.iter()
+        .zip(b.iter())
+        .filter(|(p1, p2)| p1.abs_diff(**p2) > 25)
+        .count()
+        >= min_diff_pixels
+}
+
+fn sample_center_patch(adb: &Path, frame: [i32; 4]) -> Option<Vec<u8>> {
+    let (w, h, buf) = capture_rgba(adb)?;
+    let cx = ((frame[0] + frame[2]) / 2).clamp(30, w - 31);
+    let cy = (frame[1] + ((frame[3] - frame[1]) as f32 * 0.42) as i32).clamp(30, h - 31);
+    let mut patch = Vec::with_capacity(60 * 60);
+    for y in (cy - 30)..(cy + 30) {
+        for x in (cx - 30)..(cx + 30) {
+            let idx = ((y * w + x) as usize) * 4;
+            if idx + 2 < buf.len() {
+                patch.push(buf[idx]);
+            }
+        }
+    }
+    Some(patch)
+}
+
+fn wait_for_spinner_gone(adb: &Path, frame: [i32; 4]) {
+    let mut prev = sample_center_patch(adb, frame);
+    for _ in 0..12 {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        let curr = sample_center_patch(adb, frame);
+        if let (Some(p), Some(c)) = (&prev, &curr) {
+            let diff = p
+                .iter()
+                .zip(c.iter())
+                .filter(|(a, b)| a.abs_diff(**b) > 12)
+                .count();
+            if diff < 15 {
+                return;
+            }
+        }
+        prev = curr;
+    }
 }
 
 fn parse_window_frame(section: &str) -> Option<[i32; 4]> {
@@ -114,11 +429,9 @@ fn parse_window_frame(section: &str) -> Option<[i32; 4]> {
     }
 }
 
-fn inspect_meitu_windows(adb: &std::path::Path) -> Result<([i32; 4], Option<[i32; 4]>), String> {
-    use std::os::windows::process::CommandExt;
-    let windows = std::process::Command::new(adb)
-        .creation_flags(0x08000000)
-        .args(["-s", "127.0.0.1:58526", "shell", "dumpsys", "window", "windows"])
+fn inspect_meitu_windows(adb: &Path) -> Result<([i32; 4], Option<[i32; 4]>), String> {
+    let windows = adb_cmd(adb)
+        .args(["shell", "dumpsys", "window", "windows"])
         .output()
         .map_err(|e| format!("ADB: {e}"))?;
     if !windows.status.success() {
@@ -156,240 +469,19 @@ fn inspect_meitu_windows(adb: &std::path::Path) -> Result<([i32; 4], Option<[i32
     Ok((main, dialog_frame))
 }
 
-fn get_meitu_frame(adb: &std::path::Path) -> Result<[i32; 4], String> {
+fn get_meitu_frame(adb: &Path) -> Result<[i32; 4], String> {
     let (main, _) = inspect_meitu_windows(adb)?;
     Ok(main)
 }
 
-fn dismiss_unsaved_dialog_if_present(adb: &std::path::Path) -> bool {
-    if let Ok((_, Some(dialog))) = inspect_meitu_windows(adb) {
-        if adb_tap_rel(adb, dialog, 0.28, 0.80).is_ok() {
-            std::thread::sleep(std::time::Duration::from_millis(250));
-            return true;
-        }
+fn dismiss_unsaved_dialog_if_present(adb: &Path) -> bool {
+    if let Ok((_, Some(dialog))) = inspect_meitu_windows(adb)
+        && adb_tap_rel(adb, dialog, 0.28, 0.80).is_ok()
+    {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        return true;
     }
     false
-}
-
-fn capture_rgba(adb: &std::path::Path) -> Option<(i32, i32, Vec<u8>)> {
-    use std::os::windows::process::CommandExt;
-    let out = std::process::Command::new(adb)
-        .creation_flags(0x08000000)
-        .args(["-s", "127.0.0.1:58526", "exec-out", "screencap", "-p"])
-        .output()
-        .ok()?;
-    if !out.status.success() || !out.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return None;
-    }
-    let decoder = png::Decoder::new(std::io::Cursor::new(&out.stdout));
-    let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0; reader.output_buffer_size()?];
-    let info = reader.next_frame(&mut buf).ok()?;
-    if info.color_type != png::ColorType::Rgba {
-        return None;
-    }
-    Some((info.width as i32, info.height as i32, buf))
-}
-
-fn find_retouch_button_center(
-    adb: &std::path::Path,
-    frame: [i32; 4],
-) -> Option<(i32, i32)> {
-    let (w, h, buf) = capture_rgba(adb)?;
-    let x_start = (frame[0] + ((frame[2] - frame[0]) as f32 * 0.96) as i32).max(0);
-    let x_end = frame[2].min(w);
-    let y_start = (frame[1] + ((frame[3] - frame[1]) as f32 * 0.90) as i32).max(0);
-    let y_end = frame[3].min(h);
-
-    let mut sum_x: i64 = 0;
-    let mut sum_y: i64 = 0;
-    let mut count: i64 = 0;
-    for y in y_start..y_end {
-        for x in x_start..x_end {
-            let idx = ((y * w + x) as usize) * 4;
-            if idx + 2 < buf.len() {
-                let r = buf[idx];
-                let g = buf[idx + 1];
-                let b = buf[idx + 2];
-                if r > 150 && g < 60 && b < 60 {
-                    sum_x += x as i64;
-                    sum_y += y as i64;
-                    count += 1;
-                }
-            }
-        }
-    }
-    if count >= 15 {
-        Some(((sum_x / count) as i32, (sum_y / count) as i32))
-    } else {
-        None
-    }
-}
-
-fn is_auto_slider_visible(adb: &std::path::Path, frame: [i32; 4]) -> bool {
-    let Some((w, h, buf)) = capture_rgba(adb) else {
-        return false;
-    };
-    let y = (frame[1] + ((frame[3] - frame[1]) as f32 * 0.8094).round() as i32).clamp(15, h - 15);
-    let y_above = y - 12;
-    let y_below = y + 12;
-    let x_start = (frame[0] + 100).max(0);
-    let x_end = (frame[2] - 100).min(w);
-    let mut line_hits = 0;
-    for x in (x_start..x_end).step_by(30) {
-        let idx = ((y * w + x) as usize) * 4;
-        let idx_a = ((y_above * w + x) as usize) * 4;
-        let idx_b = ((y_below * w + x) as usize) * 4;
-        if idx + 2 < buf.len() && idx_a + 2 < buf.len() && idx_b + 2 < buf.len() {
-            let on_line = buf[idx] > 160 && buf[idx + 1] > 160 && buf[idx + 2] > 160;
-            let dark_above = buf[idx_a] < 45 && buf[idx_a + 1] < 45 && buf[idx_a + 2] < 45;
-            let dark_below = buf[idx_b] < 45 && buf[idx_b + 1] < 45 && buf[idx_b + 2] < 45;
-            if on_line && dark_above && dark_below {
-                line_hits += 1;
-            }
-        }
-    }
-    line_hits >= 5
-}
-
-fn sample_center_patch(adb: &std::path::Path, frame: [i32; 4]) -> Option<Vec<u8>> {
-    let (w, h, buf) = capture_rgba(adb)?;
-    let cx = ((frame[0] + frame[2]) / 2).clamp(30, w - 31);
-    let cy = (frame[1] + ((frame[3] - frame[1]) as f32 * 0.42) as i32).clamp(30, h - 31);
-    let mut patch = Vec::with_capacity(60 * 60);
-    for y in (cy - 30)..(cy + 30) {
-        for x in (cx - 30)..(cx + 30) {
-            let idx = ((y * w + x) as usize) * 4;
-            if idx + 2 < buf.len() {
-                patch.push(buf[idx]);
-            }
-        }
-    }
-    Some(patch)
-}
-
-fn wait_for_spinner_gone(adb: &std::path::Path, frame: [i32; 4]) {
-    let mut prev = sample_center_patch(adb, frame);
-    for _ in 0..12 {
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        let curr = sample_center_patch(adb, frame);
-        if let (Some(p), Some(c)) = (&prev, &curr) {
-            let diff: usize = p
-                .iter()
-                .zip(c.iter())
-                .filter(|(a, b)| a.abs_diff(**b) > 12)
-                .count();
-            if diff < 15 {
-                return;
-            }
-        }
-        prev = curr;
-    }
-}
-
-#[allow(dead_code)]
-fn save_debug_screenshot(
-    adb: &std::path::Path,
-    dir: &std::path::Path,
-    name: &str,
-    mark: Option<(i32, i32)>,
-) -> Option<String> {
-    use std::os::windows::process::CommandExt;
-    let _ = std::fs::create_dir_all(dir);
-    let out = std::process::Command::new(adb)
-        .creation_flags(0x08000000)
-        .args(["-s", "127.0.0.1:58526", "exec-out", "screencap", "-p"])
-        .output()
-        .ok()?;
-    if !out.status.success() || !out.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return None;
-    }
-
-    let file_path = dir.join(format!("{name}.png"));
-
-    if let Some((mx, my)) = mark {
-        let decoder = png::Decoder::new(std::io::Cursor::new(&out.stdout));
-        if let Ok(mut reader) = decoder.read_info() {
-            let mut buf = vec![0; reader.output_buffer_size()?];
-            if let Ok(info) = reader.next_frame(&mut buf) {
-                let bpp = match info.color_type {
-                    png::ColorType::Rgba => 4,
-                    png::ColorType::Rgb => 3,
-                    _ => 0,
-                };
-                if bpp >= 3 {
-                    let w = info.width as i32;
-                    let h = info.height as i32;
-                    let mut set_px = |px: i32, py: i32| {
-                        if px >= 0 && px < w && py >= 0 && py < h {
-                            let idx = ((py * w + px) as usize) * bpp;
-                            if idx + 2 < buf.len() {
-                                buf[idx] = 0;
-                                buf[idx + 1] = 255;
-                                buf[idx + 2] = 0;
-                                if bpp == 4 {
-                                    buf[idx + 3] = 255;
-                                }
-                            }
-                        }
-                    };
-                    for d in -24..=24 {
-                        for t in -1..=1 {
-                            set_px(mx + d, my + t);
-                            set_px(mx + t, my + d);
-                        }
-                    }
-                    let mut encoded = Vec::new();
-                    let ok = {
-                        let mut encoder = png::Encoder::new(&mut encoded, info.width, info.height);
-                        encoder.set_color(info.color_type);
-                        encoder.set_depth(info.bit_depth);
-                        match encoder.write_header() {
-                            Ok(mut writer) => writer.write_image_data(&buf[..info.buffer_size()]).is_ok(),
-                            Err(_) => false,
-                        }
-                    };
-                    if ok {
-                        std::fs::write(&file_path, &encoded).ok()?;
-                        return Some(file_path.to_string_lossy().to_string());
-                    }
-                }
-            }
-        }
-    }
-
-    std::fs::write(&file_path, &out.stdout).ok()?;
-    Some(file_path.to_string_lossy().to_string())
-}
-
-fn adb_tap_rel(
-    adb: &std::path::Path,
-    frame: [i32; 4],
-    rx: f32,
-    ry: f32,
-) -> Result<(i32, i32), String> {
-    use std::os::windows::process::CommandExt;
-    let w = (frame[2] - frame[0]) as f32;
-    let h = (frame[3] - frame[1]) as f32;
-    let x = frame[0] + (w * rx).round() as i32;
-    let y = frame[1] + (h * ry).round() as i32;
-    let status = std::process::Command::new(adb)
-        .creation_flags(0x08000000)
-        .args([
-            "-s",
-            "127.0.0.1:58526",
-            "shell",
-            "input",
-            "tap",
-            &x.to_string(),
-            &y.to_string(),
-        ])
-        .status()
-        .map_err(|e| format!("ADB tap: {e}"))?;
-    if !status.success() {
-        return Err("ADB tap failed".into());
-    }
-    Ok((x, y))
 }
 
 fn rel_pt(frame: [i32; 4], rx: f32, ry: f32) -> (i32, i32) {
@@ -401,39 +493,56 @@ fn rel_pt(frame: [i32; 4], rx: f32, ry: f32) -> (i32, i32) {
     )
 }
 
+fn adb_tap_xy(adb: &Path, x: i32, y: i32) -> Result<(), String> {
+    let status = adb_cmd(adb)
+        .args(["shell", "input", "tap", &x.to_string(), &y.to_string()])
+        .status()
+        .map_err(|e| format!("ADB tap: {e}"))?;
+    if !status.success() {
+        return Err("ADB tap failed".into());
+    }
+    Ok(())
+}
+
+fn adb_tap_rel(adb: &Path, frame: [i32; 4], rx: f32, ry: f32) -> Result<(i32, i32), String> {
+    let (x, y) = rel_pt(frame, rx, ry);
+    adb_tap_xy(adb, x, y)?;
+    Ok((x, y))
+}
+
 fn slider_pt(frame: [i32; 4], value: i32) -> (i32, i32) {
     let clamped = value.clamp(0, 100) as f32;
     let rx = 0.0078 + 0.9840 * (clamped / 100.0);
     rel_pt(frame, rx, 0.8094)
 }
 
-fn apply_auto_values(
-    adb: &std::path::Path,
-    frame: [i32; 4],
+struct AutoValues {
     face: i32,
     looks: i32,
     concealer: i32,
     texture: i32,
     filter: i32,
-    _log_dir: Option<&std::path::Path>,
+}
+
+fn apply_auto_values(
+    adb: &Path,
+    frame: [i32; 4],
+    values: AutoValues,
     logs: &mut Vec<String>,
 ) -> Result<(), String> {
-    use std::os::windows::process::CommandExt;
     let tab_y = 0.8415;
 
-    let face_tab = rel_pt(frame, 0.0578, tab_y);
-    let face_sl = slider_pt(frame, face);
-    let looks_tab = rel_pt(frame, 0.2625, tab_y);
-    let looks_sl = slider_pt(frame, looks);
-    let tex_tab = rel_pt(frame, 0.3672, tab_y);
-    let con_sl = slider_pt(frame, concealer);
-    let tex_sub = rel_pt(frame, 0.3880, tab_y);
-    let tex_sl = slider_pt(frame, texture);
-    let flt_tab = rel_pt(frame, 0.4734, tab_y);
-    let flt_sl = slider_pt(frame, filter);
-
     let pts = [
-        face_tab, face_sl, looks_tab, looks_sl, tex_tab, con_sl, tex_sub, tex_sl, flt_tab, flt_sl,
+        rel_pt(frame, 0.0578, tab_y),
+        slider_pt(frame, values.face),
+        rel_pt(frame, 0.2625, tab_y),
+        slider_pt(frame, values.looks),
+        rel_pt(frame, 0.3672, tab_y),
+        slider_pt(frame, values.concealer),
+        rel_pt(frame, 0.3880, tab_y),
+        slider_pt(frame, values.texture),
+        rel_pt(frame, 0.4734, tab_y),
+        slider_pt(frame, values.filter),
     ];
     let script = pts
         .iter()
@@ -441,9 +550,8 @@ fn apply_auto_values(
         .collect::<Vec<_>>()
         .join(" && sleep 0.14 && ");
 
-    let status = std::process::Command::new(adb)
-        .creation_flags(0x08000000)
-        .args(["-s", "127.0.0.1:58526", "shell", &script])
+    let status = adb_cmd(adb)
+        .args(["shell", &script])
         .status()
         .map_err(|e| format!("ADB batch tap: {e}"))?;
     if !status.success() {
@@ -451,62 +559,103 @@ fn apply_auto_values(
     }
 
     logs.push(format!(
-        "Лицо: {face}%, Образы: {looks}%, Консилер: {concealer}%, Текстура: {texture}%, Фильтры: {filter}%"
+        "Лицо: {}%, Образы: {}%, Консилер: {}%, Текстура: {}%, Фильтры: {}%",
+        values.face, values.looks, values.concealer, values.texture, values.filter
     ));
     Ok(())
 }
 
-#[tauri::command]
-pub async fn capture_meitu_preview() -> Result<tauri::ipc::Response, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        use std::os::windows::process::CommandExt;
+fn save_meitu_photo_internal(
+    adb: &Path,
+    frame: [i32; 4],
+    logs: &mut Vec<String>,
+) -> Result<Option<String>, String> {
+    let find_cmd = "find /sdcard/DCIM /sdcard/Pictures /sdcard/MTXX -maxdepth 3 -type f 2>/dev/null | grep -v '/Apricot/' | xargs -r ls -t 2>/dev/null | head -n 1";
+    let before_out = adb_cmd(adb).args(["shell", find_cmd]).output().ok();
+    let before_file = before_out
+        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+        .unwrap_or_default();
 
-        #[cfg(target_os = "windows")]
-        win32_window::ensure_meitu_maximized();
+    if is_auto_slider_visible(adb, frame) {
+        let (cx, cy) = adb_tap_rel(adb, frame, 0.9922, 0.9759)?;
+        logs.push(format!("Клик: Галочка ✓ ({cx}, {cy})"));
+        std::thread::sleep(std::time::Duration::from_millis(700));
+    }
 
-        let adb = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent().ok_or("Project directory not found")?
-            .join("platform-tools").join("adb.exe");
-        ensure_airplane_mode(&adb);
-        dismiss_unsaved_dialog_if_present(&adb);
-        let values = get_meitu_frame(&adb)?;
-        let result = std::process::Command::new(adb)
-            .creation_flags(0x08000000)
-            .args(["-s", "127.0.0.1:58526", "exec-out", "screencap", "-p"])
-            .output().map_err(|e| format!("ADB: {e}"))?;
-        if !result.status.success() || !result.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
-            return Err(format!("Screenshot failed: {}", String::from_utf8_lossy(&result.stderr)));
+    let (mx, my) = adb_tap_rel(adb, frame, 0.9893, 0.0343)?;
+    logs.push(format!("Клик: Меню ⋮ ({mx}, {my})"));
+    std::thread::sleep(std::time::Duration::from_millis(450));
+
+    let (sx, sy) = adb_tap_rel(adb, frame, 0.8650, 0.2440)?;
+    logs.push(format!("Клик: Быстрое сохранение ({sx}, {sy})"));
+
+    let mut remote_file = String::new();
+    for _ in 0..8 {
+        std::thread::sleep(std::time::Duration::from_millis(400));
+        let out = adb_cmd(adb)
+            .args(["shell", find_cmd])
+            .output()
+            .map_err(|e| format!("ADB find saved: {e}"))?;
+        let candidate = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        if !candidate.is_empty() && candidate != before_file {
+            remote_file = candidate;
+            break;
         }
-        let mut frame = Vec::with_capacity(16 + result.stdout.len());
-        for value in values { frame.extend_from_slice(&value.to_le_bytes()); }
-        frame.extend_from_slice(&result.stdout);
-        Ok(tauri::ipc::Response::new(frame))
-    }).await.map_err(|e| e.to_string())?
+    }
+
+    if remote_file.is_empty() {
+        logs.push("Новый сохранённый файл не обнаружен в DCIM/Pictures/MTXX".to_string());
+        return Ok(None);
+    }
+
+    let output_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .parent()
+        .ok_or("Project directory not found")?
+        .join("output");
+    let _ = std::fs::create_dir_all(&output_dir);
+    let file_name = Path::new(&remote_file)
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("meitu_saved.jpg");
+    let local_path = output_dir.join(file_name);
+
+    let pull = adb_cmd(adb)
+        .args(["pull", &remote_file, &local_path.to_string_lossy()])
+        .output()
+        .map_err(|e| format!("ADB pull: {e}"))?;
+    if pull.status.success() {
+        let local_str = local_path.to_string_lossy().to_string();
+        logs.push(format!("Сохранено: {local_str}"));
+        Ok(Some(local_str))
+    } else {
+        logs.push(format!(
+            "Ошибка adb pull: {}",
+            String::from_utf8_lossy(&pull.stderr)
+        ));
+        Ok(None)
+    }
 }
 
 #[tauri::command]
 pub async fn open_photo_in_meitu(
+    app: tauri::AppHandle,
     path: String,
-    _retouch_rx: Option<f32>,
-    _retouch_ry: Option<f32>,
-) -> Result<Vec<String>, String> {
+) -> Result<MeituProcessResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        use std::os::windows::process::CommandExt;
         let mut logs = Vec::new();
+        let adb = adb_path()?;
 
-        let adb = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .ok_or("Project directory not found")?
-            .join("platform-tools")
-            .join("adb.exe");
+        emit_progress(&app, "Подключение к WSA и Meitu...", 10, 15);
+        ensure_adb_connected(&adb)?;
         ensure_airplane_mode(&adb);
-        logs.push("ADB готов, режим в самолёте проверен".to_string());
+        emit_progress(&app, "Проверка процесса Meitu...", 18, 12);
+        if ensure_meitu_running(&adb)? {
+            logs.push("Meitu был закрыт — выполнен автозапуск".to_string());
+        }
 
-        let src_path = std::path::Path::new(&path);
-        let ext = src_path
-            .extension()
-            .and_then(|e| e.to_str())
-            .unwrap_or("jpg");
+        emit_progress(&app, "Отправка фото в Android...", 25, 10);
+        let src_path = Path::new(&path);
+        let ext = src_path.extension().and_then(|e| e.to_str()).unwrap_or("jpg");
         let file_name = format!(
             "apricot_{}.{}",
             std::time::SystemTime::now()
@@ -518,19 +667,12 @@ pub async fn open_photo_in_meitu(
         let remote_dir = "/storage/emulated/0/Pictures/Apricot";
         let remote_path = format!("{remote_dir}/{file_name}");
 
-        let _ = std::process::Command::new(&adb)
-            .creation_flags(0x08000000)
-            .args([
-                "-s",
-                "127.0.0.1:58526",
-                "shell",
-                &format!("rm -rf {remote_dir} && mkdir -p {remote_dir}"),
-            ])
+        let _ = adb_cmd(&adb)
+            .args(["shell", &format!("rm -rf {remote_dir} && mkdir -p {remote_dir}")])
             .status();
 
-        let push = std::process::Command::new(&adb)
-            .creation_flags(0x08000000)
-            .args(["-s", "127.0.0.1:58526", "push", &path, &remote_path])
+        let push = adb_cmd(&adb)
+            .args(["push", &path, &remote_path])
             .output()
             .map_err(|e| format!("ADB push: {e}"))?;
         if !push.status.success() {
@@ -539,49 +681,35 @@ pub async fn open_photo_in_meitu(
                 String::from_utf8_lossy(&push.stderr)
             ));
         }
-        logs.push(format!("Файл отправлен в Android: {remote_path}"));
+        logs.push(format!("Файл отправлен: {remote_path}"));
 
-        let scan = std::process::Command::new(&adb)
-            .creation_flags(0x08000000)
+        let _ = adb_cmd(&adb)
             .args([
-                "-s",
-                "127.0.0.1:58526",
                 "shell",
                 &format!(
                     "content call --uri content://media/external --method scan_file --arg {remote_path}"
                 ),
             ])
-            .output()
-            .map_err(|e| format!("ADB scan: {e}"))?;
-        logs.push(format!(
-            "MediaStore scan_file: {}",
-            String::from_utf8_lossy(&scan.stdout).trim()
-        ));
+            .output();
 
         let mut media_id: Option<String> = None;
         for _ in 0..8 {
-            let query = std::process::Command::new(&adb)
-                .creation_flags(0x08000000)
+            if let Ok(out) = adb_cmd(&adb)
                 .args([
-                    "-s",
-                    "127.0.0.1:58526",
                     "shell",
                     "content query --uri content://media/external/images/media --projection _id:_display_name",
                 ])
-                .output();
-            if let Ok(out) = query {
+                .output()
+            {
                 let text = String::from_utf8_lossy(&out.stdout);
                 for line in text.lines() {
-                    if line.contains(&file_name) {
-                        if let Some(id_part) = line.split("_id=").nth(1) {
-                            let id: String = id_part
-                                .chars()
-                                .take_while(|c| c.is_ascii_digit())
-                                .collect();
-                            if !id.is_empty() {
-                                media_id = Some(id);
-                                break;
-                            }
+                    if line.contains(&file_name)
+                        && let Some(id_part) = line.split("_id=").nth(1)
+                    {
+                        let id: String = id_part.chars().take_while(|c| c.is_ascii_digit()).collect();
+                        if !id.is_empty() {
+                            media_id = Some(id);
+                            break;
                         }
                     }
                 }
@@ -592,39 +720,32 @@ pub async fn open_photo_in_meitu(
             std::thread::sleep(std::time::Duration::from_millis(200));
         }
 
-        if let Some(id) = media_id {
-            let content_uri = format!("content://media/external/images/media/{id}");
-            logs.push(format!("Найден MediaStore URI: {content_uri}"));
+        let id = media_id.ok_or("Photo was pushed, but MediaStore did not index it in time")?;
+        let content_uri = format!("content://media/external/images/media/{id}");
 
-            let start = std::process::Command::new(&adb)
-                .creation_flags(0x08000000)
-                .args([
-                    "-s",
-                    "127.0.0.1:58526",
-                    "shell",
-                    "am",
-                    "start",
-                    "-a",
-                    "android.intent.action.EDIT",
-                    "-n",
-                    "com.mt.mtxx.mtxx/com.meitu.mtxx.img.IMGMainActivity",
-                    "-d",
-                    &content_uri,
-                    "-t",
-                    "image/*",
-                    "--activity-clear-top",
-                ])
-                .output()
-                .map_err(|e| format!("ADB start: {e}"))?;
-            if !start.status.success() {
-                return Err(format!(
-                    "Failed to open photo in Meitu: {}",
-                    String::from_utf8_lossy(&start.stderr)
-                ));
-            }
-            logs.push("IMGMainActivity запущена с фото".to_string());
-        } else {
-            return Err("Photo was pushed, but MediaStore did not index it in time".into());
+        emit_progress(&app, "Открытие редактора Meitu...", 40, 8);
+        let start = adb_cmd(&adb)
+            .args([
+                "shell",
+                "am",
+                "start",
+                "-a",
+                "android.intent.action.EDIT",
+                "-n",
+                "com.mt.mtxx.mtxx/com.meitu.mtxx.img.IMGMainActivity",
+                "-d",
+                &content_uri,
+                "-t",
+                "image/*",
+                "--activity-clear-top",
+            ])
+            .output()
+            .map_err(|e| format!("ADB start: {e}"))?;
+        if !start.status.success() {
+            return Err(format!(
+                "Failed to open photo in Meitu: {}",
+                String::from_utf8_lossy(&start.stderr)
+            ));
         }
 
         #[cfg(target_os = "windows")]
@@ -639,19 +760,9 @@ pub async fn open_photo_in_meitu(
             }
         }
 
+        let mut processed_path = None;
         if let Some(frame) = frame {
-            let ts = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0);
-            let log_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-                .parent()
-                .ok_or("Project directory not found")?
-                .join("logs")
-                .join(format!("session_{ts}"));
-            logs.push(format!("Окно Meitu: {:?}", frame));
-
-            // Адаптивно ждём, пока прогрузится фото и появится красная кнопка «Ретушь»
+            emit_progress(&app, "Переключение в «Ретушь»...", 55, 6);
             let mut retouch_pt = None;
             for _ in 0..16 {
                 if dismiss_unsaved_dialog_if_present(&adb) {
@@ -664,68 +775,73 @@ pub async fn open_photo_in_meitu(
                 std::thread::sleep(std::time::Duration::from_millis(150));
             }
 
+            let mut switched_to_retouch = false;
             if let Some((rx, ry)) = retouch_pt {
-                if let Some(p) = save_debug_screenshot(&adb, &log_dir, &format!("01_before_retouch_{rx}_{ry}"), Some((rx, ry))) {
-                    logs.push(format!("Скрин 01: {p}"));
-                }
-                let status = std::process::Command::new(&adb)
-                    .creation_flags(0x08000000)
-                    .args([
-                        "-s",
-                        "127.0.0.1:58526",
-                        "shell",
-                        "input",
-                        "tap",
-                        &rx.to_string(),
-                        &ry.to_string(),
-                    ])
-                    .status()
-                    .map_err(|e| format!("ADB tap: {e}"))?;
-                if !status.success() {
-                    return Err("ADB retouch tap failed".into());
-                }
-                logs.push(format!("Клик: Ретушь ({rx}, {ry})"));
-            } else {
-                if let Some(p) = save_debug_screenshot(&adb, &log_dir, "01_retouch_not_found", None) {
-                    logs.push(format!("Скрин 01: {p}"));
-                }
-                logs.push("Кнопка «Ретушь» не найдена по пикселям".to_string());
-            }
-
-            std::thread::sleep(std::time::Duration::from_millis(1200));
-            let mut auto_ready = false;
-            for attempt in 0..2 {
-                let (ax, ay) = adb_tap_rel(&adb, frame, 0.060, 0.955)?;
-                logs.push(format!("Клик: Авто ({ax}, {ay}) [попытка {}]", attempt + 1));
-
-                for _ in 0..5 {
-                    std::thread::sleep(std::time::Duration::from_millis(200));
-                    if is_auto_slider_visible(&adb, frame) {
-                        auto_ready = true;
+                let toolbar_before = sample_toolbar_patch(&adb, frame);
+                for attempt in 0..3 {
+                    adb_tap_xy(&adb, rx, ry)?;
+                    logs.push(format!("Клик: Ретушь ({rx}, {ry}) [попытка {}]", attempt + 1));
+                    for _ in 0..4 {
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        if let (Some(before), Some(now)) =
+                            (&toolbar_before, sample_toolbar_patch(&adb, frame))
+                            && patches_differ(before, &now, 30)
+                        {
+                            switched_to_retouch = true;
+                            break;
+                        }
+                    }
+                    if switched_to_retouch {
                         break;
                     }
                 }
+            }
+
+            if switched_to_retouch {
+                emit_progress(&app, "Запуск «Авто»...", 68, 4);
+                std::thread::sleep(std::time::Duration::from_millis(400));
+                let mut auto_ready = false;
+                for attempt in 0..2 {
+                    let (ax, ay) = adb_tap_rel(&adb, frame, 0.060, 0.955)?;
+                    logs.push(format!("Клик: Авто ({ax}, {ay}) [попытка {}]", attempt + 1));
+                    for _ in 0..5 {
+                        std::thread::sleep(std::time::Duration::from_millis(200));
+                        if is_auto_slider_visible(&adb, frame) {
+                            auto_ready = true;
+                            break;
+                        }
+                    }
+                    if auto_ready {
+                        break;
+                    }
+                }
+
                 if auto_ready {
-                    break;
+                    emit_progress(&app, "Обработка и настройка ползунков...", 80, 3);
+                    wait_for_spinner_gone(&adb, frame);
+                    apply_auto_values(
+                        &adb,
+                        frame,
+                        AutoValues {
+                            face: 100,
+                            looks: 50,
+                            concealer: 100,
+                            texture: 100,
+                            filter: 50,
+                        },
+                        &mut logs,
+                    )?;
+                    emit_progress(&app, "Автосохранение результата...", 92, 1);
+                    processed_path = save_meitu_photo_internal(&adb, frame, &mut logs)?;
                 }
-            }
-
-            if let Some(p) = save_debug_screenshot(&adb, &log_dir, "02_after_auto", None) {
-                logs.push(format!("Скрин 02: {p}"));
-            }
-
-            if auto_ready {
-                wait_for_spinner_gone(&adb, frame);
-                apply_auto_values(&adb, frame, 100, 50, 100, 100, 50, None, &mut logs)?;
-                if let Some(p) = save_debug_screenshot(&adb, &log_dir, "03_done", None) {
-                    logs.push(format!("Скрин 03: {p}"));
-                }
-            } else {
-                logs.push("Панель «Авто» не определилась — настройка ползунков пропущена".to_string());
             }
         }
 
-        Ok(logs)
+        emit_progress(&app, "Готово", 100, 0);
+        Ok(MeituProcessResult {
+            processed_path,
+            logs,
+        })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -733,22 +849,56 @@ pub async fn open_photo_in_meitu(
 
 #[tauri::command]
 pub async fn apply_meitu_auto(
+    app: tauri::AppHandle,
     face: i32,
     looks: i32,
     concealer: i32,
     texture: i32,
     filter: i32,
-) -> Result<Vec<String>, String> {
+) -> Result<MeituProcessResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut logs = Vec::new();
-        let adb = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
-            .parent()
-            .ok_or("Project directory not found")?
-            .join("platform-tools")
-            .join("adb.exe");
+        let adb = adb_path()?;
+        ensure_adb_connected(&adb)?;
         let frame = get_meitu_frame(&adb)?;
-        apply_auto_values(&adb, frame, face, looks, concealer, texture, filter, None, &mut logs)?;
-        Ok(logs)
+
+        emit_progress(&app, "Применение параметров...", 45, 3);
+        apply_auto_values(
+            &adb,
+            frame,
+            AutoValues {
+                face,
+                looks,
+                concealer,
+                texture,
+                filter,
+            },
+            &mut logs,
+        )?;
+        emit_progress(&app, "Автосохранение результата...", 85, 2);
+        let processed_path = save_meitu_photo_internal(&adb, frame, &mut logs)?;
+        emit_progress(&app, "Готово", 100, 0);
+        Ok(MeituProcessResult {
+            processed_path,
+            logs,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn save_meitu_photo() -> Result<MeituProcessResult, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let mut logs = Vec::new();
+        let adb = adb_path()?;
+        ensure_adb_connected(&adb)?;
+        let frame = get_meitu_frame(&adb)?;
+        let processed_path = save_meitu_photo_internal(&adb, frame, &mut logs)?;
+        Ok(MeituProcessResult {
+            processed_path,
+            logs,
+        })
     })
     .await
     .map_err(|e| e.to_string())?

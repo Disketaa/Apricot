@@ -1,27 +1,16 @@
 import type { PhotoItem } from "@shared/types";
 import { invoke } from "@tauri-apps/api/core";
+import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
-export async function invokeCommand<T>(
-  command: string,
-  args?: Record<string, unknown>
-): Promise<T> {
-  return invoke<T>(command, args);
+export interface MeituProgress {
+  stage: string;
+  percent: number;
+  etaSeconds: number;
 }
 
-export async function captureMeituPreview(): Promise<ArrayBuffer> {
-  return invoke<ArrayBuffer>("capture_meitu_preview");
-}
-
-export async function pickPhoto(): Promise<PhotoItem | null> {
-  return invoke<PhotoItem | null>("pick_photo");
-}
-
-export async function openPhotoInMeitu(
-  path: string,
-  retouchRx?: number,
-  retouchRy?: number
-): Promise<string[]> {
-  return invoke<string[]>("open_photo_in_meitu", { path, retouchRx, retouchRy });
+export interface MeituProcessResult {
+  processedPath: string | null;
+  logs: string[];
 }
 
 export interface MeituAutoParams {
@@ -32,6 +21,26 @@ export interface MeituAutoParams {
   filter: number;
 }
 
-export async function applyMeituAuto(params: MeituAutoParams): Promise<string[]> {
-  return invoke<string[]>("apply_meitu_auto", { ...params });
+export async function ensureMeituLaunched(): Promise<boolean> {
+  return invoke<boolean>("ensure_meitu_launched");
+}
+
+export async function pickPhoto(): Promise<PhotoItem | null> {
+  return invoke<PhotoItem | null>("pick_photo");
+}
+
+export async function openPhotoInMeitu(path: string): Promise<MeituProcessResult> {
+  return invoke<MeituProcessResult>("open_photo_in_meitu", { path });
+}
+
+export async function applyMeituAuto(params: MeituAutoParams): Promise<MeituProcessResult> {
+  return invoke<MeituProcessResult>("apply_meitu_auto", { ...params });
+}
+
+export async function saveMeituPhoto(): Promise<MeituProcessResult> {
+  return invoke<MeituProcessResult>("save_meitu_photo");
+}
+
+export function onMeituProgress(handler: (progress: MeituProgress) => void): Promise<UnlistenFn> {
+  return listen<MeituProgress>("meitu://progress", (event) => handler(event.payload));
 }

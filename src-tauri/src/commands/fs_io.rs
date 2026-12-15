@@ -77,7 +77,10 @@ mod win32_dialog {
         if ok == 0 {
             return None;
         }
-        let end = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+        let end = file_buf
+            .iter()
+            .position(|&c| c == 0)
+            .unwrap_or(file_buf.len());
         Some(String::from_utf16_lossy(&file_buf[..end]))
     }
 }

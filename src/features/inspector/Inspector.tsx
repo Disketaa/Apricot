@@ -9,38 +9,48 @@ export const Inspector: React.FC = () => {
   const [values, setValues] = useState<Record<string, number | boolean | string>>(
     meituModule.defaultValues
   );
-  const [isApplying, setIsApplying] = useState(false);
   const logs = useEditorStore((state) => state.logs);
   const addLog = useEditorStore((state) => state.addLog);
-  const calibrationTarget = useEditorStore((state) => state.calibrationTarget);
-  const setCalibrationTarget = useEditorStore((state) => state.setCalibrationTarget);
-  const retouchCoords = useEditorStore((state) => state.retouchCoords);
+  const activePhotoId = useEditorStore((state) => state.activePhotoId);
+  const isProcessing = useEditorStore((state) => state.isProcessing);
+  const setProcessing = useEditorStore((state) => state.setProcessing);
+  const setProcessedPath = useEditorStore((state) => state.setProcessedPath);
 
   const updateValue = (key: string, value: number | boolean | string) => {
     setValues((prev) => ({ ...prev, [key]: value }));
   };
 
-  const handleApply = async () => {
-    setIsApplying(true);
-    addLog("Применение параметров Meitu...");
+  const applyValues = async (target: Record<string, number | boolean | string>, label: string) => {
+    setProcessing(true, { stage: label, percent: 20, etaSeconds: 4 });
+    addLog(label);
     try {
-      const steps = await applyMeituAuto({
-        face: Number(values.face ?? 100),
-        looks: Number(values.looks ?? 50),
-        concealer: Number(values.concealer ?? 100),
-        texture: Number(values.texture ?? 100),
-        filter: Number(values.filter ?? 50),
+      const res = await applyMeituAuto({
+        face: Number(target.face ?? 100),
+        looks: Number(target.looks ?? 50),
+        concealer: Number(target.concealer ?? 100),
+        texture: Number(target.texture ?? 100),
+        filter: Number(target.filter ?? 50),
       });
-      steps.forEach((step) => addLog(step));
+      res.logs.forEach((step) => addLog(step));
+      if (activePhotoId && res.processedPath) {
+        setProcessedPath(activePhotoId, res.processedPath);
+      }
     } catch (err) {
       addLog(`Ошибка применения: ${err instanceof Error ? err.message : String(err)}`);
     } finally {
-      setIsApplying(false);
+      setProcessing(false);
     }
   };
 
+  const handleApply = () => applyValues(values, "Применение параметров Meitu...");
+
+  const handleResetToMeituDefaults = () => {
+    setValues(meituModule.defaultValues);
+    void applyValues(meituModule.defaultValues, "Сброс к настройкам Meitu...");
+  };
+
   return (
-    <aside className="flex h-full w-[280px] shrink-0 flex-col overflow-y-auto border-l border-white/[0.08] bg-[#1C1C1E]">
+    <aside className="flex h-full w-[280px] shrink-0 flex-col overflow-y-auto border-l border-white/[0.08] bg-[#1C1C1E]/85 backdrop-blur-xl">
       <StudioSection title={meituModule.name}>
         {meituModule.controls.map((control) => {
           if (control.type === "slider") {
@@ -69,17 +79,23 @@ export const Inspector: React.FC = () => {
           );
         })}
 
-        <div className="pt-1">
+        <div className="flex gap-2 pt-1">
           <StudioButton
-            label={isApplying ? "Применение..." : "Применить"}
-            disabled={isApplying}
+            label={isProcessing ? "Обработка..." : "Применить"}
+            disabled={isProcessing || !activePhotoId}
             onClick={handleApply}
+          />
+          <StudioButton
+            label="Сбросить"
+            variant="secondary"
+            disabled={isProcessing || !activePhotoId}
+            onClick={handleResetToMeituDefaults}
           />
         </div>
       </StudioSection>
 
       <StudioSection title="Отладочный лог" defaultOpen={true}>
-        <div className="flex max-h-60 select-text cursor-text flex-col gap-1 overflow-y-auto rounded-[6px] bg-[#111113] p-2 text-[11px] leading-4 text-white/70 tabular-nums">
+        <div className="flex max-h-60 cursor-text select-text flex-col gap-1 overflow-y-auto rounded-[6px] bg-[#111113] p-2 text-[11px] leading-4 text-white/70 tabular-nums">
           {logs.length === 0 ? (
             <span className="text-white/35">Ожидание действий...</span>
           ) : (
@@ -92,18 +108,9 @@ export const Inspector: React.FC = () => {
         </div>
         <StudioButton
           label="Копировать лог"
+          variant="secondary"
           disabled={logs.length === 0}
           onClick={() => navigator.clipboard.writeText(logs.join("\n"))}
-        />
-      </StudioSection>
-
-      <StudioSection title="Dev · Калибровка" defaultOpen={false}>
-        <div className="text-[11px] text-white/60 tabular-nums">
-          Ретушь: ({retouchCoords.rx.toFixed(4)}, {retouchCoords.ry.toFixed(4)})
-        </div>
-        <StudioButton
-          label={calibrationTarget ? "Кликните по кнопке на фото..." : "Записать клик: Ретушь"}
-          onClick={() => setCalibrationTarget(calibrationTarget ? null : "retouch")}
         />
       </StudioSection>
     </aside>

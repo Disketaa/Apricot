@@ -10,9 +10,10 @@ pub fn run() {
             commands::fs_io::pick_photo,
             commands::thumbnails::generate_thumbnail,
             commands::bridge::check_bridge_status,
-            commands::bridge::capture_meitu_preview,
+            commands::bridge::ensure_meitu_launched,
             commands::bridge::open_photo_in_meitu,
             commands::bridge::apply_meitu_auto,
+            commands::bridge::save_meitu_photo,
         ])
         .run(tauri::generate_context!())
         .expect("error while running tauri application");
