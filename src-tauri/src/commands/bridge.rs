@@ -3,8 +3,8 @@ use std::path::Path;
 use tauri::Emitter;
 
 use crate::commands::adb_connection::{
-    ADB_TARGET, COMMAND_TIMEOUT_SECS, CREATE_NO_WINDOW, adb_cmd, adb_connect_probe, adb_path,
-    describe_result, ensure_adb_connected, is_adb_device_ready, run_command, wsa_running,
+    ADB_TARGET, COMMAND_TIMEOUT_SECS, adb_cmd, adb_connect_probe, adb_path, describe_result,
+    ensure_adb_connected, is_adb_device_ready, run_command, wsa_running,
 };
 
 #[derive(Clone, Serialize)]
@@ -160,14 +160,7 @@ pub async fn stop_meitu() -> Result<(), String> {
 }
 
 pub fn shutdown_wsa() {
-    use std::os::windows::process::CommandExt;
-    if let Some(project) = Path::new(env!("CARGO_MANIFEST_DIR")).parent() {
-        let client = project.join("wsa").join("WsaClient").join("WsaClient.exe");
-        let _ = std::process::Command::new(client)
-            .creation_flags(CREATE_NO_WINDOW)
-            .arg("/shutdown")
-            .spawn();
-    }
+    crate::commands::adb_connection::shutdown_wsa();
 }
 
 fn ensure_meitu_running(adb: &Path, small: bool) -> Result<bool, String> {

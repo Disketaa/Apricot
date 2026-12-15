@@ -18,6 +18,8 @@ const POLL_INTERVAL_MS: u64 = 25;
 const LOG_FILE_NAME: &str = "adb_connection.log";
 const MAX_LOG_FRAGMENT: usize = 300;
 static ADB_INIT_LOCK: Mutex<()> = Mutex::new(());
+static WSA_COMMAND_LOCK: Mutex<()> = Mutex::new(());
+static APP_SHUTTING_DOWN: AtomicBool = AtomicBool::new(false);
 static AIRPLANE_MODE_APPLIED: AtomicBool = AtomicBool::new(false);
 static LOG_FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
 static CAPTURE_COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -389,13 +391,36 @@ pub(crate) fn wsa_client_path() -> Option<PathBuf> {
     project_root().map(|root| root.join("wsa").join("WsaClient").join("WsaClient.exe"))
 }
 
+pub fn begin_app_shutdown() {
+    APP_SHUTTING_DOWN.store(true, Ordering::Release);
+}
+
+fn app_shutting_down() -> bool {
+    APP_SHUTTING_DOWN.load(Ordering::Acquire)
+}
+
 fn launch_wsa_once() {
+    if app_shutting_down() {
+        log_connection("WSA", "launch skipped: application shutting down");
+        return;
+    }
     let Some(client) = wsa_client_path() else {
         log_connection("WSA", "launch skipped: project directory not found");
         return;
     };
     if !client.is_file() {
         log_connection("WSA", "launch skipped: WsaClient.exe not found");
+        return;
+    }
+    let _guard = match WSA_COMMAND_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            log_connection("WSA", "launch skipped: WSA command lock poisoned");
+            return;
+        }
+    };
+    if app_shutting_down() {
+        log_connection("WSA", "launch skipped: application shutting down");
         return;
     }
     log_connection("WSA", "launch requested");
@@ -406,6 +431,32 @@ fn launch_wsa_once() {
     match cmd.spawn() {
         Ok(child) => log_connection("WSA", &format!("launch spawned pid={}", child.id())),
         Err(e) => log_connection("WSA", &format!("launch failed: {e}")),
+    }
+}
+
+pub fn shutdown_wsa() {
+    begin_app_shutdown();
+    let Some(client) = wsa_client_path() else {
+        log_connection("WSA", "shutdown skipped: project directory not found");
+        return;
+    };
+    if !client.is_file() {
+        log_connection("WSA", "shutdown skipped: WsaClient.exe not found");
+        return;
+    }
+    let _guard = match WSA_COMMAND_LOCK.lock() {
+        Ok(guard) => guard,
+        Err(_) => {
+            log_connection("WSA", "shutdown skipped: WSA command lock poisoned");
+            return;
+        }
+    };
+    use std::os::windows::process::CommandExt;
+    let mut cmd = Command::new(client);
+    cmd.creation_flags(CREATE_NO_WINDOW).arg("/shutdown");
+    match cmd.spawn() {
+        Ok(child) => log_connection("WSA", &format!("shutdown spawned pid={}", child.id())),
+        Err(e) => log_connection("WSA", &format!("shutdown failed: {e}")),
     }
 }
 
@@ -565,6 +616,10 @@ pub fn ensure_adb_connected(adb: &Path) -> Result<(), String> {
 
     loop {
         attempt += 1;
+        if app_shutting_down() {
+            log_connection("ADB", "connection aborted: application shutting down");
+            return Err("Application is shutting down".to_string());
+        }
 
         // Step 1-3: check the existing connection.
         let remaining = command_budget(budget_remaining(deadline));
