@@ -566,6 +566,17 @@ fn get_meitu_frame_bounded(
     Ok(main)
 }
 
+// Bounded variant for the calibration path; taps the same "Отмена" point as legacy.
+fn dismiss_unsaved_dialog_bounded(adb: &Path, timeout: std::time::Duration) -> bool {
+    if let Ok((_, Some(dialog))) = inspect_meitu_windows_bounded(adb, timeout)
+        && adb_tap_rel(adb, dialog, 0.28, 0.80).is_ok()
+    {
+        std::thread::sleep(std::time::Duration::from_millis(250));
+        return true;
+    }
+    false
+}
+
 fn dismiss_unsaved_dialog_if_present(adb: &Path) -> bool {
     if let Ok((_, Some(dialog))) = inspect_meitu_windows(adb)
         && adb_tap_rel(adb, dialog, 0.28, 0.80).is_ok()
@@ -887,6 +898,15 @@ pub async fn open_photo_in_meitu(
             let mut last_actual: Option<(i32, i32)> = None;
             for _ in 0..24 {
                 std::thread::sleep(std::time::Duration::from_millis(250));
+                // WSA may (re)create the editor window at a default landscape
+                // size after the EDIT intent; re-apply the target size until
+                // the Android frame actually conforms.
+                #[cfg(target_os = "windows")]
+                win32_window::ensure_meitu_small();
+                if dismiss_unsaved_dialog_bounded(&adb, dump_timeout) {
+                    diag("этап (calibration): диалог несохранённых фото закрыт");
+                    continue;
+                }
                 match get_meitu_frame_bounded(&adb, dump_timeout) {
                     Ok(f)
                         if f[2] - f[0] == win32_window::MEITU_EDITOR_WIDTH
