@@ -45,5 +45,6 @@ export interface ToolModule {
 export interface Project {
   id: string;
   name: string;
+  modifiedAt: number;
   photos: PhotoItem[];
 }

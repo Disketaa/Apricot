@@ -7,6 +7,7 @@ interface StudioButtonProps {
   tile?: boolean;
   fullHeight?: boolean;
   active?: boolean;
+  alignLeft?: boolean;
   variant?: "primary" | "secondary" | "destructive";
   disabled?: boolean;
   onClick?: () => void;
@@ -18,6 +19,7 @@ export const StudioButton: React.FC<StudioButtonProps> = ({
   tile = false,
   fullHeight = false,
   active = false,
+  alignLeft = false,
   variant = "primary",
   disabled = false,
   onClick,
@@ -45,7 +47,7 @@ export const StudioButton: React.FC<StudioButtonProps> = ({
       type="button"
       disabled={disabled}
       onClick={onClick}
-      className={`flex cursor-pointer items-center justify-center rounded-[8px] font-medium backdrop-blur-md transition-all duration-150 active:scale-[0.98] disabled:cursor-not-allowed disabled:active:scale-100 ${layoutClass} ${variantClass}`}
+      className={`flex cursor-pointer items-center rounded-[8px] font-medium backdrop-blur-md transition-all duration-150 active:scale-[0.98] disabled:cursor-not-allowed disabled:active:scale-100 ${alignLeft ? "justify-start" : "justify-center"} ${layoutClass} ${variantClass}`}
     >
       {Icon && (
         <Icon size={tile ? 18 : 15} strokeWidth={1.5} className={active ? "text-[#FB9F3A]" : ""} />

@@ -29,6 +29,7 @@ pub struct ProjectPhoto {
 pub struct ProjectData {
     pub id: String,
     pub name: String,
+    pub modified_at: u64,
     pub photos: Vec<ProjectPhotoView>,
 }
 #[derive(Serialize)]
@@ -91,12 +92,22 @@ fn write(p: &Project) -> Result<(), String> {
     }
     Ok(())
 }
+fn modified_at_ms(id: &str) -> u64 {
+    fs::metadata(dir(id).unwrap_or_default().join("project.json"))
+        .and_then(|m| m.modified())
+        .ok()
+        .and_then(|t| t.duration_since(UNIX_EPOCH).ok())
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
+}
 fn view(p: Project) -> Result<ProjectData, String> {
     let base = dir(&p.id)?;
     let path = |s: &str| base.join(s).to_string_lossy().to_string();
+    let modified_at = modified_at_ms(&p.id);
     Ok(ProjectData {
         id: p.id,
         name: p.name,
+        modified_at,
         photos: p
             .photos
             .into_iter()

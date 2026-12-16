@@ -11,6 +11,7 @@ interface Props {
   disabled: boolean;
   imageWidth: number;
   imageHeight: number;
+  focusActionId?: string | null;
   onFrame: (id: string | null) => void;
 }
 
@@ -22,6 +23,7 @@ export const MacroTimeline: React.FC<Props> = ({
   disabled,
   imageWidth,
   imageHeight,
+  focusActionId = null,
   onFrame,
 }) => {
   const projection = useMemo(() => projectMacroTimeline(actions, frames), [actions, frames]);
@@ -67,6 +69,8 @@ export const MacroTimeline: React.FC<Props> = ({
   useEffect(() => {
     const element = scroller.current;
     if (!element) return;
+    // Zoom-out limit: content fits the viewport, no empty seconds beyond it.
+    const minScale = duration > 0 ? Math.max(4, (viewportWidth - 48) / (duration / 1000)) : 4;
     const wheel = (event: WheelEvent) => {
       if (disabled || event.deltaY === 0) return;
       event.preventDefault();
@@ -74,11 +78,11 @@ export const MacroTimeline: React.FC<Props> = ({
       const x = event.clientX - element.getBoundingClientRect().left;
       const seconds = (element.scrollLeft + x) / scale;
       zoomAnchor.current = { seconds, x };
-      setScale(Math.max(4, Math.min(4096, scale * Math.exp(-event.deltaY * 0.0015))));
+      setScale(Math.max(minScale, Math.min(4096, scale * Math.exp(-event.deltaY * 0.0015))));
     };
     element.addEventListener("wheel", wheel, { passive: false });
     return () => element.removeEventListener("wheel", wheel);
-  }, [disabled, scale]);
+  }, [disabled, scale, viewportWidth, duration]);
   useLayoutEffect(() => {
     if (zoomAnchor.current && scroller.current) {
       scroller.current.scrollLeft = zoomAnchor.current.seconds * scale - zoomAnchor.current.x;
@@ -96,6 +100,30 @@ export const MacroTimeline: React.FC<Props> = ({
     pendingTime.current = 0;
     setTime(0);
   }, [frames]);
+  const onFrameRef = useRef(onFrame);
+  onFrameRef.current = onFrame;
+  const lastFocused = useRef<string | null>(null);
+  useEffect(() => {
+    if (focusActionId === lastFocused.current) return;
+    lastFocused.current = focusActionId;
+    if (!focusActionId) return;
+    const action = projection.actions.find((item) => item.id === focusActionId);
+    if (!action) return;
+    const element = scroller.current;
+    const next = action.timelineMs ?? 0;
+    if (element)
+      element.scrollTo({
+        left: Math.max(0, (next / 1000) * scale - element.clientWidth / 2),
+        behavior: "smooth",
+      });
+    setTime(next);
+    if (playhead.current) playhead.current.style.left = `${(next / 1000) * scale}px`;
+    const id = frameAtTime(projection.frames, next)?.id ?? null;
+    if (id !== lastFrame.current) {
+      lastFrame.current = id;
+      onFrameRef.current(id);
+    }
+  }, [focusActionId, projection, scale]);
 
   const move = (clientX: number) => {
     const element = scroller.current;

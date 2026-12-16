@@ -8,7 +8,7 @@ import {
   StudioGalleryPage,
   StudioScreenTransition,
 } from "@shared/ui";
-import { ArrowLeft, FolderOpen } from "lucide-react";
+import { ArrowLeft, Clock, FolderOpen, MousePointerClick } from "lucide-react";
 import React, { useEffect, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
@@ -87,16 +87,20 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
         <div className="mt-12 text-xs font-medium text-white/40">РАБОЧЕЕ ПРОСТРАНСТВО</div>
         <div className="mt-4 flex flex-col gap-2">
           <StudioButton
+            icon={FolderOpen}
             label="Проекты"
             variant="secondary"
             active={tab === "projects"}
+            alignLeft
             disabled={processing}
             onClick={() => setTab("projects")}
           />
           <StudioButton
+            icon={MousePointerClick}
             label="Сценарии"
             variant="secondary"
             active={tab === "macros"}
+            alignLeft
             onClick={() => setTab("macros")}
           />
         </div>
@@ -138,7 +142,18 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
                 <StudioGalleryItem
                   key={project.id}
                   label={project.name}
-                  meta={`${project.photos.length} фото`}
+                  meta={
+                    <>
+                      <span className="truncate">{`${project.photos.length} фото`}</span>
+                      {project.modifiedAt > 0 && (
+                        <>
+                          <span>·</span>
+                          <Clock size={12} strokeWidth={1.5} className="shrink-0 text-white/30" />
+                          <span>{new Date(project.modifiedAt).toLocaleDateString("ru-RU")}</span>
+                        </>
+                      )}
+                    </>
+                  }
                   icon={FolderOpen}
                   disabled={busy}
                   onDelete={() => {

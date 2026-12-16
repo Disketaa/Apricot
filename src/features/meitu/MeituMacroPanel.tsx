@@ -19,7 +19,7 @@ import {
   StudioSortableRow,
   StudioTextInput,
 } from "@shared/ui";
-import { ArrowLeft, Check, MousePointerClick, Pencil, X } from "lucide-react";
+import { ArrowLeft, Check, Clock, MousePointerClick, Pencil, X } from "lucide-react";
 import React, { useEffect, useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
@@ -50,6 +50,36 @@ const MEITU_EDITOR_WIDTH = 374;
 const MEITU_EDITOR_HEIGHT = 805;
 // Default delay for newly recorded steps; each step keeps its own delay control.
 const DEFAULT_STEP_DELAY_MS = 1000;
+
+const actionCountLabel = (count: number) => {
+  const mod10 = count % 10;
+  const mod100 = count % 100;
+  if (mod10 === 1 && mod100 !== 11) return `${count} действие`;
+  if (mod10 >= 2 && mod10 <= 4 && (mod100 < 12 || mod100 > 14)) return `${count} действия`;
+  return `${count} действий`;
+};
+
+const MacroClockIcon = () => (
+  <Clock size={12} strokeWidth={1.5} className="shrink-0 text-white/30" />
+);
+
+const bytesEqual = (a: ArrayLike<number>, b: ArrayLike<number>) =>
+  a.length === b.length && Array.from(a).every((byte, index) => byte === b[index]);
+const macroMeta = (macro: Macro) => {
+  const latest = Math.max(-1, ...macro.steps.map((step) => step.recordedAt ?? -1));
+  return (
+    <>
+      <span className="truncate">{actionCountLabel(macro.steps.length)}</span>
+      {latest >= 0 && (
+        <>
+          <span>·</span>
+          <MacroClockIcon />
+          <span>{new Date(latest).toLocaleDateString("ru-RU")}</span>
+        </>
+      )}
+    </>
+  );
+};
 
 export const MeituMacroPanel: React.FC = () => {
   const processing = useEditorStore((s) => s.isProcessing);
@@ -348,7 +378,19 @@ export const MeituMacroPanel: React.FC = () => {
       sessionTime(scenarioId);
       console.log("[Apricot][scenario] клик по превью:", x, y);
       const p = await recordedPreviewSize();
+      const before = lastBytes.current;
       await tapMeituPreview(x, y);
+      // Meitu can silently drop a tap while its editor is still loading or
+      // animating; if the preview did not change, retry the same tap once.
+      let after = await refresh();
+      if (before && bytesEqual(after.bytes, before)) {
+        console.log("[Apricot][scenario] Meitu не отреагировал, повтор тапа");
+        await new Promise((resolve) => setTimeout(resolve, 400));
+        await tapMeituPreview(x, y);
+        after = await refresh();
+        if (bytesEqual(after.bytes, before))
+          console.warn("[Apricot][scenario] Meitu не отреагировал на повторный тап");
+      }
       const action = {
         ...createTapAction(macro.steps.length + 1, x, y, DEFAULT_STEP_DELAY_MS),
         ...sessionTime(scenarioId),
@@ -359,7 +401,6 @@ export const MeituMacroPanel: React.FC = () => {
         steps: [...m.steps, action],
       }));
       try {
-        const after = await refresh();
         saveFrame(scenarioId, "afterAction", after, action.id);
       } catch (e) {
         setTimelineWarning(`Не удалось получить снимок после действия: ${String(e)}`);
@@ -492,7 +533,7 @@ export const MeituMacroPanel: React.FC = () => {
               <StudioGalleryItem
                 key={item.id}
                 label={item.name}
-                meta={`${item.steps.length} действий · ${item.width} × ${item.height}`}
+                meta={macroMeta(item)}
                 icon={MousePointerClick}
                 disabled={busy}
                 onDelete={() => setDeletingMacro(item)}
@@ -679,29 +720,38 @@ export const MeituMacroPanel: React.FC = () => {
                                 selected={false}
                                 disabled={busy}
                                 flush
-                                onSelect={() => startRenameStep(step.id, step.name)}
+                                onSelect={() => setHoveredStepId(step.id)}
                                 trailing={
-                                  <StudioIconButton
-                                    icon={X}
-                                    variant="ghost"
-                                    label={`Удалить клик ${step.name}`}
-                                    disabled={busy}
-                                    onClick={() => {
-                                      setHoveredStepId(null);
-                                      if (selectedId) {
-                                        void queueDeleteMacroFrames(selectedId, step.id).catch(
-                                          (e: unknown) =>
-                                            setTimelineWarning(
-                                              `Не удалось удалить снимки действия: ${String(e)}`
-                                            )
-                                        );
-                                      }
-                                      setMacro((m) => ({
-                                        ...m,
-                                        steps: m.steps.filter((item) => item.id !== step.id),
-                                      }));
-                                    }}
-                                  />
+                                  <>
+                                    <StudioIconButton
+                                      icon={Pencil}
+                                      variant="ghost"
+                                      label={`Переименовать ${step.name}`}
+                                      disabled={busy}
+                                      onClick={() => startRenameStep(step.id, step.name)}
+                                    />
+                                    <StudioIconButton
+                                      icon={X}
+                                      variant="ghost"
+                                      label={`Удалить клик ${step.name}`}
+                                      disabled={busy}
+                                      onClick={() => {
+                                        setHoveredStepId(null);
+                                        if (selectedId) {
+                                          void queueDeleteMacroFrames(selectedId, step.id).catch(
+                                            (e: unknown) =>
+                                              setTimelineWarning(
+                                                `Не удалось удалить снимки действия: ${String(e)}`
+                                              )
+                                          );
+                                        }
+                                        setMacro((m) => ({
+                                          ...m,
+                                          steps: m.steps.filter((item) => item.id !== step.id),
+                                        }));
+                                      }}
+                                    />
+                                  </>
                                 }
                               />
                             )}
@@ -732,6 +782,7 @@ export const MeituMacroPanel: React.FC = () => {
                     disabled={started || busy}
                     imageWidth={macro.width}
                     imageHeight={macro.height}
+                    focusActionId={hoveredStepId}
                     onFrame={(id) =>
                       timelineEvents.current.dispatchEvent(new CustomEvent("frame", { detail: id }))
                     }
@@ -780,6 +831,14 @@ export const MeituMacroPanel: React.FC = () => {
                       <MacroHistoryPreview
                         frames={timelineFrames}
                         events={timelineEvents.current}
+                        points={macro.steps.map((step) => ({
+                          id: step.id,
+                          x: step.x,
+                          y: step.y,
+                          ...(step.type === "swipe" ? { x2: step.x2, y2: step.y2 } : {}),
+                          disabled: !step.enabled,
+                        }))}
+                        highlightedId={hoveredStepId}
                       />
                     ) : (
                       <div className="meitu-preview-box relative flex items-center justify-center rounded-lg bg-black/30 text-center text-xs text-white/40">

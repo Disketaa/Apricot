@@ -3,6 +3,7 @@ export { StudioConfirmDialog } from "./StudioConfirmDialog";
 export { StudioGalleryItem } from "./StudioGalleryItem";
 export { StudioGalleryPage } from "./StudioGalleryPage";
 export { StudioIconButton } from "./StudioIconButton";
+export type { StudioImagePoint } from "./StudioImageSurface";
 export { StudioImageSurface } from "./StudioImageSurface";
 export { StudioKnob } from "./StudioKnob";
 export { StudioLoadingGradient } from "./StudioLoadingGradient";

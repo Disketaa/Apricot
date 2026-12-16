@@ -577,7 +577,13 @@ fn parse_meitu_windows(dump: &str) -> Result<([i32; 4], Option<[i32; 4]>), Strin
             .lines()
             .next()
             .is_some_and(|l| l.contains("com.mt.mtxx.mtxx/com.meitu.mtxx.img.IMGMainActivity"));
-        if !is_img || !section.contains("mViewVisibility=0x0") {
+        // Require a live surface: after a relaunch dumpsys can still list the
+        // old window at its previous position, and tapping that ghost frame
+        // misses the real editor (same rule as the calibration inspector).
+        if !is_img
+            || !section.contains("mViewVisibility=0x0")
+            || !section.contains("mHasSurface=true")
+        {
             continue;
         }
         let Some(frame) = parse_window_frame(section) else {
@@ -623,8 +629,19 @@ fn rel_pt(frame: [i32; 4], rx: f32, ry: f32) -> (i32, i32) {
 }
 
 fn adb_tap_xy(adb: &Path, x: i32, y: i32) -> Result<(), String> {
+    // `input tap` produces a near-zero-duration touch that Meitu's editor
+    // periodically drops; a short same-point press reads as a real tap.
     let status = adb_cmd(adb)
-        .args(["shell", "input", "tap", &x.to_string(), &y.to_string()])
+        .args([
+            "shell",
+            "input",
+            "swipe",
+            &x.to_string(),
+            &y.to_string(),
+            &x.to_string(),
+            &y.to_string(),
+            "100",
+        ])
         .status()
         .map_err(|e| format!("ADB tap: {e}"))?;
     if !status.success() {
@@ -957,12 +974,13 @@ pub async fn open_photo_in_meitu(
         if small { win32_window::ensure_meitu_small(); } else { win32_window::ensure_meitu_maximized(); }
 
         if small {
-            // One dumpsys per iteration; overall 10 s deadline including ADB
-            // time; each dumpsys capped at 5 s and at the remaining budget.
+            // One dumpsys per iteration; overall 30 s deadline including ADB
+            // time (a cold WSA start of Meitu can easily exceed 10 s); each
+            // dumpsys capped at 5 s and at the remaining budget.
             // Require two consecutive identical rects of the exact editor
             // size (250 ms apart). Absolute position is intentionally not fixed.
             let deadline =
-                std::time::Instant::now() + std::time::Duration::from_secs(10);
+                std::time::Instant::now() + std::time::Duration::from_secs(30);
             let mut previous: Option<[i32; 4]> = None;
             let mut stable_frame = None;
             let mut last_actual: Option<(i32, i32)> = None;
@@ -1040,12 +1058,12 @@ pub async fn open_photo_in_meitu(
                     None => "неизвестен".to_string(),
                 };
                 diag(&format!(
-                    "ОШИБКА: стабильная геометрия окна Meitu не получена за 10 с: ожидался {}x{}, последний фактический размер {actual}",
+                    "ОШИБКА: стабильная геометрия окна Meitu не получена за 30 с: ожидался {}x{}, последний фактический размер {actual}",
                     win32_window::MEITU_EDITOR_WIDTH,
                     win32_window::MEITU_EDITOR_HEIGHT
                 ));
                 format!(
-                    "Не удалось получить стабильную геометрию окна Meitu {}x{} за 10 с (фактический размер: {actual})",
+                    "Не удалось получить стабильную геометрию окна Meitu {}x{} за 30 с (фактический размер: {actual})",
                     win32_window::MEITU_EDITOR_WIDTH,
                     win32_window::MEITU_EDITOR_HEIGHT
                 )

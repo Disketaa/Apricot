@@ -6,7 +6,7 @@ import { StudioIconButton } from "./StudioIconButton";
 
 interface StudioGalleryItemProps {
   label: string;
-  meta?: string;
+  meta?: React.ReactNode;
   icon: LucideIcon;
   disabled?: boolean;
   onDelete?: () => void;
@@ -31,7 +31,11 @@ export const StudioGalleryItem: React.FC<StudioGalleryItemProps> = ({
           <div className="truncate text-sm font-medium" title={label}>
             {label}
           </div>
-          {meta && <div className="mt-1 text-xs text-white/40 tabular-nums">{meta}</div>}
+          {meta && (
+            <div className="mt-1 flex items-center gap-1 text-xs text-white/30 tabular-nums">
+              {meta}
+            </div>
+          )}
         </div>
         {onDelete && (
           <StudioIconButton

@@ -1,3 +1,4 @@
+import { type StudioImagePoint,StudioImageSurface } from "@shared/ui";
 import React, { useEffect, useState } from "react";
 
 import { getMacroFrame, type MacroFrameMetadata } from "./macroTimeline";
@@ -5,9 +6,16 @@ import { getMacroFrame, type MacroFrameMetadata } from "./macroTimeline";
 interface Props {
   frames: MacroFrameMetadata[];
   events: EventTarget;
+  points?: StudioImagePoint[];
+  highlightedId?: string | null;
 }
 
-export const MacroHistoryPreview: React.FC<Props> = ({ frames, events }) => {
+export const MacroHistoryPreview: React.FC<Props> = ({
+  frames,
+  events,
+  points = [],
+  highlightedId = null,
+}) => {
   const [id, setId] = useState<string | null>(null);
   const [src, setSrc] = useState("");
   useEffect(() => {
@@ -38,8 +46,16 @@ export const MacroHistoryPreview: React.FC<Props> = ({ frames, events }) => {
   }, [id]);
   return (
     <div className="meitu-preview-box relative">
-      {src && <img src={src} alt="Исторический кадр" className="h-full w-full object-contain" />}
-      <span className="absolute left-2 top-2 rounded bg-black/70 px-2 py-1 text-xs text-white">
+      {src && (
+        <StudioImageSurface
+          src={src}
+          points={points}
+          highlightedId={highlightedId}
+          disabled
+          onPoint={() => {}}
+        />
+      )}
+      <span className="absolute left-2 top-2 z-10 rounded bg-black/70 px-2 py-1 text-xs text-white">
         История
       </span>
     </div>

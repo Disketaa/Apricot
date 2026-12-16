@@ -42,7 +42,7 @@ export const StudioScreenTransition: React.FC<{
       key={shown.key}
       className={`screen-transition ${leaving ? "screen-transition--leaving" : "screen-transition--entering"} ${className ?? ""}`}
     >
-      {shown.node}
+      {leaving ? shown.node : children}
     </div>
   );
 };
