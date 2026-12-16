@@ -11,9 +11,10 @@
     "pretauri": "powershell -NoProfile -Command \"Stop-Process -Name _tauri_init -Force -ErrorAction SilentlyContinue; exit 0\"",
     "tauri": "tauri",
     "typecheck": "tsc --noEmit",
+    "test:timeline": "node scripts/test-macro-timeline.mjs",
     "lint:js": "oxlint src scripts vite.config.ts && eslint src && node scripts/check-english-comments.mjs",
     "lint:rust": "cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
-    "lint": "npm run typecheck && npm run lint:js && npm run lint:rust",
+    "lint": "npm run typecheck && npm run lint:js && npm run test:timeline && npm run lint:rust",
     "format": "node scripts/format.mjs",
     "format:check": "node scripts/format.mjs --check"
   },

@@ -156,6 +156,43 @@ fn capture_paths() -> Result<(PathBuf, PathBuf), String> {
     ))
 }
 
+/// Capture binary stdout without converting it to text, with a bounded child lifetime.
+pub(crate) fn run_binary_command(cmd: &mut Command, timeout: Duration) -> Option<Vec<u8>> {
+    let (out_path, err_path) = capture_paths().ok()?;
+    let result = (|| {
+        let out = std::fs::File::create(&out_path).ok()?;
+        let err = std::fs::File::create(&err_path).ok()?;
+        let mut child = cmd
+            .stdout(Stdio::from(out))
+            .stderr(Stdio::from(err))
+            .spawn()
+            .ok()?;
+        let start = Instant::now();
+        loop {
+            match child.try_wait() {
+                Ok(Some(status)) => {
+                    return status
+                        .success()
+                        .then(|| std::fs::read(&out_path).ok())
+                        .flatten();
+                }
+                Ok(None) if start.elapsed() < timeout => std::thread::sleep(
+                    Duration::from_millis(POLL_INTERVAL_MS)
+                        .min(timeout.saturating_sub(start.elapsed())),
+                ),
+                _ => {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    return None;
+                }
+            }
+        }
+    })();
+    let _ = std::fs::remove_file(out_path);
+    let _ = std::fs::remove_file(err_path);
+    result
+}
+
 /// Runs a command with a real deadline; the child is killed and reaped on timeout.
 pub(crate) fn run_command(cmd: &mut Command, timeout: Duration) -> AdbCommandResult {
     let start = Instant::now();

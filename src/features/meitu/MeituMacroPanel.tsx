@@ -45,12 +45,14 @@ import {
 } from "./macroTimeline";
 import { MacroTimeline } from "./MacroTimelineView";
 import { captureMeituPreview, waitForMeituPreview } from "./meituPreviewQueue";
+import { useMeituLiveCapture } from "./useMeituLiveCapture";
 
 // Fixed Meitu editor geometry required before a click can be recorded.
 const MEITU_EDITOR_WIDTH = 374;
 const MEITU_EDITOR_HEIGHT = 805;
 // Default delay for newly recorded steps; each step keeps its own delay control.
 const DEFAULT_STEP_DELAY_MS = 1000;
+const LIVE_PREVIEW_INTERVAL_MS = 250;
 
 const actionCountLabel = (count: number) => {
   const mod10 = count % 10;
@@ -173,6 +175,10 @@ export const MeituMacroPanel: React.FC = () => {
   const [src, setSrc] = useState("");
   const [busy, setBusy] = useState(false);
   const [replayStepId, setReplayStepId] = useState<string | null>(null);
+  const [replaying, setReplaying] = useState(false);
+  const [openingMode, setOpeningMode] = useState<"recording" | "preview" | null>(null);
+  const cancelReplay = useRef(false);
+  const wakeReplay = useRef<(() => void) | null>(null);
   const [replayCompletedIds, setReplayCompletedIds] = useState<string[] | null>(null);
   const activeReplayRow = useRef<HTMLDivElement>(null);
   const [focusedStepId, setFocusedStepId] = useState<string | null>(null);
@@ -194,7 +200,9 @@ export const MeituMacroPanel: React.FC = () => {
           : undefined;
   const [error, setError] = useState("");
   const [timelineWarning, setTimelineWarning] = useState("");
-  const [started, setStarted] = useState(false);
+  const [sessionMode, setSessionMode] = useState<"recording" | "preview" | null>(null);
+  const liveCapture = useMeituLiveCapture(replaying && sessionMode === "preview");
+  const started = sessionMode !== null;
   const [timelineFrames, setTimelineFrames] = useState<MacroFrameMetadata[]>([]);
   const timelineEvents = useRef(new EventTarget());
   useEffect(() => {
@@ -208,7 +216,7 @@ export const MeituMacroPanel: React.FC = () => {
       void waitForMacroFrameQueue()
         .then(() => listMacroFrames(selectedId))
         .then((frames) => {
-          if (active) setTimelineFrames(frames);
+          if (active) setTimelineFrames(frames.filter((frame) => frame.kind !== "initial"));
         })
         .catch((e: unknown) => {
           if (active) setTimelineWarning(`Не удалось загрузить историю: ${String(e)}`);
@@ -237,8 +245,8 @@ export const MeituMacroPanel: React.FC = () => {
     },
     []
   );
-  const refresh = async () => {
-    const p = await captureMeituPreview();
+  const refresh = async (afterAction = false) => {
+    const p = await captureMeituPreview(afterAction);
     const bytes = new Uint8Array(p.bytes);
     const same =
       lastBytes.current !== null &&
@@ -268,9 +276,9 @@ export const MeituMacroPanel: React.FC = () => {
           if (String(e).includes("Open the Meitu editor")) {
             missingEditorRef.current += 1;
             if (missingEditorRef.current >= 2) {
-              setStarted(false);
+              setSessionMode(null);
               setProcessing(false);
-              setTimelineWarning("Редактор Meitu закрыт. Запись остановлена.");
+              setTimelineWarning("Редактор Meitu закрыт.");
             }
           } else {
             missingEditorRef.current = 0;
@@ -289,6 +297,7 @@ export const MeituMacroPanel: React.FC = () => {
     console.log("[Apricot][scenario] открытие Meitu", { busy, started });
     if (busy || recordingRef.current || !selectedId) return false;
     const scenarioId = selectedId;
+    setOpeningMode(replay ? "preview" : "recording");
     if (!replay) setReplayCompletedIds(null);
     recordingRef.current = true;
     missingEditorRef.current = 0;
@@ -305,7 +314,6 @@ export const MeituMacroPanel: React.FC = () => {
         true
       );
       const p = await refresh();
-      const capturedAt = Date.now();
       const startedAt = performance.now();
       const existing = await listMacroFrames(scenarioId).catch((e: unknown) => {
         setTimelineWarning(`Не удалось загрузить историю: ${String(e)}`);
@@ -313,31 +321,18 @@ export const MeituMacroPanel: React.FC = () => {
       });
       const latest = Math.max(
         -1,
-        ...existing.map((frame) => frame.timelineMs),
+        ...existing.filter((frame) => frame.kind !== "initial").map((frame) => frame.timelineMs),
         ...macro.steps.map((step) => step.timelineMs ?? -1)
       );
       const offset = latest + 1;
       sessionRef.current = { scenarioId, startedAt, offset };
-      if (!replay)
-        void queueMacroFrame(
-          {
-            id: crypto.randomUUID(),
-            scenarioId,
-            kind: "initial",
-            capturedAt,
-            timelineMs: offset,
-            width: p.width,
-            height: p.height,
-          },
-          new Uint8Array(p.bytes)
-        ).catch((e: unknown) => setTimelineWarning(`Не удалось сохранить снимок: ${String(e)}`));
       console.log("[Apricot][scenario] превью получено:", p.width, p.height);
       setMacro((m) => ({
         ...m,
         width: m.steps.length ? m.width : p.width,
         height: m.steps.length ? m.height : p.height,
       }));
-      setStarted(true);
+      setSessionMode(replay ? "preview" : "recording");
       return true;
     } catch (e) {
       console.error("[Apricot][scenario] открытие Meitu не удалось:", e);
@@ -345,6 +340,7 @@ export const MeituMacroPanel: React.FC = () => {
       setProcessing(false);
       return false;
     } finally {
+      setOpeningMode(null);
       recordingRef.current = false;
       setBusy(false);
     }
@@ -399,7 +395,7 @@ export const MeituMacroPanel: React.FC = () => {
   };
   const click = async (x: number, y: number) => {
     // A synchronous ref guard: two clicks in the same tick must not both reach ADB.
-    if (busy || recordingRef.current || !selectedId) {
+    if (sessionMode !== "recording" || busy || recordingRef.current || !selectedId) {
       dropAction("клик");
       return;
     }
@@ -426,7 +422,7 @@ export const MeituMacroPanel: React.FC = () => {
         steps: [...m.steps, action],
       }));
       try {
-        const after = await refresh();
+        const after = await refresh(true);
         saveFrame(scenarioId, "afterAction", after, action.id);
       } catch (e) {
         setTimelineWarning(`Не удалось получить снимок после действия: ${String(e)}`);
@@ -440,7 +436,7 @@ export const MeituMacroPanel: React.FC = () => {
     }
   };
   const swipe = async (x: number, y: number, x2: number, y2: number, durationMs: number) => {
-    if (busy || recordingRef.current || !selectedId) {
+    if (sessionMode !== "recording" || busy || recordingRef.current || !selectedId) {
       dropAction("свайп");
       return;
     }
@@ -472,7 +468,7 @@ export const MeituMacroPanel: React.FC = () => {
         steps: [...m.steps, action],
       }));
       try {
-        const after = await refresh();
+        const after = await refresh(true);
         saveFrame(scenarioId, "afterAction", after, action.id);
       } catch (e) {
         setTimelineWarning(`Не удалось получить снимок после действия: ${String(e)}`);
@@ -487,36 +483,85 @@ export const MeituMacroPanel: React.FC = () => {
   };
   const run = async () => {
     const steps = enabledSteps(macro);
-    if (!steps.length || busy || recordingRef.current || (processing && !started)) return;
+    if (
+      !steps.length ||
+      busy ||
+      recordingRef.current ||
+      sessionMode === "recording" ||
+      (processing && !started)
+    )
+      return;
     if (steps.length > 200) {
       setError("Сценарий должен содержать не более 200 действий");
       return;
     }
-    if (!started && !(await open(true))) return;
+    setReplaying(true);
+    if (!started && !(await open(true))) {
+      setReplaying(false);
+      return;
+    }
     const actionIds = macro.steps.filter((step) => step.enabled).map((step) => step.id);
     setReplayCompletedIds([]);
     setFocusedStepId(null);
+    cancelReplay.current = false;
     recordingRef.current = true;
     setBusy(true);
     setError("");
+    let previewTimer: number | undefined;
     try {
       console.log("[Apricot][scenario] запуск макроса:", steps.length, "шагов");
       await waitForMeituPreview();
+      let capturing = false;
+      previewTimer = window.setInterval(() => {
+        if (capturing || liveCapture.ready.current) return;
+        capturing = true;
+        void refresh()
+          .catch(() => {
+            // Keep the last frame if Meitu is between screens.
+          })
+          .finally(() => {
+            capturing = false;
+          });
+      }, LIVE_PREVIEW_INTERVAL_MS);
+
       for (const [index, step] of steps.entries()) {
+        if (cancelReplay.current) break;
         setReplayStepId(actionIds[index]);
-        await replayMeituMacro([step], macro.width, macro.height);
+        await new Promise<void>((resolve) => {
+          const timer = window.setTimeout(resolve, step.delayMs);
+          wakeReplay.current = () => {
+            window.clearTimeout(timer);
+            resolve();
+          };
+        });
+        wakeReplay.current = null;
+        if (cancelReplay.current) break;
+        await replayMeituMacro([{ ...step, delayMs: 0 }], macro.width, macro.height);
         setReplayCompletedIds((ids) => [...(ids ?? []), actionIds[index]]);
-        try {
-          await refresh();
-        } catch (e) {
-          setTimelineWarning(`Не удалось обновить превью после действия: ${String(e)}`);
-        }
+      }
+      window.clearInterval(previewTimer);
+      if (!cancelReplay.current) {
+        await refresh(true).catch((e: unknown) =>
+          setTimelineWarning(`Не удалось обновить превью после действия: ${String(e)}`)
+        );
       }
     } catch (e) {
       console.error("[Apricot][scenario] макрос не выполнился:", e);
       setError(String(e));
     } finally {
+      window.clearInterval(previewTimer);
       setReplayStepId(null);
+      wakeReplay.current = null;
+      try {
+        await waitForMeituPreview();
+        await stopMeitu();
+        setSessionMode(null);
+        setProcessing(false);
+      } catch (e) {
+        setError(`Не удалось закрыть Meitu: ${String(e)}`);
+      }
+      setReplayCompletedIds(null);
+      setReplaying(false);
       recordingRef.current = false;
       setBusy(false);
     }
@@ -528,7 +573,7 @@ export const MeituMacroPanel: React.FC = () => {
     try {
       await waitForMeituPreview();
       await stopMeitu();
-      setStarted(false);
+      setSessionMode(null);
       setReplayCompletedIds(null);
       setProcessing(false);
     } catch (e) {
@@ -853,31 +898,50 @@ export const MeituMacroPanel: React.FC = () => {
                   />
                 </section>
                 <section className="flex min-h-0 min-w-0 flex-col gap-3 overflow-hidden rounded-xl border border-white/[0.08] p-3">
-                  <div className="flex shrink-0 items-center gap-2">
-                    <div className="min-w-0 flex-1">
+                  <div className="macro-mode-buttons flex shrink-0 items-center">
+                    <div
+                      className={`macro-mode-buttons__item ${replaying || openingMode === "preview" ? "macro-mode-buttons__item--hidden" : ""}`}
+                    >
                       <StudioButton
-                        label={started ? "Остановить запись" : "Запись"}
+                        label={sessionMode === "recording" ? "Остановить запись" : "Запись"}
                         variant="destructive"
-                        disabled={busy || (processing && !started)}
-                        onClick={() => void (started ? close() : open())}
+                        disabled={
+                          busy || replaying || sessionMode === "preview" || (processing && !started)
+                        }
+                        onClick={() => void (sessionMode === "recording" ? close() : open())}
                       />
                     </div>
-                    <div className="min-w-0 flex-1">
+                    <div
+                      className={`macro-mode-buttons__item ${sessionMode === "recording" || openingMode === "recording" ? "macro-mode-buttons__item--hidden" : ""}`}
+                    >
                       <StudioButton
-                        label="Запустить сценарий"
-                        disabled={
-                          busy ||
-                          (processing && !started) ||
-                          !macro.steps.some((step) => step.enabled)
+                        label={
+                          replaying
+                            ? "Остановить сценарий"
+                            : sessionMode === "preview"
+                              ? "Закрыть предпросмотр"
+                              : "Запустить сценарий"
                         }
-                        onClick={() => void run()}
+                        disabled={
+                          (busy && (!replaying || openingMode !== null)) ||
+                          sessionMode === "recording" ||
+                          (processing && !started) ||
+                          (sessionMode !== "preview" && !macro.steps.some((step) => step.enabled))
+                        }
+                        onClick={() => {
+                          if (replaying) {
+                            cancelReplay.current = true;
+                            wakeReplay.current?.();
+                          } else if (sessionMode === "preview") void close();
+                          else void run();
+                        }}
                       />
                     </div>
                   </div>
                   <div className="flex min-h-0 flex-1 items-center justify-center">
                     {src && started && sessionRef.current?.scenarioId === selectedId ? (
                       <div
-                        className={`meitu-preview-box ${replayStepId ? "meitu-preview-box--playing" : "meitu-preview-box--recording"}`}
+                        className={`meitu-preview-box ${sessionMode === "preview" ? "meitu-preview-box--playing" : "meitu-preview-box--recording"}`}
                       >
                         <StudioImageSurface
                           src={src}
@@ -896,16 +960,22 @@ export const MeituMacroPanel: React.FC = () => {
                           highlightedId={
                             replayStepId ?? (replayCompletedIds ? null : hoveredStepId)
                           }
-                          playing={replayStepId !== null}
-                          disabled={busy}
-                          loading={busy && replayStepId === null}
+                          playing={sessionMode === "preview"}
+                          liveCanvasRef={
+                            replaying && sessionMode === "preview" ? liveCapture.canvas : undefined
+                          }
+                          disabled={busy || sessionMode !== "recording"}
+                          loading={
+                            (replaying && replayCompletedIds?.length === 0) ||
+                            (busy && replayStepId === null)
+                          }
                           onPoint={(x, y) => void click(x, y)}
                           onSwipe={(x, y, x2, y2, durationMs) =>
                             void swipe(x, y, x2, y2, durationMs)
                           }
                         />
                       </div>
-                    ) : timelineFrames.length ? (
+                    ) : timelineFrames.length && !openingMode ? (
                       <MacroHistoryPreview
                         frames={timelineFrames}
                         events={timelineEvents.current}

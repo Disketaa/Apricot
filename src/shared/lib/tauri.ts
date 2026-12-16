@@ -91,10 +91,16 @@ export interface MeituMacroStep {
   y2?: number;
   durationMs?: number;
 }
-export const getMeituPreview = () =>
-  loggedInvoke<{ bytes: number[]; width: number; height: number }>("meitu_preview");
+export const getMeituPreview = (afterAction = false) =>
+  loggedInvoke<{ bytes: number[]; width: number; height: number }>("meitu_preview", {
+    afterAction,
+  });
 export const tapMeituPreview = (x: number, y: number) =>
   loggedInvoke<void>("meitu_preview_tap", { x, y });
+export const startMeituLiveCapture = (id: string) =>
+  invoke<void>("start_meitu_live_capture", { id });
+export const getMeituLiveFrame = (id: string) => invoke<ArrayBuffer>("meitu_live_frame", { id });
+export const stopMeituLiveCapture = (id: string) => invoke<void>("stop_meitu_live_capture", { id });
 export const swipeMeituPreview = (
   x: number,
   y: number,

@@ -36,6 +36,7 @@ export const MacroTimeline: React.FC<Props> = ({
   const scroller = useRef<HTMLDivElement>(null);
   const playhead = useRef<HTMLDivElement>(null);
   const pendingTime = useRef(0);
+  const activePointer = useRef<number | null>(null);
   const animation = useRef<number | null>(null);
   const lastFrame = useRef<string | null>(null);
   const zoomAnchor = useRef<{ seconds: number; x: number } | null>(null);
@@ -105,6 +106,12 @@ export const MacroTimeline: React.FC<Props> = ({
     []
   );
   useEffect(() => {
+    if (
+      activePointer.current !== null &&
+      scroller.current?.hasPointerCapture(activePointer.current)
+    )
+      scroller.current.releasePointerCapture(activePointer.current);
+    activePointer.current = null;
     if (animation.current !== null) cancelAnimationFrame(animation.current);
     animation.current = null;
     lastFrame.current = null;
@@ -176,6 +183,7 @@ export const MacroTimeline: React.FC<Props> = ({
         onPointerDown={(event) => {
           if (disabled || event.button !== 0) return;
           event.currentTarget.setPointerCapture(event.pointerId);
+          activePointer.current = event.pointerId;
           move(event.clientX);
         }}
         onPointerMove={(event) => {
@@ -185,8 +193,15 @@ export const MacroTimeline: React.FC<Props> = ({
         onPointerUp={(event) => {
           if (event.currentTarget.hasPointerCapture(event.pointerId)) {
             event.currentTarget.releasePointerCapture(event.pointerId);
+            activePointer.current = null;
             setTime(pendingTime.current);
           }
+        }}
+        onPointerCancel={() => {
+          activePointer.current = null;
+        }}
+        onLostPointerCapture={() => {
+          activePointer.current = null;
         }}
       >
         <div className="macro-timeline__content" style={{ width }}>

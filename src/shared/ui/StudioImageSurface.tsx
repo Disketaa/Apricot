@@ -27,9 +27,20 @@ export const StudioImageSurface: React.FC<{
   disabled?: boolean;
   loading?: boolean;
   playing?: boolean;
+  liveCanvasRef?: React.Ref<HTMLCanvasElement>;
   onPoint: (x: number, y: number) => void;
   onSwipe?: (x: number, y: number, x2: number, y2: number, durationMs: number) => void;
-}> = ({ src, points, highlightedId, disabled, loading, playing, onPoint, onSwipe }) => {
+}> = ({
+  src,
+  points,
+  highlightedId,
+  disabled,
+  loading,
+  playing,
+  liveCanvasRef,
+  onPoint,
+  onSwipe,
+}) => {
   const buttonRef = useRef<HTMLButtonElement>(null);
   const gestureRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
   const gestureHandledRef = useRef(false);
@@ -143,6 +154,19 @@ export const StudioImageSurface: React.FC<{
         draggable={false}
         alt="Окно Meitu"
       />
+      {liveCanvasRef && (
+        <canvas
+          ref={liveCanvasRef}
+          aria-hidden="true"
+          className={`pointer-events-none absolute invisible ${loading ? "blur-sm brightness-75" : ""}`}
+          style={{
+            left: `${imageRect.left}%`,
+            top: `${imageRect.top}%`,
+            width: `${imageRect.width}%`,
+            height: `${imageRect.height}%`,
+          }}
+        />
+      )}
       <svg
         className="pointer-events-none absolute inset-0 h-full w-full"
         viewBox="0 0 100 100"

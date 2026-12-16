@@ -4,7 +4,7 @@ use tauri::Emitter;
 
 use crate::commands::adb_connection::{
     ADB_TARGET, COMMAND_TIMEOUT_SECS, adb_cmd, adb_connect_probe, adb_path, describe_result,
-    ensure_adb_connected, is_adb_device_ready, run_command, wsa_running,
+    ensure_adb_connected, is_adb_device_ready, run_binary_command, run_command, wsa_running,
 };
 
 #[derive(Clone, Serialize)]
@@ -331,14 +331,17 @@ pub async fn check_bridge_status() -> Result<BridgeStatus, String> {
 }
 
 fn capture_rgba(adb: &Path) -> Option<(i32, i32, Vec<u8>)> {
-    let out = adb_cmd(adb)
-        .args(["exec-out", "screencap", "-p"])
-        .output()
-        .ok()?;
-    if !out.status.success() || !out.stdout.starts_with(b"\x89PNG\r\n\x1a\n") {
+    capture_rgba_timeout(adb, std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS))
+}
+
+fn capture_rgba_timeout(adb: &Path, timeout: std::time::Duration) -> Option<(i32, i32, Vec<u8>)> {
+    let mut command = adb_cmd(adb);
+    command.args(["exec-out", "screencap", "-p"]);
+    let out = run_binary_command(&mut command, timeout)?;
+    if !out.starts_with(b"\x89PNG\r\n\x1a\n") {
         return None;
     }
-    let decoder = png::Decoder::new(std::io::Cursor::new(&out.stdout));
+    let decoder = png::Decoder::new(std::io::Cursor::new(&out));
     let mut reader = decoder.read_info().ok()?;
     let mut buf = vec![0; reader.output_buffer_size()?];
     let info = reader.next_frame(&mut buf).ok()?;
@@ -428,7 +431,22 @@ fn patches_differ(a: &[u8], b: &[u8], min_diff_pixels: usize) -> bool {
 }
 
 fn sample_center_patch(adb: &Path, frame: [i32; 4]) -> Option<Vec<u8>> {
-    let (w, h, buf) = capture_rgba(adb)?;
+    sample_center_patch_timeout(
+        adb,
+        frame,
+        std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS),
+    )
+}
+
+fn sample_center_patch_timeout(
+    adb: &Path,
+    frame: [i32; 4],
+    timeout: std::time::Duration,
+) -> Option<Vec<u8>> {
+    let (w, h, buf) = capture_rgba_timeout(adb, timeout)?;
+    if w < 61 || h < 61 {
+        return None;
+    }
     let cx = ((frame[0] + frame[2]) / 2).clamp(30, w - 31);
     let cy = (frame[1] + ((frame[3] - frame[1]) as f32 * 0.42) as i32).clamp(30, h - 31);
     let mut patch = Vec::with_capacity(60 * 60);
@@ -499,14 +517,19 @@ fn parse_window_frame(section: &str) -> Option<[i32; 4]> {
 }
 
 fn inspect_meitu_windows(adb: &Path) -> Result<([i32; 4], Option<[i32; 4]>), String> {
-    let windows = adb_cmd(adb)
-        .args(["shell", "dumpsys", "window", "windows"])
-        .output()
-        .map_err(|e| format!("ADB: {e}"))?;
-    if !windows.status.success() {
-        return Err("Cannot read Android window bounds".into());
+    let mut command = adb_cmd(adb);
+    command.args(["shell", "dumpsys", "window", "windows"]);
+    let windows = run_command(
+        &mut command,
+        std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS),
+    );
+    if !windows.success {
+        return Err(format!(
+            "Cannot read Android window bounds: {}",
+            describe_result(&windows)
+        ));
     }
-    parse_meitu_windows(&String::from_utf8_lossy(&windows.stdout))
+    parse_meitu_windows(&windows.stdout)
 }
 
 // One bounded dumpsys snapshot for calibration: editor visibility/surface,
@@ -569,20 +592,21 @@ fn classify_macro_editor_ui(xml: &str) -> MacroEditorUi {
     {
         return MacroEditorUi::RestoreDialog;
     }
-    let has_control = |labels: &[&str]| {
+    let has_control = |labels: &[&str], require_enabled: bool| {
         xml.split("<node ").any(|node| {
             let attrs = node.split('>').next().unwrap_or_default();
             attrs.contains("package=\"com.mt.mtxx.mtxx\"")
-                && attrs.contains("enabled=\"true\"")
+                && (!require_enabled || attrs.contains("enabled=\"true\""))
                 && labels.iter().any(|label| {
                     attrs.contains(&format!("text=\"{label}\""))
                         || attrs.contains(&format!("content-desc=\"{label}\""))
                 })
         })
     };
-    if has_control(&["Сохранить", "Save"])
-        && has_control(&["Эффекты", "Effects"])
-        && has_control(&["Ретушь", "Retouch"])
+    // Toolbar labels are disabled TextViews inside enabled clickable parents.
+    if has_control(&["Сохранить", "Save"], true)
+        && has_control(&["Эффекты", "Effects"], false)
+        && has_control(&["Ретушь", "Retouch"], false)
     {
         MacroEditorUi::Ready
     } else {
@@ -1101,7 +1125,10 @@ pub async fn open_photo_in_meitu(
                             if last_back.is_none_or(|sent| sent.elapsed() >= std::time::Duration::from_secs(2)) {
                                 let mut back = adb_cmd(&adb);
                                 back.args(["shell", "input", "keyevent", "4"]);
-                                let _ = run_command(&mut back, dump_timeout);
+                                let remaining = deadline.saturating_duration_since(std::time::Instant::now())
+                                    .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
+                                if remaining.is_zero() { break; }
+                                let _ = run_command(&mut back, remaining);
                                 last_back = Some(std::time::Instant::now());
                             }
                             previous = None;
@@ -1141,7 +1168,10 @@ pub async fn open_photo_in_meitu(
                                     }
                                     MacroEditorUi::Ready => {}
                                 }
-                                let Some(patch) = sample_center_patch(&adb, f).filter(|p| macro_photo_patch_is_ready(p)) else {
+                                let remaining = deadline.saturating_duration_since(std::time::Instant::now())
+                                    .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
+                                if remaining.is_zero() { break; }
+                                let Some(patch) = sample_center_patch_timeout(&adb, f, remaining).filter(|p| macro_photo_patch_is_ready(p)) else {
                                     previous = None;
                                     continue;
                                 };
@@ -1382,10 +1412,25 @@ pub struct MeituPreview {
 }
 
 #[tauri::command]
-pub async fn meitu_preview() -> Result<MeituPreview, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+pub async fn meitu_preview(after_action: Option<bool>) -> Result<MeituPreview, String> {
+    tauri::async_runtime::spawn_blocking(move || {
         let adb = adb_path()?;
-        let frame = get_meitu_frame(&adb).map_err(|e| {
+        let after_action = after_action.unwrap_or(false);
+        if after_action {
+            // ADB acknowledges input before Meitu finishes its toolbar transition.
+            std::thread::sleep(std::time::Duration::from_millis(300));
+        }
+        let mut frame = get_meitu_frame(&adb);
+        if after_action {
+            for _ in 0..3 {
+                if !matches!(&frame, Err(error) if error == "Open the Meitu editor") {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+                frame = get_meitu_frame(&adb);
+            }
+        }
+        let frame = frame.map_err(|e| {
             if !PREVIEW_WINDOW_MISSING.swap(true, std::sync::atomic::Ordering::Relaxed) {
                 diag(&format!("meitu_preview: ошибка границ окна: {e}"));
             }
@@ -1563,6 +1608,19 @@ mod meitu_window_tests {
     fn macro_editor_requires_visible_main_controls() {
         let ready = r#"<hierarchy><node package="com.mt.mtxx.mtxx" enabled="true" text="Сохранить"/><node package="com.mt.mtxx.mtxx" enabled="true" text="Эффекты"/><node package="com.mt.mtxx.mtxx" enabled="true" text="Ретушь"/></hierarchy>"#;
         assert_eq!(classify_macro_editor_ui(ready), MacroEditorUi::Ready);
+        let toolbar_labels_disabled = ready
+            .replace(
+                "enabled=\"true\" text=\"Эффекты\"",
+                "enabled=\"false\" text=\"Эффекты\"",
+            )
+            .replace(
+                "enabled=\"true\" text=\"Ретушь\"",
+                "enabled=\"false\" text=\"Ретушь\"",
+            );
+        assert_eq!(
+            classify_macro_editor_ui(&toolbar_labels_disabled),
+            MacroEditorUi::Ready
+        );
         assert_eq!(
             classify_macro_editor_ui(&ready.replace("Ретушь", "")),
             MacroEditorUi::Loading
