@@ -2,6 +2,7 @@ export { StudioButton } from "./StudioButton";
 export { StudioConfirmDialog } from "./StudioConfirmDialog";
 export { StudioIconButton } from "./StudioIconButton";
 export { StudioImageSurface } from "./StudioImageSurface";
+export { StudioKnob } from "./StudioKnob";
 export { StudioLoadingGradient } from "./StudioLoadingGradient";
 export { StudioSection } from "./StudioSection";
 export { type SegmentedOption, StudioSegmentedControl } from "./StudioSegmentedControl";

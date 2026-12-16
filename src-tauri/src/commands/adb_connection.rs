@@ -48,9 +48,10 @@ pub(crate) fn exit_request_transition(
     current: AppShutdownState,
 ) -> (ExitRequestDecision, AppShutdownState) {
     match current {
-        AppShutdownState::Running => {
-            (ExitRequestDecision::StartShutdown, AppShutdownState::ShuttingDown)
-        }
+        AppShutdownState::Running => (
+            ExitRequestDecision::StartShutdown,
+            AppShutdownState::ShuttingDown,
+        ),
         AppShutdownState::ShuttingDown => (
             ExitRequestDecision::SuppressExit,
             AppShutdownState::ShuttingDown,
@@ -530,7 +531,10 @@ fn launch_wsa_once() {
         return;
     }
     let Some(client) = wsa_client_path() else {
-        log_connection("WSA", "launch skipped: WsaClient.exe not found (WindowsApps alias or project wsa/WsaClient)");
+        log_connection(
+            "WSA",
+            "launch skipped: WsaClient.exe not found (WindowsApps alias or project wsa/WsaClient)",
+        );
         return;
     };
     let _guard = match WSA_COMMAND_LOCK.lock() {
@@ -605,8 +609,7 @@ pub fn shutdown_wsa() -> Result<u128, String> {
         cmd.creation_flags(CREATE_NO_WINDOW).arg("/shutdown");
         // /shutdown itself waits for the VM to stop (measured ~11.4 s), so it
         // gets the whole remaining budget, not the 5 s ADB command cap.
-        let shutdown_budget = budget_remaining(deadline)
-            .saturating_sub(Duration::from_millis(100));
+        let shutdown_budget = budget_remaining(deadline).saturating_sub(Duration::from_millis(100));
         let result = run_command(&mut cmd, shutdown_budget);
         log_connection(
             "WSA",
@@ -714,12 +717,7 @@ fn ensure_airplane_mode(adb: &Path, deadline: Option<Instant>) -> bool {
     applied
 }
 
-fn connected(
-    adb: &Path,
-    attempt: u32,
-    start: Instant,
-    deadline: Instant,
-) -> Result<(), String> {
+fn connected(adb: &Path, attempt: u32, start: Instant, deadline: Instant) -> Result<(), String> {
     let applied = ensure_airplane_mode(adb, Some(deadline));
     log_connection(
         "ADB",
@@ -1051,15 +1049,24 @@ mod tests {
     fn exit_request_transitions_cover_all_states() {
         assert_eq!(
             exit_request_transition(AppShutdownState::Running),
-            (ExitRequestDecision::StartShutdown, AppShutdownState::ShuttingDown)
+            (
+                ExitRequestDecision::StartShutdown,
+                AppShutdownState::ShuttingDown
+            )
         );
         assert_eq!(
             exit_request_transition(AppShutdownState::ShuttingDown),
-            (ExitRequestDecision::SuppressExit, AppShutdownState::ShuttingDown)
+            (
+                ExitRequestDecision::SuppressExit,
+                AppShutdownState::ShuttingDown
+            )
         );
         assert_eq!(
             exit_request_transition(AppShutdownState::ShutdownComplete),
-            (ExitRequestDecision::AllowExit, AppShutdownState::ShutdownComplete)
+            (
+                ExitRequestDecision::AllowExit,
+                AppShutdownState::ShutdownComplete
+            )
         );
     }
 

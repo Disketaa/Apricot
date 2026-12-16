@@ -5,6 +5,7 @@ interface StudioButtonProps {
   label: string;
   icon?: LucideIcon;
   tile?: boolean;
+  fullHeight?: boolean;
   active?: boolean;
   variant?: "primary" | "secondary" | "destructive";
   disabled?: boolean;
@@ -15,6 +16,7 @@ export const StudioButton: React.FC<StudioButtonProps> = ({
   label,
   icon: Icon,
   tile = false,
+  fullHeight = false,
   active = false,
   variant = "primary",
   disabled = false,
@@ -30,7 +32,7 @@ export const StudioButton: React.FC<StudioButtonProps> = ({
 
   const layoutClass = tile
     ? "aspect-square w-full flex-col gap-1.5 px-1.5 py-2 text-[11px]"
-    : "h-8 w-full gap-2 px-3 text-[12px]";
+    : `w-full gap-2 px-3 text-[12px] ${fullHeight ? "h-full" : "h-8"}`;
 
   return (
     <button

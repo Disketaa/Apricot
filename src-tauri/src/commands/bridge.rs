@@ -176,20 +176,11 @@ mod win32_window {
                 if IsZoomed(hwnd) == 0 {
                     ShowWindowAsync(hwnd, SW_MAXIMIZE);
                 }
-                SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE,
-                );
+                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
             }
         }
     }
 }
-
 
 #[tauri::command]
 pub async fn stop_meitu() -> Result<(), String> {

@@ -36,7 +36,7 @@ export const StudioConfirmDialog: React.FC<Props> = ({
         event.preventDefault();
         if (!busy) onCancel();
       }}
-      className="m-auto w-[400px] max-w-[calc(100vw-32px)] rounded-xl border border-white/10 bg-[#1C1C1E] p-6 text-white shadow-2xl backdrop:bg-black/70"
+      className="studio-dialog m-auto w-[400px] max-w-[calc(100vw-32px)] rounded-xl border border-white/10 bg-[#1C1C1E] p-6 text-white shadow-2xl backdrop:bg-black/70"
     >
       <h2 id="confirm-title" className="text-base font-medium">
         {title}

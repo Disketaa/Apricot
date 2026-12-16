@@ -1,0 +1,143 @@
+import React, { useEffect, useRef, useState } from "react";
+
+interface Props {
+  value: number;
+  onChange: (value: number) => void;
+  label?: string;
+  min?: number;
+  max?: number;
+  step?: number;
+}
+
+// Vertical pixels per one step of the knob.
+const PIXELS_PER_STEP = 8;
+// Thick arc wraps the smaller body, inner edge flush with it.
+const RADIUS = 18;
+
+const clamp = (value: number, min: number, max: number) => Math.min(max, Math.max(min, value));
+const secondsText = (ms: number) => String(Number((ms / 1000).toFixed(2)));
+
+const pointOnArc = (angle: number) => {
+  const radians = (angle * Math.PI) / 180;
+  return { x: 24 + RADIUS * Math.cos(radians), y: 24 + RADIUS * Math.sin(radians) };
+};
+
+// Starts at the bottom center, sweeps left-up and returns to the bottom.
+const arcPath = (progress: number) => {
+  if (progress >= 0.999) {
+    return `M 24 ${24 - RADIUS} A ${RADIUS} ${RADIUS} 0 1 1 24 ${24 + RADIUS} A ${RADIUS} ${RADIUS} 0 1 1 24 ${24 - RADIUS}`;
+  }
+  const start = pointOnArc(90);
+  const end = pointOnArc(90 + progress * 360);
+  return `M ${start.x} ${start.y} A ${RADIUS} ${RADIUS} 0 ${progress > 0.5 ? 1 : 0} 1 ${end.x} ${end.y}`;
+};
+
+export const StudioKnob: React.FC<Props> = ({
+  value,
+  onChange,
+  label = "Задержка",
+  min = 0,
+  max = 30000,
+  step = 250,
+}) => {
+  const svgRef = useRef<SVGSVGElement>(null);
+  const dragRef = useRef<{ y: number; value: number } | null>(null);
+  const changeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const [changing, setChanging] = useState(false);
+  const progress = clamp((value - min) / (max - min), 0, 1);
+
+  useEffect(
+    () => () => {
+      if (changeTimer.current !== null) clearTimeout(changeTimer.current);
+    },
+    []
+  );
+
+  const applyChange = (next: number) => {
+    if (next === value) return;
+    setChanging(true);
+    if (changeTimer.current !== null) clearTimeout(changeTimer.current);
+    changeTimer.current = setTimeout(() => {
+      changeTimer.current = null;
+      setChanging(false);
+    }, 200);
+    onChange(next);
+  };
+
+  // Native non-passive listener: preventDefault works, hover over the knob only.
+  useEffect(() => {
+    const element = svgRef.current;
+    if (!element) return;
+    const handleWheel = (event: WheelEvent) => {
+      event.preventDefault();
+      const direction = event.deltaY < 0 ? 1 : -1;
+      applyChange(clamp(value + direction * step, min, max));
+    };
+    element.addEventListener("wheel", handleWheel, { passive: false });
+    return () => element.removeEventListener("wheel", handleWheel);
+  }, [value, step, min, max, onChange]);
+
+  const endDrag = () => {
+    dragRef.current = null;
+  };
+
+  return (
+    <svg
+      ref={svgRef}
+      width="48"
+      height="48"
+      viewBox="0 0 48 48"
+      role="slider"
+      tabIndex={0}
+      aria-label={label}
+      aria-valuemin={min}
+      aria-valuemax={max}
+      aria-valuenow={value}
+      aria-valuetext={`${secondsText(value)} с`}
+      className="cursor-ns-resize touch-none outline-none"
+      onPointerDown={(event) => {
+        if (event.button !== 0) return;
+        event.currentTarget.setPointerCapture(event.pointerId);
+        dragRef.current = { y: event.clientY, value };
+      }}
+      onPointerMove={(event) => {
+        const drag = dragRef.current;
+        if (!drag) return;
+        const steps = Math.round((drag.y - event.clientY) / PIXELS_PER_STEP);
+        applyChange(clamp(drag.value + steps * step, min, max));
+      }}
+      onPointerUp={endDrag}
+      onPointerCancel={endDrag}
+      onKeyDown={(event) => {
+        if (event.key === "ArrowUp" || event.key === "ArrowRight") {
+          event.preventDefault();
+          applyChange(clamp(value + step, min, max));
+        }
+        if (event.key === "ArrowDown" || event.key === "ArrowLeft") {
+          event.preventDefault();
+          applyChange(clamp(value - step, min, max));
+        }
+      }}
+    >
+      <circle cx="24" cy="24" r="16" fill="#2C2C2E" />
+      {progress > 0 && (
+        <path
+          d={arcPath(progress)}
+          fill="none"
+          stroke="#0A84FF"
+          strokeWidth={changing ? 5 : 4}
+          strokeLinecap="round"
+          style={{ transition: "stroke-width 150ms ease" }}
+        />
+      )}
+      <text
+        x="24"
+        y="28"
+        textAnchor="middle"
+        className="fill-white/60 text-[10px] font-bold tabular-nums"
+      >
+        {secondsText(value)}
+      </text>
+    </svg>
+  );
+};

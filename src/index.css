@@ -29,6 +29,13 @@
       BlinkMacSystemFont,
       sans-serif;
   }
+
+  /* Inputs must keep a visible caret even though the app disables selection globally. */
+  input,
+  textarea {
+    -webkit-user-select: text;
+    user-select: text;
+  }
 }
 
 .tabular-nums {
@@ -52,6 +59,22 @@
   100% {
     transform: translateX(60%);
   }
+}
+
+@keyframes caret-blink {
+  0%,
+  49% {
+    opacity: 1;
+  }
+  50%,
+  100% {
+    opacity: 0;
+  }
+}
+
+/* Custom caret for text inputs: WebView2 hides the native one while selecting. */
+.studio-caret {
+  animation: caret-blink 1s step-end infinite;
 }
 
 .animate-blur-breathe {
@@ -90,6 +113,23 @@
   to {
     opacity: 0;
     transform: translateY(-4px);
+  }
+}
+
+.studio-dialog {
+  animation: screen-enter 180ms ease-out both;
+}
+
+.studio-dialog::backdrop {
+  animation: backdrop-enter 180ms ease-out both;
+}
+
+@keyframes backdrop-enter {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
   }
 }
 
@@ -149,6 +189,34 @@
     width: calc((50cqh - 70px) * 374 / 805);
     height: auto;
     max-width: 100%;
+  }
+}
+
+/* Detail view: steps fill the workspace, Meitu column matches the preview size. */
+.meitu-macro-grid.meitu-macro-grid--detail {
+  grid-template-columns:
+    minmax(0, 1fr)
+    calc(min((100cqh - 70px) * 374 / 805, 40cqw) + 26px);
+}
+
+.meitu-macro-grid--detail .meitu-preview-box {
+  width: auto;
+  height: 100%;
+  max-width: 100%;
+}
+
+@container (max-width: 1100px) {
+  .meitu-macro-grid.meitu-macro-grid--detail {
+    grid-template-columns:
+      minmax(0, 1fr)
+      calc(min((100cqh - 70px) * 374 / 805, 45cqw) + 26px);
+  }
+}
+
+@container (max-width: 760px) {
+  .meitu-macro-grid.meitu-macro-grid--detail {
+    grid-template-columns: minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) minmax(0, 1fr);
   }
 }
 
@@ -220,7 +288,10 @@
 
 @media (prefers-reduced-motion: reduce) {
   .screen-transition--entering,
-  .screen-transition--leaving {
+  .screen-transition--leaving,
+  .studio-dialog,
+  .studio-dialog::backdrop,
+  .studio-caret {
     animation: none;
   }
 }
