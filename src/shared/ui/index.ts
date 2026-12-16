@@ -13,4 +13,5 @@ export { type SegmentedOption, StudioSegmentedControl } from "./StudioSegmentedC
 export { StudioSlider } from "./StudioSlider";
 export { StudioSortableRow } from "./StudioSortableRow";
 export { StudioTextInput } from "./StudioTextInput";
+export { StudioTimedProgress } from "./StudioTimedProgress";
 export { StudioToggle } from "./StudioToggle";

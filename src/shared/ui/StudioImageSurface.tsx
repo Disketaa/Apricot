@@ -9,6 +9,9 @@ export interface StudioImagePoint {
   x2?: number;
   y2?: number;
   disabled?: boolean;
+  playbackState?: "active" | "done" | "pending";
+  delayMs?: number;
+  durationMs?: number;
 }
 
 // A gesture shorter than this distance (in image fractions) counts as a tap.
@@ -23,9 +26,10 @@ export const StudioImageSurface: React.FC<{
   highlightedId?: string | null;
   disabled?: boolean;
   loading?: boolean;
+  playing?: boolean;
   onPoint: (x: number, y: number) => void;
   onSwipe?: (x: number, y: number, x2: number, y2: number, durationMs: number) => void;
-}> = ({ src, points, highlightedId, disabled, loading, onPoint, onSwipe }) => {
+}> = ({ src, points, highlightedId, disabled, loading, playing, onPoint, onSwipe }) => {
   const buttonRef = useRef<HTMLButtonElement>(null);
   const gestureRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
   const gestureHandledRef = useRef(false);
@@ -123,7 +127,7 @@ export const StudioImageSurface: React.FC<{
         if (point.x < 0 || point.x > 1 || point.y < 0 || point.y > 1) return;
         onPoint(point.x, point.y);
       }}
-      className="relative block h-full w-full touch-none overflow-hidden rounded-lg bg-black disabled:opacity-60"
+      className={`relative block h-full w-full touch-none overflow-hidden rounded-lg bg-black ${playing ? "" : "disabled:opacity-60"}`}
     >
       <img
         src={src}
@@ -151,6 +155,13 @@ export const StudioImageSurface: React.FC<{
           return (
             <line
               key={point.id ?? index}
+              className="studio-gesture-line"
+              data-playback-state={point.playbackState}
+              pathLength={1}
+              style={{
+                animationDelay: `${point.playbackState === "active" ? (point.delayMs ?? 0) : 0}ms`,
+                animationDuration: `${point.durationMs ?? 300}ms`,
+              }}
               x1={imageRect.left + point.x * imageRect.width}
               y1={imageRect.top + point.y * imageRect.height}
               x2={imageRect.left + point.x2 * imageRect.width}
@@ -169,11 +180,13 @@ export const StudioImageSurface: React.FC<{
         return (
           <React.Fragment key={point.id ?? index}>
             <span
+              data-playback-state={point.playbackState}
               style={{
                 left: `${imageRect.left + point.x * imageRect.width}%`,
                 top: `${imageRect.top + point.y * imageRect.height}%`,
+                animationDelay: `${point.playbackState === "active" ? (point.delayMs ?? 0) : 0}ms`,
               }}
-              className={`pointer-events-none absolute flex h-5 w-5 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full text-[10px] ring-1 tabular-nums ${
+              className={`studio-gesture-point pointer-events-none absolute flex h-5 w-5 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full text-[10px] ring-1 tabular-nums ${
                 highlighted
                   ? "z-10 bg-white text-[#FB9F3A] ring-2 ring-[#FB9F3A] shadow-lg"
                   : "bg-[#FB9F3A] text-white ring-white"
@@ -183,11 +196,13 @@ export const StudioImageSurface: React.FC<{
             </span>
             {point.x2 !== undefined && point.y2 !== undefined && (
               <span
+                data-playback-state={point.playbackState}
                 style={{
                   left: `${imageRect.left + point.x2 * imageRect.width}%`,
                   top: `${imageRect.top + point.y2 * imageRect.height}%`,
+                  animationDelay: `${point.playbackState === "active" ? (point.delayMs ?? 0) + (point.durationMs ?? 0) : 0}ms`,
                 }}
-                className={`pointer-events-none absolute h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full ring-1 ring-white ${
+                className={`studio-gesture-point pointer-events-none absolute h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full ring-1 ring-white ${
                   highlighted ? "bg-white" : "bg-[#FB9F3A]"
                 } ${point.disabled ? "opacity-40" : ""}`}
               />

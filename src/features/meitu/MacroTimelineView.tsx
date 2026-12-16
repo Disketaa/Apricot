@@ -6,24 +6,30 @@ import { frameAtTime, type MacroFrameMetadata } from "./macroTimeline";
 import { projectMacroTimeline } from "./macroTimelineProjection";
 
 interface Props {
+  scenarioId: string | null;
   actions: MacroAction[];
   frames: MacroFrameMetadata[];
   disabled: boolean;
   imageWidth: number;
   imageHeight: number;
   focusActionId?: string | null;
+  playbackStepId?: string | null;
+  completedStepIds?: string[] | null;
   onFrame: (id: string | null) => void;
 }
 
 const SEGMENT_WIDTH = 240;
 
 export const MacroTimeline: React.FC<Props> = ({
+  scenarioId,
   actions,
   frames,
   disabled,
   imageWidth,
   imageHeight,
   focusActionId = null,
+  playbackStepId = null,
+  completedStepIds = null,
   onFrame,
 }) => {
   const projection = useMemo(() => projectMacroTimeline(actions, frames), [actions, frames]);
@@ -43,8 +49,8 @@ export const MacroTimeline: React.FC<Props> = ({
   const extent = Math.max(
     duration,
     ...projection.frames.map((f) => f.timelineMs),
-    ...projection.actions.map((a) =>
-      (a.timelineMs ?? 0) + (a.type === "swipe" ? Math.min(a.durationMs, 500) : 0)
+    ...projection.actions.map(
+      (a) => (a.timelineMs ?? 0) + (a.type === "swipe" ? Math.min(a.durationMs, 500) : 0)
     )
   );
   const width = Math.max(viewportWidth, SEGMENT_WIDTH, (extent / 1000) * scale + 48);
@@ -57,10 +63,10 @@ export const MacroTimeline: React.FC<Props> = ({
   });
 
   useEffect(() => {
-    if (!manuallyZoomed.current && viewportWidth > 48 && duration > 0) {
-      setScale(Math.max(4, Math.min(4096, (viewportWidth - 48) / (duration / 1000))));
+    if (!manuallyZoomed.current && viewportWidth > 48 && extent > 0) {
+      setScale(Math.max(4, Math.min(4096, (viewportWidth - 48) / (extent / 1000))));
     }
-  }, [duration, viewportWidth]);
+  }, [extent, viewportWidth]);
   useEffect(() => {
     const element = scroller.current;
     if (!element) return;
@@ -73,7 +79,7 @@ export const MacroTimeline: React.FC<Props> = ({
     const element = scroller.current;
     if (!element) return;
     // Zoom-out limit: content fits the viewport, no empty seconds beyond it.
-    const minScale = duration > 0 ? Math.max(4, (viewportWidth - 48) / (duration / 1000)) : 4;
+    const minScale = extent > 0 ? Math.max(4, (viewportWidth - 48) / (extent / 1000)) : 4;
     const wheel = (event: WheelEvent) => {
       if (disabled || event.deltaY === 0) return;
       event.preventDefault();
@@ -85,7 +91,7 @@ export const MacroTimeline: React.FC<Props> = ({
     };
     element.addEventListener("wheel", wheel, { passive: false });
     return () => element.removeEventListener("wheel", wheel);
-  }, [disabled, scale, viewportWidth, duration]);
+  }, [disabled, scale, viewportWidth, extent]);
   useLayoutEffect(() => {
     if (zoomAnchor.current && scroller.current) {
       scroller.current.scrollLeft = zoomAnchor.current.seconds * scale - zoomAnchor.current.x;
@@ -98,17 +104,14 @@ export const MacroTimeline: React.FC<Props> = ({
     },
     []
   );
-  // Reset the playhead only when another scenario's frames arrive; adding or
-  // updating frames of the same scenario must not move the playhead.
-  const scenarioOfFrames = useRef<string | null>(null);
   useEffect(() => {
-    const scenario = frames[0]?.scenarioId ?? null;
-    if (scenarioOfFrames.current === scenario) return;
-    scenarioOfFrames.current = scenario;
+    if (animation.current !== null) cancelAnimationFrame(animation.current);
+    animation.current = null;
     lastFrame.current = null;
     pendingTime.current = 0;
+    if (playhead.current) playhead.current.style.left = "0px";
     setTime(0);
-  }, [frames]);
+  }, [scenarioId]);
   const onFrameRef = useRef(onFrame);
   onFrameRef.current = onFrame;
   const lastFocused = useRef<string | null>(null);
@@ -164,7 +167,7 @@ export const MacroTimeline: React.FC<Props> = ({
     magnitude * 10;
   return (
     <div
-      className={`macro-timeline ${disabled ? "macro-timeline--disabled" : ""}`}
+      className={`macro-timeline ${disabled && !playbackStepId ? "macro-timeline--disabled" : ""}`}
       aria-label="История сценария"
     >
       <div
@@ -221,6 +224,15 @@ export const MacroTimeline: React.FC<Props> = ({
                     <span
                       key={action.id}
                       className="macro-timeline__action"
+                      data-playback-state={
+                        action.id === playbackStepId
+                          ? "active"
+                          : completedStepIds?.includes(action.id)
+                            ? "done"
+                            : completedStepIds
+                              ? "pending"
+                              : undefined
+                      }
                       style={{ left: x - start, width: swipeWidth }}
                       title={`${index + 1}. ${action.name}${coordinates}`}
                     >

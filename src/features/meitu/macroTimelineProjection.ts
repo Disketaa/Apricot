@@ -1,9 +1,6 @@
 import type { MacroAction } from "./macroModel";
 import type { MacroFrameMetadata } from "./macroTimeline";
 
-const actionEnd = (action: MacroAction, timelineMs: number) =>
-  action.type === "swipe" ? timelineMs + Math.min(action.durationMs, 500) : timelineMs;
-
 /**
  * Project snapshots onto playback timing without changing their recorded
  * timestamps. Computed execution time is derived from action delays (enabled
@@ -15,9 +12,9 @@ export const projectMacroTimeline = (actions: MacroAction[], frames: MacroFrameM
   let elapsed = 0;
   const positions = new Map<string, number>();
   const projectedActions = actions.map((action) => {
-    elapsed += action.delayMs;
+    if (action.enabled) elapsed += action.delayMs;
     const position = elapsed;
-    if (action.type === "swipe") elapsed += Math.min(action.durationMs, 500);
+    if (action.enabled && action.type === "swipe") elapsed += Math.min(action.durationMs, 500);
     positions.set(action.id, elapsed);
     return { ...action, timelineMs: position };
   });
@@ -28,17 +25,5 @@ export const projectMacroTimeline = (actions: MacroAction[], frames: MacroFrameM
       return position === undefined ? [] : [{ ...frame, timelineMs: position }];
     })
     .sort((a, b) => a.timelineMs - b.timelineMs || a.capturedAt - b.capturedAt);
-  const executionMs = actions.reduce(
-    (latest, action) =>
-      action.enabled
-        ? Math.max(latest, actionEnd(action, positions.get(action.id) ?? 0))
-        : latest,
-    0
-  );
-  const duration = Math.max(
-    0,
-    executionMs,
-    ...projectedFrames.map((frame) => frame.timelineMs)
-  );
-  return { actions: projectedActions, frames: projectedFrames, duration };
+  return { actions: projectedActions, frames: projectedFrames, duration: elapsed };
 };
