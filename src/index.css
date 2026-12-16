@@ -170,6 +170,31 @@
   overflow: hidden;
 }
 
+.meitu-preview-box--recording {
+  position: relative;
+}
+
+.meitu-preview-box--recording::after {
+  position: absolute;
+  inset: 0;
+  border: 2px solid #e04444;
+  border-radius: 8px;
+  content: "";
+  pointer-events: none;
+  animation: meitu-recording-pulse 2s ease-in-out infinite;
+}
+
+@keyframes meitu-recording-pulse {
+  0%, 100% { opacity: 0.35; }
+  50% { opacity: 1; }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .meitu-preview-box--recording::after {
+    animation: none;
+  }
+}
+
 @container (max-width: 1100px) {
   .meitu-macro-grid {
     grid-template-columns:

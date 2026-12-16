@@ -7,6 +7,8 @@ interface MacroActionBase {
   x: number;
   y: number;
   delayMs: number;
+  recordedAt?: number;
+  timelineMs?: number;
 }
 
 export interface TapMacroAction extends MacroActionBase {

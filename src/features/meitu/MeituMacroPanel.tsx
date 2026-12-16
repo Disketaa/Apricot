@@ -1,6 +1,5 @@
 import {
   getMacroReferencePhoto,
-  getMeituPreview,
   openPhotoInMeitu,
   replayMeituMacro,
   stopMeitu,
@@ -32,6 +31,8 @@ import {
   type NamedMacro,
   saveMacros,
 } from "./macroModel";
+import { listMacroFrames, queueDeleteMacroFrames, queueMacroFrame } from "./macroTimeline";
+import { captureMeituPreview, waitForMeituPreview } from "./meituPreviewQueue";
 
 // Fixed Meitu editor geometry required before a click can be recorded.
 const MEITU_EDITOR_WIDTH = 374;
@@ -117,6 +118,9 @@ export const MeituMacroPanel: React.FC = () => {
   };
   const confirmDeleteMacro = () => {
     if (!deletingMacro) return;
+    void queueDeleteMacroFrames(deletingMacro.id).catch((e: unknown) =>
+      setTimelineWarning(`Не удалось удалить снимки сценария: ${String(e)}`)
+    );
     setMacros((items) => items.filter((item) => item.id !== deletingMacro.id));
     if (selectedId === deletingMacro.id) {
       setSelectedId(null);
@@ -129,6 +133,7 @@ export const MeituMacroPanel: React.FC = () => {
   const [src, setSrc] = useState("");
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState("");
+  const [timelineWarning, setTimelineWarning] = useState("");
   const [started, setStarted] = useState(false);
   const [deletingMacro, setDeletingMacro] = useState<NamedMacro | null>(null);
   const [editingScenarioName, setEditingScenarioName] = useState(false);
@@ -139,6 +144,7 @@ export const MeituMacroPanel: React.FC = () => {
   const [editingName, setEditingName] = useState("");
   const [hoveredStepId, setHoveredStepId] = useState<string | null>(null);
   const recordingRef = useRef(false);
+  const sessionRef = useRef<{ scenarioId: string; startedAt: number; offset: number } | null>(null);
   const url = useRef("");
   const lastBytes = useRef<Uint8Array<ArrayBuffer> | null>(null);
   useEffect(
@@ -148,7 +154,7 @@ export const MeituMacroPanel: React.FC = () => {
     []
   );
   const refresh = async () => {
-    const p = await getMeituPreview();
+    const p = await captureMeituPreview();
     const bytes = new Uint8Array(p.bytes);
     const same =
       lastBytes.current !== null &&
@@ -166,7 +172,7 @@ export const MeituMacroPanel: React.FC = () => {
     if (!started || busy) return;
     let pending = false;
     const timer = setInterval(() => {
-      if (pending) return;
+      if (pending || recordingRef.current) return;
       pending = true;
       void refresh()
         .catch(() => {})
@@ -178,11 +184,14 @@ export const MeituMacroPanel: React.FC = () => {
   }, [started, busy]);
   const open = async () => {
     console.log("[Apricot][scenario] открытие Meitu", { busy, started });
-    if (busy) return;
+    if (busy || recordingRef.current || !selectedId) return;
+    const scenarioId = selectedId;
+    recordingRef.current = true;
     setBusy(true);
     setProcessing(true);
     setError("");
     try {
+      await waitForMeituPreview();
       const referencePath = await getMacroReferencePhoto();
       console.log("[Apricot][scenario] эталонное фото:", referencePath);
       await openPhotoInMeitu(
@@ -191,6 +200,27 @@ export const MeituMacroPanel: React.FC = () => {
         true
       );
       const p = await refresh();
+      const capturedAt = Date.now();
+      const startedAt = performance.now();
+      const existing = await listMacroFrames(scenarioId).catch((e: unknown) => {
+        setTimelineWarning(`Не удалось загрузить историю: ${String(e)}`);
+        return [];
+      });
+      const latest = Math.max(-1, ...existing.map((frame) => frame.timelineMs), ...macro.steps.map((step) => step.timelineMs ?? -1));
+      const offset = latest + 1;
+      sessionRef.current = { scenarioId, startedAt, offset };
+      void queueMacroFrame(
+        {
+          id: crypto.randomUUID(),
+          scenarioId,
+          kind: "initial",
+          capturedAt,
+          timelineMs: offset,
+          width: p.width,
+          height: p.height,
+        },
+        new Uint8Array(p.bytes)
+      ).catch((e: unknown) => setTimelineWarning(`Не удалось сохранить снимок: ${String(e)}`));
       console.log("[Apricot][scenario] превью получено:", p.width, p.height);
       setMacro((m) => ({
         ...m,
@@ -203,11 +233,12 @@ export const MeituMacroPanel: React.FC = () => {
       setError(String(e));
       setProcessing(false);
     } finally {
+      recordingRef.current = false;
       setBusy(false);
     }
   };
   const recordedPreviewSize = async () => {
-    const p = await getMeituPreview();
+    const p = await captureMeituPreview();
     if (p.width !== MEITU_EDITOR_WIDTH || p.height !== MEITU_EDITOR_HEIGHT)
       throw new Error(
         `Ожидалась геометрия окна ${MEITU_EDITOR_WIDTH}×${MEITU_EDITOR_HEIGHT}, получено ${p.width}×${p.height}. Дождитесь калибровки Meitu.`
@@ -216,22 +247,49 @@ export const MeituMacroPanel: React.FC = () => {
       throw new Error("Размер окна изменился. Очистите макрос и запишите заново.");
     return p;
   };
+  const sessionTime = (scenarioId: string) => {
+    const session = sessionRef.current;
+    if (!session || session.scenarioId !== scenarioId) {
+      throw new Error("Откройте эталонное фото для этого сценария.");
+    }
+    return { recordedAt: Date.now(), timelineMs: session.offset + performance.now() - session.startedAt };
+  };
+  const saveFrame = (
+    scenarioId: string,
+    kind: "afterAction" | "manual",
+    p: Awaited<ReturnType<typeof captureMeituPreview>>,
+    actionId?: string
+  ) => {
+    const { recordedAt, timelineMs } = sessionTime(scenarioId);
+    void queueMacroFrame(
+      { id: crypto.randomUUID(), scenarioId, actionId, kind, capturedAt: recordedAt, timelineMs, width: p.width, height: p.height },
+      new Uint8Array(p.bytes)
+    ).catch((e: unknown) => setTimelineWarning(`Не удалось сохранить снимок: ${String(e)}`));
+  };
   const click = async (x: number, y: number) => {
     // A synchronous ref guard: two clicks in the same tick must not both reach ADB.
-    if (busy || recordingRef.current) return;
+    if (busy || recordingRef.current || !selectedId) return;
+    const scenarioId = selectedId;
     recordingRef.current = true;
     setBusy(true);
     setError("");
     try {
+      sessionTime(scenarioId);
       console.log("[Apricot][scenario] клик по превью:", x, y);
       const p = await recordedPreviewSize();
       await tapMeituPreview(x, y);
+      const action = { ...createTapAction(macro.steps.length + 1, x, y, DEFAULT_STEP_DELAY_MS), ...sessionTime(scenarioId) };
       setMacro((m) => ({
         width: p.width,
         height: p.height,
-        steps: [...m.steps, createTapAction(m.steps.length + 1, x, y, DEFAULT_STEP_DELAY_MS)],
+        steps: [...m.steps, action],
       }));
-      await refresh();
+      try {
+        const after = await refresh();
+        saveFrame(scenarioId, "afterAction", after, action.id);
+      } catch (e) {
+        setTimelineWarning(`Не удалось получить снимок после действия: ${String(e)}`);
+      }
     } catch (e) {
       console.error("[Apricot][scenario] клик не удался:", e);
       setError(String(e));
@@ -241,23 +299,28 @@ export const MeituMacroPanel: React.FC = () => {
     }
   };
   const swipe = async (x: number, y: number, x2: number, y2: number, durationMs: number) => {
-    if (busy || recordingRef.current) return;
+    if (busy || recordingRef.current || !selectedId) return;
+    const scenarioId = selectedId;
     recordingRef.current = true;
     setBusy(true);
     setError("");
     try {
+      sessionTime(scenarioId);
       console.log("[Apricot][scenario] свайп по превью:", x, y, x2, y2, durationMs);
       const p = await recordedPreviewSize();
       await swipeMeituPreview(x, y, x2, y2, durationMs);
+      const action = { ...createSwipeAction(macro.steps.length + 1, x, y, x2, y2, durationMs, DEFAULT_STEP_DELAY_MS), ...sessionTime(scenarioId) };
       setMacro((m) => ({
         width: p.width,
         height: p.height,
-        steps: [
-          ...m.steps,
-          createSwipeAction(m.steps.length + 1, x, y, x2, y2, durationMs, DEFAULT_STEP_DELAY_MS),
-        ],
+        steps: [...m.steps, action],
       }));
-      await refresh();
+      try {
+        const after = await refresh();
+        saveFrame(scenarioId, "afterAction", after, action.id);
+      } catch (e) {
+        setTimelineWarning(`Не удалось получить снимок после действия: ${String(e)}`);
+      }
     } catch (e) {
       console.error("[Apricot][scenario] свайп не удался:", e);
       setError(String(e));
@@ -299,6 +362,11 @@ export const MeituMacroPanel: React.FC = () => {
   };
   return (
     <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-hidden p-3">
+      {timelineWarning && (
+        <p role="alert" className="shrink-0 break-words text-xs text-amber-400">
+          {timelineWarning}
+        </p>
+      )}
       {error && (
         <p role="alert" className="shrink-0 break-words text-xs text-red-400">
           {error}
@@ -384,6 +452,7 @@ export const MeituMacroPanel: React.FC = () => {
                 label="К сценариям"
                 variant="secondary"
                 fullHeight
+                disabled={started || busy}
                 onClick={() => setView("list")}
               />
             </div>
@@ -562,6 +631,11 @@ export const MeituMacroPanel: React.FC = () => {
                                   disabled={busy}
                                   onClick={() => {
                                     setHoveredStepId(null);
+                                    if (selectedId) {
+                                      void queueDeleteMacroFrames(selectedId, step.id).catch((e: unknown) =>
+                                        setTimelineWarning(`Не удалось удалить снимки действия: ${String(e)}`)
+                                      );
+                                    }
                                     setMacro((m) => ({
                                       ...m,
                                       steps: m.steps.filter((item) => item.id !== step.id),
@@ -597,9 +671,10 @@ export const MeituMacroPanel: React.FC = () => {
                 <div className="flex shrink-0 items-center gap-2">
                   <div className="min-w-0 flex-1">
                     <StudioButton
-                      label={started ? "Открыть фото заново" : "Открыть фото в Meitu"}
+                      label={started ? "Остановить запись" : "Запись"}
+                      variant="destructive"
                       disabled={busy || (processing && !started)}
-                      onClick={() => void open()}
+                      onClick={() => void (started ? close() : open())}
                     />
                   </div>
                   <div className="min-w-0 flex-1">
@@ -609,20 +684,10 @@ export const MeituMacroPanel: React.FC = () => {
                       onClick={() => void run()}
                     />
                   </div>
-                  {started && (
-                    <div className="w-20 shrink-0">
-                      <StudioButton
-                        label="Закрыть"
-                        variant="secondary"
-                        disabled={busy}
-                        onClick={() => void close()}
-                      />
-                    </div>
-                  )}
                 </div>
                 <div className="flex min-h-0 flex-1 items-center justify-center">
-                  {src && started ? (
-                    <div className="meitu-preview-box">
+                  {src && started && sessionRef.current?.scenarioId === selectedId ? (
+                    <div className="meitu-preview-box meitu-preview-box--recording">
                       <StudioImageSurface
                         src={src}
                         points={macro.steps.map((step) => ({
@@ -638,6 +703,10 @@ export const MeituMacroPanel: React.FC = () => {
                         onPoint={(x, y) => void click(x, y)}
                         onSwipe={(x, y, x2, y2, durationMs) => void swipe(x, y, x2, y2, durationMs)}
                       />
+                    </div>
+                  ) : src && sessionRef.current?.scenarioId === selectedId ? (
+                    <div className="meitu-preview-box">
+                      <img src={src} alt="Последний кадр записи" className="h-full w-full object-contain" />
                     </div>
                   ) : (
                     <div className="meitu-preview-box relative flex items-center justify-center rounded-lg bg-black/30 text-center text-xs text-white/40">
