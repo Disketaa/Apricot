@@ -73,6 +73,7 @@ export type MacroFrameMetadata = Omit<MacroFrame, "image"> & { imageSize: number
 
 let pendingSaves = 0;
 let storageQueue: Promise<void> = Promise.resolve();
+export const waitForMacroFrameQueue = (): Promise<void> => storageQueue;
 const MAX_PENDING_SAVES = 4;
 
 const enqueueStorageOperation = <T>(operation: () => Promise<T>): Promise<T> => {

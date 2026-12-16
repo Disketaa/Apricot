@@ -21,6 +21,7 @@ import React, { useEffect, useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
 
+import { MacroHistoryPreview } from "./MacroHistoryPreview";
 import {
   createSwipeAction,
   createTapAction,
@@ -31,7 +32,8 @@ import {
   type NamedMacro,
   saveMacros,
 } from "./macroModel";
-import { listMacroFrames, queueDeleteMacroFrames, queueMacroFrame } from "./macroTimeline";
+import { listMacroFrames, type MacroFrameMetadata, queueDeleteMacroFrames, queueMacroFrame, waitForMacroFrameQueue } from "./macroTimeline";
+import { MacroTimeline } from "./MacroTimelineView";
 import { captureMeituPreview, waitForMeituPreview } from "./meituPreviewQueue";
 
 // Fixed Meitu editor geometry required before a click can be recorded.
@@ -135,6 +137,21 @@ export const MeituMacroPanel: React.FC = () => {
   const [error, setError] = useState("");
   const [timelineWarning, setTimelineWarning] = useState("");
   const [started, setStarted] = useState(false);
+  const [timelineFrames, setTimelineFrames] = useState<MacroFrameMetadata[]>([]);
+  const timelineEvents = useRef(new EventTarget());
+  useEffect(() => {
+    let active = true;
+    if (started) return () => { active = false; };
+    setTimelineFrames([]);
+    if (selectedId) {
+      void waitForMacroFrameQueue().then(() => listMacroFrames(selectedId)).then((frames) => {
+        if (active) setTimelineFrames(frames);
+      }).catch((e: unknown) => {
+        if (active) setTimelineWarning(`Не удалось загрузить историю: ${String(e)}`);
+      });
+    }
+    return () => { active = false; };
+  }, [selectedId, started]);
   const [deletingMacro, setDeletingMacro] = useState<NamedMacro | null>(null);
   const [editingScenarioName, setEditingScenarioName] = useState(false);
   const [scenarioNameDraft, setScenarioNameDraft] = useState("");
@@ -144,6 +161,7 @@ export const MeituMacroPanel: React.FC = () => {
   const [editingName, setEditingName] = useState("");
   const [hoveredStepId, setHoveredStepId] = useState<string | null>(null);
   const recordingRef = useRef(false);
+  const missingEditorRef = useRef(0);
   const sessionRef = useRef<{ scenarioId: string; startedAt: number; offset: number } | null>(null);
   const url = useRef("");
   const lastBytes = useRef<Uint8Array<ArrayBuffer> | null>(null);
@@ -171,22 +189,37 @@ export const MeituMacroPanel: React.FC = () => {
   useEffect(() => {
     if (!started || busy) return;
     let pending = false;
+    let active = true;
     const timer = setInterval(() => {
       if (pending || recordingRef.current) return;
       pending = true;
       void refresh()
-        .catch(() => {})
+        .then(() => { if (active) missingEditorRef.current = 0; })
+        .catch((e: unknown) => {
+          if (!active || recordingRef.current) return;
+          if (String(e).includes("Open the Meitu editor")) {
+            missingEditorRef.current += 1;
+            if (missingEditorRef.current >= 2) {
+              setStarted(false);
+              setProcessing(false);
+              setTimelineWarning("Редактор Meitu закрыт. Запись остановлена.");
+            }
+          } else {
+            missingEditorRef.current = 0;
+          }
+        })
         .finally(() => {
           pending = false;
         });
     }, 2000);
-    return () => clearInterval(timer);
+    return () => { active = false; clearInterval(timer); };
   }, [started, busy]);
   const open = async () => {
     console.log("[Apricot][scenario] открытие Meitu", { busy, started });
     if (busy || recordingRef.current || !selectedId) return;
     const scenarioId = selectedId;
     recordingRef.current = true;
+    missingEditorRef.current = 0;
     setBusy(true);
     setProcessing(true);
     setError("");
@@ -348,15 +381,19 @@ export const MeituMacroPanel: React.FC = () => {
     }
   };
   const close = async () => {
+    if (busy || recordingRef.current) return;
+    recordingRef.current = true;
     setBusy(true);
     try {
+      await waitForMeituPreview();
       await stopMeitu();
+      setStarted(false);
+      setProcessing(false);
     } catch (e) {
       console.error("[Apricot][scenario] закрытие Meitu не удалось:", e);
       setError(String(e));
     } finally {
-      setStarted(false);
-      setProcessing(false);
+      recordingRef.current = false;
       setBusy(false);
     }
   };
@@ -666,6 +703,7 @@ export const MeituMacroPanel: React.FC = () => {
                     )}
                   </div>
                 </div>
+                <MacroTimeline actions={macro.steps} frames={timelineFrames} disabled={started || busy} imageWidth={macro.width} imageHeight={macro.height} onFrame={(id) => timelineEvents.current.dispatchEvent(new CustomEvent("frame", { detail: id }))} />
               </section>
               <section className="flex min-h-0 min-w-0 flex-col gap-3 overflow-hidden rounded-xl border border-white/[0.08] p-3">
                 <div className="flex shrink-0 items-center gap-2">
@@ -704,10 +742,8 @@ export const MeituMacroPanel: React.FC = () => {
                         onSwipe={(x, y, x2, y2, durationMs) => void swipe(x, y, x2, y2, durationMs)}
                       />
                     </div>
-                  ) : src && sessionRef.current?.scenarioId === selectedId ? (
-                    <div className="meitu-preview-box">
-                      <img src={src} alt="Последний кадр записи" className="h-full w-full object-contain" />
-                    </div>
+                  ) : timelineFrames.length ? (
+                    <MacroHistoryPreview frames={timelineFrames} events={timelineEvents.current} />
                   ) : (
                     <div className="meitu-preview-box relative flex items-center justify-center rounded-lg bg-black/30 text-center text-xs text-white/40">
                       {busy && <StudioLoadingGradient />}
@@ -734,3 +770,4 @@ export const MeituMacroPanel: React.FC = () => {
     </div>
   );
 };
+
