@@ -530,78 +530,88 @@ fn inspect_calibration_window(
             describe_result(&result)
         ));
     }
-    // Dialogs are APPLICATION-type windows (wrapxwrap/CENTER); activities of
-    // the task stack (MainActivity, splash, editor) are BASE_APPLICATION.
-    // Window size is not used for identification.
-    let mut candidates: Vec<([i32; 4], bool)> = Vec::new();
+    // Same live-window rules as parse_meitu_windows, via the shared classifier.
+    let editor = largest_editor_window(&result.stdout);
     let mut unknown_dialog: Option<String> = None;
     for section in result.stdout.split("Window #") {
-        let mut lines = section.lines();
-        let Some(first) = lines.next() else { continue };
-        if !first.contains("com.mt.mtxx.mtxx/") {
-            continue;
-        }
-        let visible = section.contains("mViewVisibility=0x0");
-        if !visible {
-            continue;
-        }
-        let surface = section.contains("mHasSurface=true");
-        let is_base = section.contains("ty=BASE_APPLICATION");
-        if first.contains("com.meitu.mtxx.img.IMGMainActivity") && is_base {
-            if let Some(frame) = parse_window_frame(section) {
-                candidates.push((frame, surface));
-            }
-        } else if surface && !is_base && unknown_dialog.is_none() {
-            unknown_dialog = Some(first.trim().to_string());
+        if let Some(MeituWindow::Dialog { title, .. }) = classify_meitu_window(section) {
+            unknown_dialog = Some(title);
+            break;
         }
     }
-    candidates.sort_by_key(|(f, _)| (f[2] - f[0]) as i64 * (f[3] - f[1]) as i64);
-    let (editor_frame, editor_surface) = candidates
-        .last()
-        .map(|(f, s)| (Some(*f), *s))
-        .unwrap_or((None, false));
     Ok(CalibrationWindowState {
-        editor_frame,
-        editor_surface,
+        editor_frame: editor.map(|(frame, _)| frame),
+        editor_surface: editor.is_some(),
         unknown_dialog,
     })
 }
 
-fn parse_meitu_windows(dump: &str) -> Result<([i32; 4], Option<[i32; 4]>), String> {
-    let mut main_frame: Option<[i32; 4]> = None;
-    let mut main_area: i64 = 0;
-    let mut dialog_frame: Option<[i32; 4]> = None;
+// Classification of one `Window #` section of a `dumpsys window windows`
+// dump, shared by the calibration inspector and the frame parser. The live
+// Meitu editor window must satisfy all of:
+// - title contains `com.mt.mtxx.mtxx/com.meitu.mtxx.img.IMGMainActivity`
+// - `mViewVisibility=0x0`
+// - `mHasSurface=true`
+// - `ty=BASE_APPLICATION` (activity window, not a dialog)
+// plus a parseable frame. Ghost windows left after a relaunch fail the
+// surface/visibility rules and must never be tapped. In macro-recording mode
+// the caller additionally requires the 374x805 editor geometry; the legacy
+// auto-processing flow keeps using the largest live editor window as-is.
+enum MeituWindow {
+    Editor { frame: [i32; 4] },
+    Dialog { frame: Option<[i32; 4]>, title: String },
+}
 
+fn classify_meitu_window(section: &str) -> Option<MeituWindow> {
+    let first = section.lines().next()?;
+    if !first.contains("com.mt.mtxx.mtxx/") {
+        return None;
+    }
+    // Dialogs are APPLICATION-type windows (wrapxwrap/CENTER); activities of
+    // the task stack (MainActivity, splash, editor) are BASE_APPLICATION.
+    // Window size is not used for identification.
+    let is_base = section.contains("ty=BASE_APPLICATION");
+    let surface = section.contains("mHasSurface=true");
+    if !is_base {
+        return surface.then(|| MeituWindow::Dialog {
+            frame: parse_window_frame(section),
+            title: first.trim().to_string(),
+        });
+    }
+    if first.contains("com.meitu.mtxx.img.IMGMainActivity")
+        && section.contains("mViewVisibility=0x0")
+        && surface
+    {
+        parse_window_frame(section).map(|frame| MeituWindow::Editor { frame })
+    } else {
+        None
+    }
+}
+
+fn largest_editor_window(dump: &str) -> Option<([i32; 4], i64)> {
+    let mut main: Option<([i32; 4], i64)> = None;
     for section in dump.split("Window #") {
-        let is_img = section
-            .lines()
-            .next()
-            .is_some_and(|l| l.contains("com.mt.mtxx.mtxx/com.meitu.mtxx.img.IMGMainActivity"));
-        // Require a live surface: after a relaunch dumpsys can still list the
-        // old window at its previous position, and tapping that ghost frame
-        // misses the real editor (same rule as the calibration inspector).
-        if !is_img
-            || !section.contains("mViewVisibility=0x0")
-            || !section.contains("mHasSurface=true")
-        {
-            continue;
-        }
-        let Some(frame) = parse_window_frame(section) else {
-            continue;
-        };
-        let w = (frame[2] - frame[0]) as i64;
-        let h = (frame[3] - frame[1]) as i64;
-        let area = w * h;
-        if w < 600 && h < 500 {
-            dialog_frame = Some(frame);
-        } else if h > 200 && area > main_area {
-            main_area = area;
-            main_frame = Some(frame);
+        if let Some(MeituWindow::Editor { frame }) = classify_meitu_window(section) {
+            let w = (frame[2] - frame[0]) as i64;
+            let h = (frame[3] - frame[1]) as i64;
+            let area = w * h;
+            if main.as_ref().is_none_or(|(_, prev)| area > *prev) {
+                main = Some((frame, area));
+            }
         }
     }
+    main
+}
 
-    let main = main_frame.ok_or("Open the Meitu editor")?;
-    Ok((main, dialog_frame))
+fn parse_meitu_windows(dump: &str) -> Result<([i32; 4], Option<[i32; 4]>), String> {
+    let (main, _) = largest_editor_window(dump).ok_or("Open the Meitu editor")?;
+    let dialog = dump.split("Window #").find_map(|section| {
+        match classify_meitu_window(section) {
+            Some(MeituWindow::Dialog { frame: Some(f), .. }) => Some(f),
+            _ => None,
+        }
+    });
+    Ok((main, dialog))
 }
 
 fn get_meitu_frame(adb: &Path) -> Result<[i32; 4], String> {
@@ -1447,4 +1457,112 @@ pub async fn replay_meitu_macro(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod meitu_window_tests {
+    use super::*;
+
+    const ACTIVITY: &str = "com.mt.mtxx.mtxx/com.meitu.mtxx.img.IMGMainActivity";
+
+    fn window(index: u8, title: &str, ty: &str, visibility: &str, surface: &str, frame: &str) -> String {
+        format!(
+            "  Window #{index} Window{{8a2b3c u0 {title}}}:\n\
+             \x20   mOwnerUid=1000 mShowToOwnerOnly=false\n\
+             \x20   ty={ty} fmt=RGBA_8888\n\
+             \x20   {visibility}\n\
+             \x20   {surface}\n\
+             \x20   frame=[{frame}] mFrame=[{frame}]\n"
+        )
+    }
+
+    fn editor_window(index: u8, ty: &str, visibility: &str, surface: &str, frame: &str) -> String {
+        window(index, ACTIVITY, ty, visibility, surface, frame)
+    }
+
+    #[test]
+    fn live_editor_window_is_parsed() {
+        let dump = format!(
+            "Window #0 Window{{a u0 com.android.systemui}}:\n{}",
+            editor_window(1, "BASE_APPLICATION", "mViewVisibility=0x0", "mHasSurface=true", "12,34,386,839")
+        );
+        let (main, dialog) = parse_meitu_windows(&dump).expect("live window must parse");
+        assert_eq!(main, [12, 34, 386, 839]);
+        assert_eq!(dialog, None);
+    }
+
+    #[test]
+    fn ghost_window_without_surface_is_rejected() {
+        let dump = editor_window(
+            0,
+            "BASE_APPLICATION",
+            "mViewVisibility=0x0",
+            "mHasSurface=false",
+            "12,34,386,839",
+        );
+        assert_eq!(
+            parse_meitu_windows(&dump).unwrap_err(),
+            "Open the Meitu editor"
+        );
+    }
+
+    #[test]
+    fn ghost_and_live_windows_pick_the_live_one() {
+        let ghost = editor_window(
+            0,
+            "BASE_APPLICATION",
+            "mViewVisibility=0x8",
+            "mHasSurface=false",
+            "500,500,900,1200",
+        );
+        let live = editor_window(
+            1,
+            "BASE_APPLICATION",
+            "mViewVisibility=0x0",
+            "mHasSurface=true",
+            "12,34,386,839",
+        );
+        let dump = format!("{ghost}\n{live}");
+        let (main, _) = parse_meitu_windows(&dump).expect("live window must win over ghost");
+        assert_eq!(main, [12, 34, 386, 839]);
+    }
+
+    #[test]
+    fn dump_without_suitable_window_fails() {
+        let other = window(
+            0,
+            "com.android.launcher/com.android.launcher2.Launcher",
+            "BASE_APPLICATION",
+            "mViewVisibility=0x0",
+            "mHasSurface=true",
+            "0,0,1080,1920",
+        );
+        assert_eq!(
+            parse_meitu_windows(&other).unwrap_err(),
+            "Open the Meitu editor"
+        );
+    }
+
+    #[test]
+    fn dialog_is_reported_next_to_the_editor() {
+        let editor = editor_window(
+            0,
+            "BASE_APPLICATION",
+            "mViewVisibility=0x0",
+            "mHasSurface=true",
+            "12,34,386,839",
+        );
+        let dialog = window(
+            1,
+            ACTIVITY,
+            "APPLICATION",
+            "mViewVisibility=0x0",
+            "mHasSurface=true",
+            "100,100,400,300",
+        );
+        let dump = format!("{editor}\n{dialog}");
+        let (main, dialog_frame) = parse_meitu_windows(&dump).expect("editor with dialog");
+        assert_eq!(main, [12, 34, 386, 839]);
+        assert_eq!(dialog_frame, Some([100, 100, 400, 300]));
+    }
 }

@@ -63,8 +63,6 @@ const MacroClockIcon = () => (
   <Clock size={12} strokeWidth={1.5} className="shrink-0 text-white/30" />
 );
 
-const bytesEqual = (a: ArrayLike<number>, b: ArrayLike<number>) =>
-  a.length === b.length && Array.from(a).every((byte, index) => byte === b[index]);
 const macroMeta = (macro: Macro) => {
   const latest = Math.max(-1, ...macro.steps.map((step) => step.recordedAt ?? -1));
   return (
@@ -367,9 +365,18 @@ export const MeituMacroPanel: React.FC = () => {
       new Uint8Array(p.bytes)
     ).catch((e: unknown) => setTimelineWarning(`Не удалось сохранить снимок: ${String(e)}`));
   };
+  const dropAction = (kind: "клик" | "свайп") => {
+    console.warn(
+      `[Apricot][scenario] ${kind} отброшен: запись занята или сценарий не выбран`,
+      { busy, recording: recordingRef.current, scenarioId: selectedId }
+    );
+  };
   const click = async (x: number, y: number) => {
     // A synchronous ref guard: two clicks in the same tick must not both reach ADB.
-    if (busy || recordingRef.current || !selectedId) return;
+    if (busy || recordingRef.current || !selectedId) {
+      dropAction("клик");
+      return;
+    }
     const scenarioId = selectedId;
     recordingRef.current = true;
     setBusy(true);
@@ -378,19 +385,10 @@ export const MeituMacroPanel: React.FC = () => {
       sessionTime(scenarioId);
       console.log("[Apricot][scenario] клик по превью:", x, y);
       const p = await recordedPreviewSize();
-      const before = lastBytes.current;
       await tapMeituPreview(x, y);
-      // Meitu can silently drop a tap while its editor is still loading or
-      // animating; if the preview did not change, retry the same tap once.
-      let after = await refresh();
-      if (before && bytesEqual(after.bytes, before)) {
-        console.log("[Apricot][scenario] Meitu не отреагировал, повтор тапа");
-        await new Promise((resolve) => setTimeout(resolve, 400));
-        await tapMeituPreview(x, y);
-        after = await refresh();
-        if (bytesEqual(after.bytes, before))
-          console.warn("[Apricot][scenario] Meitu не отреагировал на повторный тап");
-      }
+      // Record the action immediately after the successful ADB call, before
+      // any preview refresh: an unchanged screenshot is not proof that the
+      // action failed, and a later capture failure must not lose the action.
       const action = {
         ...createTapAction(macro.steps.length + 1, x, y, DEFAULT_STEP_DELAY_MS),
         ...sessionTime(scenarioId),
@@ -401,6 +399,7 @@ export const MeituMacroPanel: React.FC = () => {
         steps: [...m.steps, action],
       }));
       try {
+        const after = await refresh();
         saveFrame(scenarioId, "afterAction", after, action.id);
       } catch (e) {
         setTimelineWarning(`Не удалось получить снимок после действия: ${String(e)}`);
@@ -414,7 +413,10 @@ export const MeituMacroPanel: React.FC = () => {
     }
   };
   const swipe = async (x: number, y: number, x2: number, y2: number, durationMs: number) => {
-    if (busy || recordingRef.current || !selectedId) return;
+    if (busy || recordingRef.current || !selectedId) {
+      dropAction("свайп");
+      return;
+    }
     const scenarioId = selectedId;
     recordingRef.current = true;
     setBusy(true);

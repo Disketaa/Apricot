@@ -37,14 +37,17 @@ export const MacroTimeline: React.FC<Props> = ({
   const [time, setTime] = useState(0);
   const [scale, setScale] = useState(48);
   const [viewportWidth, setViewportWidth] = useState(0);
-  const duration = Math.max(
-    0,
+  const duration = projection.duration;
+  // Layout must cover every rendered mark, including disabled actions and
+  // manual frames that sit beyond the computed execution duration.
+  const extent = Math.max(
+    duration,
     ...projection.frames.map((f) => f.timelineMs),
-    ...projection.actions.map(
-      (a) => (a.timelineMs ?? 0) + (a.type === "swipe" ? Math.min(a.durationMs, 500) : 0)
+    ...projection.actions.map((a) =>
+      (a.timelineMs ?? 0) + (a.type === "swipe" ? Math.min(a.durationMs, 500) : 0)
     )
   );
-  const width = Math.max(viewportWidth, SEGMENT_WIDTH, (duration / 1000) * scale + 48);
+  const width = Math.max(viewportWidth, SEGMENT_WIDTH, (extent / 1000) * scale + 48);
   const virtual = useVirtualizer({
     count: Math.ceil(width / SEGMENT_WIDTH),
     getScrollElement: () => scroller.current,
@@ -95,7 +98,13 @@ export const MacroTimeline: React.FC<Props> = ({
     },
     []
   );
+  // Reset the playhead only when another scenario's frames arrive; adding or
+  // updating frames of the same scenario must not move the playhead.
+  const scenarioOfFrames = useRef<string | null>(null);
   useEffect(() => {
+    const scenario = frames[0]?.scenarioId ?? null;
+    if (scenarioOfFrames.current === scenario) return;
+    scenarioOfFrames.current = scenario;
     lastFrame.current = null;
     pendingTime.current = 0;
     setTime(0);
