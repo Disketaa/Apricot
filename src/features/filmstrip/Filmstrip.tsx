@@ -88,7 +88,7 @@ export const Filmstrip: React.FC = () => {
                   onClick={() => setActivePhotoId(photo.id)}
                   title={photo.name}
                   className={`group absolute top-0 left-0 h-[72px] w-[72px] cursor-pointer overflow-hidden rounded-[6px] border bg-[#2C2C2E] ${
-                    isActive ? "border-[#0A84FF]" : "border-white/[0.08]"
+                    isActive ? "border-[#FB9F3A]" : "border-white/[0.08]"
                   }`}
                   style={{
                     transform: `translateX(${virtualItem.start}px)`,

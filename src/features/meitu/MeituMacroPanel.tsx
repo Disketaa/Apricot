@@ -9,14 +9,17 @@ import {
 import {
   StudioButton,
   StudioConfirmDialog,
+  StudioGalleryItem,
+  StudioGalleryPage,
   StudioIconButton,
   StudioImageSurface,
   StudioKnob,
   StudioLoadingGradient,
+  StudioScreenTransition,
   StudioSortableRow,
   StudioTextInput,
 } from "@shared/ui";
-import { ArrowLeft, Check, MousePointerClick, Pencil, Plus, X } from "lucide-react";
+import { ArrowLeft, Check, MousePointerClick, Pencil, X } from "lucide-react";
 import React, { useEffect, useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
@@ -32,7 +35,13 @@ import {
   type NamedMacro,
   saveMacros,
 } from "./macroModel";
-import { listMacroFrames, type MacroFrameMetadata, queueDeleteMacroFrames, queueMacroFrame, waitForMacroFrameQueue } from "./macroTimeline";
+import {
+  listMacroFrames,
+  type MacroFrameMetadata,
+  queueDeleteMacroFrames,
+  queueMacroFrame,
+  waitForMacroFrameQueue,
+} from "./macroTimeline";
 import { MacroTimeline } from "./MacroTimelineView";
 import { captureMeituPreview, waitForMeituPreview } from "./meituPreviewQueue";
 
@@ -141,16 +150,24 @@ export const MeituMacroPanel: React.FC = () => {
   const timelineEvents = useRef(new EventTarget());
   useEffect(() => {
     let active = true;
-    if (started) return () => { active = false; };
+    if (started)
+      return () => {
+        active = false;
+      };
     setTimelineFrames([]);
     if (selectedId) {
-      void waitForMacroFrameQueue().then(() => listMacroFrames(selectedId)).then((frames) => {
-        if (active) setTimelineFrames(frames);
-      }).catch((e: unknown) => {
-        if (active) setTimelineWarning(`Не удалось загрузить историю: ${String(e)}`);
-      });
+      void waitForMacroFrameQueue()
+        .then(() => listMacroFrames(selectedId))
+        .then((frames) => {
+          if (active) setTimelineFrames(frames);
+        })
+        .catch((e: unknown) => {
+          if (active) setTimelineWarning(`Не удалось загрузить историю: ${String(e)}`);
+        });
     }
-    return () => { active = false; };
+    return () => {
+      active = false;
+    };
   }, [selectedId, started]);
   const [deletingMacro, setDeletingMacro] = useState<NamedMacro | null>(null);
   const [editingScenarioName, setEditingScenarioName] = useState(false);
@@ -194,7 +211,9 @@ export const MeituMacroPanel: React.FC = () => {
       if (pending || recordingRef.current) return;
       pending = true;
       void refresh()
-        .then(() => { if (active) missingEditorRef.current = 0; })
+        .then(() => {
+          if (active) missingEditorRef.current = 0;
+        })
         .catch((e: unknown) => {
           if (!active || recordingRef.current) return;
           if (String(e).includes("Open the Meitu editor")) {
@@ -212,7 +231,10 @@ export const MeituMacroPanel: React.FC = () => {
           pending = false;
         });
     }, 2000);
-    return () => { active = false; clearInterval(timer); };
+    return () => {
+      active = false;
+      clearInterval(timer);
+    };
   }, [started, busy]);
   const open = async () => {
     console.log("[Apricot][scenario] открытие Meitu", { busy, started });
@@ -239,7 +261,11 @@ export const MeituMacroPanel: React.FC = () => {
         setTimelineWarning(`Не удалось загрузить историю: ${String(e)}`);
         return [];
       });
-      const latest = Math.max(-1, ...existing.map((frame) => frame.timelineMs), ...macro.steps.map((step) => step.timelineMs ?? -1));
+      const latest = Math.max(
+        -1,
+        ...existing.map((frame) => frame.timelineMs),
+        ...macro.steps.map((step) => step.timelineMs ?? -1)
+      );
       const offset = latest + 1;
       sessionRef.current = { scenarioId, startedAt, offset };
       void queueMacroFrame(
@@ -285,7 +311,10 @@ export const MeituMacroPanel: React.FC = () => {
     if (!session || session.scenarioId !== scenarioId) {
       throw new Error("Откройте эталонное фото для этого сценария.");
     }
-    return { recordedAt: Date.now(), timelineMs: session.offset + performance.now() - session.startedAt };
+    return {
+      recordedAt: Date.now(),
+      timelineMs: session.offset + performance.now() - session.startedAt,
+    };
   };
   const saveFrame = (
     scenarioId: string,
@@ -295,7 +324,16 @@ export const MeituMacroPanel: React.FC = () => {
   ) => {
     const { recordedAt, timelineMs } = sessionTime(scenarioId);
     void queueMacroFrame(
-      { id: crypto.randomUUID(), scenarioId, actionId, kind, capturedAt: recordedAt, timelineMs, width: p.width, height: p.height },
+      {
+        id: crypto.randomUUID(),
+        scenarioId,
+        actionId,
+        kind,
+        capturedAt: recordedAt,
+        timelineMs,
+        width: p.width,
+        height: p.height,
+      },
       new Uint8Array(p.bytes)
     ).catch((e: unknown) => setTimelineWarning(`Не удалось сохранить снимок: ${String(e)}`));
   };
@@ -311,7 +349,10 @@ export const MeituMacroPanel: React.FC = () => {
       console.log("[Apricot][scenario] клик по превью:", x, y);
       const p = await recordedPreviewSize();
       await tapMeituPreview(x, y);
-      const action = { ...createTapAction(macro.steps.length + 1, x, y, DEFAULT_STEP_DELAY_MS), ...sessionTime(scenarioId) };
+      const action = {
+        ...createTapAction(macro.steps.length + 1, x, y, DEFAULT_STEP_DELAY_MS),
+        ...sessionTime(scenarioId),
+      };
       setMacro((m) => ({
         width: p.width,
         height: p.height,
@@ -342,7 +383,18 @@ export const MeituMacroPanel: React.FC = () => {
       console.log("[Apricot][scenario] свайп по превью:", x, y, x2, y2, durationMs);
       const p = await recordedPreviewSize();
       await swipeMeituPreview(x, y, x2, y2, durationMs);
-      const action = { ...createSwipeAction(macro.steps.length + 1, x, y, x2, y2, durationMs, DEFAULT_STEP_DELAY_MS), ...sessionTime(scenarioId) };
+      const action = {
+        ...createSwipeAction(
+          macro.steps.length + 1,
+          x,
+          y,
+          x2,
+          y2,
+          durationMs,
+          DEFAULT_STEP_DELAY_MS
+        ),
+        ...sessionTime(scenarioId),
+      };
       setMacro((m) => ({
         width: p.width,
         height: p.height,
@@ -398,7 +450,13 @@ export const MeituMacroPanel: React.FC = () => {
     }
   };
   return (
-    <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-hidden p-3">
+    <div
+      className={
+        view === "detail"
+          ? "flex h-full min-h-0 min-w-0 flex-col gap-3 overflow-hidden"
+          : "flex min-w-0 flex-col gap-3"
+      }
+    >
       {timelineWarning && (
         <p role="alert" className="shrink-0 break-words text-xs text-amber-400">
           {timelineWarning}
@@ -409,355 +467,335 @@ export const MeituMacroPanel: React.FC = () => {
           {error}
         </p>
       )}
-      {view === "list" ? (
-        <>
-          <div className="flex shrink-0 flex-wrap items-center gap-2">
-            <div className="min-w-0 flex-1">
-              <StudioTextInput
-                value={name}
-                onChange={setName}
-                placeholder="Название нового сценария"
-                onEnter={() => void create()}
+      <StudioScreenTransition
+        screenKey={view}
+        className={view === "detail" ? "flex min-h-0 min-w-0 flex-1 flex-col gap-3" : ""}
+      >
+        {view === "list" ? (
+          <StudioGalleryPage
+            eyebrow="APRICOT / СЦЕНАРИИ"
+            title="Сценарии"
+            subtitle="Настройка действий Meitu на стандартном фото."
+            createTitle="Новый сценарий"
+            createHint="Запишите последовательность действий Meitu на эталонном фото."
+            placeholder="Название нового сценария"
+            name={name}
+            onNameChange={setName}
+            onCreate={() => void create()}
+            creating={busy}
+            sectionTitle="Сценарии"
+            count={macros.length}
+            emptyText="Здесь появятся ваши сценарии"
+            empty={macros.length === 0}
+          >
+            {macros.map((item) => (
+              <StudioGalleryItem
+                key={item.id}
+                label={item.name}
+                meta={`${item.steps.length} действий · ${item.width} × ${item.height}`}
+                icon={MousePointerClick}
+                disabled={busy}
+                onDelete={() => setDeletingMacro(item)}
+                onOpen={() => openScenario(item.id)}
               />
-            </div>
-            <div className="w-36 shrink-0">
-              <StudioButton
-                icon={Plus}
-                label="Создать"
-                disabled={busy || !name.trim()}
-                onClick={() => void create()}
-              />
-            </div>
-          </div>
-          <div className="flex min-h-0 min-w-0 flex-1 flex-col gap-3 overflow-hidden">
-            <div className="flex shrink-0 items-center justify-between">
-              <h2 className="text-sm font-medium">Сценарии</h2>
-              <span className="text-xs text-white/35 tabular-nums">{macros.length}</span>
-            </div>
-            <div className="macro-scroll min-h-0 flex-1 overflow-y-auto">
-              {macros.length ? (
-                <div className="grid grid-cols-1 gap-3 sm:grid-cols-2 lg:grid-cols-3">
-                  {macros.map((item) => (
-                    <div
-                      key={item.id}
-                      className="flex min-w-0 flex-col gap-4 rounded-xl border border-white/[0.08] bg-[#1C1C1E] p-4"
-                    >
-                      <div className="flex items-center gap-3">
-                        <span className="flex h-10 w-10 shrink-0 items-center justify-center rounded-lg bg-white/[0.05] text-white/60">
-                          <MousePointerClick size={19} strokeWidth={1.5} />
-                        </span>
-                        <div className="min-w-0 flex-1">
-                          <div className="truncate text-sm font-medium" title={item.name}>
-                            {item.name}
-                          </div>
-                          <div className="mt-1 text-xs text-white/40 tabular-nums">
-                            {item.steps.length} действий · {item.width} × {item.height}
-                          </div>
+            ))}
+          </StudioGalleryPage>
+        ) : (
+          <>
+            <div className="flex shrink-0 items-start gap-2">
+              <div className="w-36 shrink-0 self-stretch">
+                <StudioButton
+                  icon={ArrowLeft}
+                  label="К сценариям"
+                  variant="secondary"
+                  fullHeight
+                  disabled={started || busy}
+                  onClick={() => setView("list")}
+                />
+              </div>
+              <div className="w-px shrink-0 self-stretch bg-white/[0.08]" />
+              <div className="min-w-0 flex-1">
+                {editingScenarioName && selected ? (
+                  <div
+                    className="flex items-center justify-between gap-2"
+                    onMouseDown={(event) => {
+                      if ((event.target as HTMLElement).closest("[data-keep-focus]")) {
+                        event.preventDefault();
+                      }
+                    }}
+                  >
+                    <div className="flex min-w-0 flex-1 items-center gap-3">
+                      <div className="min-w-0 flex-1">
+                        <StudioTextInput
+                          plain
+                          value={scenarioNameDraft}
+                          onChange={(value) => setScenarioNameDraft(value.slice(0, 80))}
+                          onEnter={commitRenameScenario}
+                          onEscape={cancelRenameScenario}
+                          onBlur={() => {
+                            if (skipScenarioRenameBlur.current) {
+                              skipScenarioRenameBlur.current = false;
+                              return;
+                            }
+                            commitRenameScenario();
+                          }}
+                          placeholder="Название сценария"
+                        />
+                      </div>
+                      <span className="shrink-0 text-xs leading-5 text-white/50 tabular-nums">
+                        {macro.steps.length} действий · {macro.width} × {macro.height}
+                      </span>
+                    </div>
+                    <div className="flex shrink-0 items-center gap-2">
+                      <div data-keep-focus className="w-32 shrink-0">
+                        <StudioButton
+                          icon={Check}
+                          label="Сохранить"
+                          disabled={busy || !scenarioNameDraft.trim()}
+                          onClick={commitRenameScenario}
+                        />
+                      </div>
+                      <div data-keep-focus className="w-8 shrink-0">
+                        <StudioIconButton
+                          icon={X}
+                          label="Отменить переименование"
+                          disabled={busy}
+                          onClick={cancelRenameScenario}
+                        />
+                      </div>
+                    </div>
+                  </div>
+                ) : (
+                  <div className="flex items-center justify-between gap-2">
+                    <div className="flex min-w-0 items-center gap-3">
+                      <h2
+                        className="min-w-0 cursor-text truncate text-sm font-medium"
+                        onDoubleClick={() => {
+                          if (selected) startRenameScenario(selected.name);
+                        }}
+                      >
+                        {selected?.name ?? "Новый сценарий"}
+                      </h2>
+                      <span className="shrink-0 text-xs leading-5 text-white/50 tabular-nums">
+                        {macro.steps.length} действий · {macro.width} × {macro.height}
+                      </span>
+                    </div>
+                    {selected && (
+                      <div className="flex shrink-0 items-center gap-2">
+                        <div className="w-40 shrink-0">
+                          <StudioButton
+                            icon={Pencil}
+                            label="Переименовать"
+                            variant="secondary"
+                            disabled={busy}
+                            onClick={() => startRenameScenario(selected.name)}
+                          />
                         </div>
                         <StudioIconButton
                           icon={X}
-                          label={`Удалить сценарий ${item.name}`}
+                          label={`Удалить сценарий ${selected.name}`}
                           disabled={busy}
-                          onClick={() => setDeletingMacro(item)}
+                          onClick={() => setDeletingMacro(selected)}
                         />
-                      </div>
-                      <div className="mt-auto">
-                        <StudioButton
-                          label="Открыть"
-                          variant="secondary"
-                          disabled={busy}
-                          onClick={() => openScenario(item.id)}
-                        />
-                      </div>
-                    </div>
-                  ))}
-                </div>
-              ) : (
-                <div className="rounded-xl border border-dashed border-white/10 py-12 text-center text-sm text-white/35">
-                  Здесь появятся ваши сценарии
-                </div>
-              )}
-            </div>
-          </div>
-        </>
-      ) : (
-        <>
-          <div className="flex shrink-0 items-start gap-2">
-            <div className="w-36 shrink-0 self-stretch">
-              <StudioButton
-                icon={ArrowLeft}
-                label="К сценариям"
-                variant="secondary"
-                fullHeight
-                disabled={started || busy}
-                onClick={() => setView("list")}
-              />
-            </div>
-            <div className="w-px shrink-0 self-stretch bg-white/[0.08]" />
-            <div className="min-w-0 flex-1">
-              {editingScenarioName && selected ? (
-                <div
-                  className="flex items-center justify-between gap-2"
-                  onMouseDown={(event) => {
-                    if ((event.target as HTMLElement).closest("[data-keep-focus]")) {
-                      event.preventDefault();
-                    }
-                  }}
-                >
-                  <div className="flex min-w-0 flex-1 items-center gap-3">
-                    <div className="min-w-0 flex-1">
-                      <StudioTextInput
-                        plain
-                        value={scenarioNameDraft}
-                        onChange={(value) => setScenarioNameDraft(value.slice(0, 80))}
-                        onEnter={commitRenameScenario}
-                        onEscape={cancelRenameScenario}
-                        onBlur={() => {
-                          if (skipScenarioRenameBlur.current) {
-                            skipScenarioRenameBlur.current = false;
-                            return;
-                          }
-                          commitRenameScenario();
-                        }}
-                        placeholder="Название сценария"
-                      />
-                    </div>
-                    <span className="shrink-0 text-xs leading-5 text-white/50 tabular-nums">
-                      {macro.steps.length} действий · {macro.width} × {macro.height}
-                    </span>
-                  </div>
-                  <div className="flex shrink-0 items-center gap-2">
-                    <div data-keep-focus className="w-32 shrink-0">
-                      <StudioButton
-                        icon={Check}
-                        label="Сохранить"
-                        disabled={busy || !scenarioNameDraft.trim()}
-                        onClick={commitRenameScenario}
-                      />
-                    </div>
-                    <div data-keep-focus className="w-8 shrink-0">
-                      <StudioIconButton
-                        icon={X}
-                        label="Отменить переименование"
-                        disabled={busy}
-                        onClick={cancelRenameScenario}
-                      />
-                    </div>
-                  </div>
-                </div>
-              ) : (
-                <div className="flex items-center justify-between gap-2">
-                  <div className="flex min-w-0 items-center gap-3">
-                    <h2
-                      className="min-w-0 cursor-text truncate text-sm font-medium"
-                      onDoubleClick={() => {
-                        if (selected) startRenameScenario(selected.name);
-                      }}
-                    >
-                      {selected?.name ?? "Новый сценарий"}
-                    </h2>
-                    <span className="shrink-0 text-xs leading-5 text-white/50 tabular-nums">
-                      {macro.steps.length} действий · {macro.width} × {macro.height}
-                    </span>
-                  </div>
-                  {selected && (
-                    <div className="flex shrink-0 items-center gap-2">
-                      <div className="w-40 shrink-0">
-                        <StudioButton
-                          icon={Pencil}
-                          label="Переименовать"
-                          variant="secondary"
-                          disabled={busy}
-                          onClick={() => startRenameScenario(selected.name)}
-                        />
-                      </div>
-                      <StudioIconButton
-                        icon={X}
-                        label={`Удалить сценарий ${selected.name}`}
-                        disabled={busy}
-                        onClick={() => setDeletingMacro(selected)}
-                      />
-                    </div>
-                  )}
-                </div>
-              )}
-            </div>
-          </div>
-          <div className="meitu-workspace min-h-0 min-w-0 flex-1">
-            <div className="meitu-macro-grid meitu-macro-grid--detail min-h-0 min-w-0">
-              <section className="flex min-h-0 min-w-0 flex-col gap-3 overflow-hidden rounded-xl border border-white/[0.08] p-3">
-                <div className="macro-scroll min-h-0 flex-1 overflow-y-auto pr-3">
-                  <div className="flex w-full flex-col gap-3">
-                    {macro.steps.map((step) => (
-                      <div
-                        key={step.id}
-                        className={`ui-hover flex min-w-0 items-center gap-3 rounded-lg bg-white/[0.03] p-3 ${
-                          step.enabled ? "" : "opacity-60"
-                        }`}
-                        onMouseEnter={() => setHoveredStepId(step.id)}
-                        onMouseLeave={() => setHoveredStepId(null)}
-                      >
-                        <StudioKnob
-                          value={step.delayMs}
-                          min={0}
-                          max={30000}
-                          step={250}
-                          onChange={(value) =>
-                            setMacro((m) => ({
-                              ...m,
-                              steps: m.steps.map((item) =>
-                                item.id === step.id ? { ...item, delayMs: value } : item
-                              ),
-                            }))
-                          }
-                        />
-                        <div className="flex min-w-0 flex-1 flex-col gap-0">
-                          {editingStepId === step.id ? (
-                            <div
-                              className="flex min-w-0 flex-wrap items-center gap-2"
-                              onMouseDown={(event) => {
-                                if ((event.target as HTMLElement).closest("button")) {
-                                  event.preventDefault();
-                                }
-                              }}
-                            >
-                              <div className="min-w-32 flex-1">
-                                <StudioTextInput
-                                  value={editingName}
-                                  onChange={(value) => setEditingName(value.slice(0, 80))}
-                                  onEnter={commitRenameStep}
-                                  onEscape={cancelRenameStep}
-                                  onBlur={() => {
-                                    if (skipStepRenameBlur.current) {
-                                      skipStepRenameBlur.current = false;
-                                      return;
-                                    }
-                                    commitRenameStep();
-                                  }}
-                                  placeholder="Название действия"
-                                />
-                              </div>
-                              <div className="w-24 shrink-0">
-                                <StudioButton
-                                  label="Сохранить"
-                                  disabled={busy || !editingName.trim()}
-                                  onClick={commitRenameStep}
-                                />
-                              </div>
-                              <div className="w-24 shrink-0">
-                                <StudioButton
-                                  label="Отмена"
-                                  variant="secondary"
-                                  disabled={busy}
-                                  onClick={cancelRenameStep}
-                                />
-                              </div>
-                            </div>
-                          ) : (
-                            <StudioSortableRow
-                              label={step.name}
-                              selected={false}
-                              disabled={busy}
-                              flush
-                              onSelect={() => startRenameStep(step.id, step.name)}
-                              trailing={
-                                <StudioIconButton
-                                  icon={X}
-                                  variant="ghost"
-                                  label={`Удалить клик ${step.name}`}
-                                  disabled={busy}
-                                  onClick={() => {
-                                    setHoveredStepId(null);
-                                    if (selectedId) {
-                                      void queueDeleteMacroFrames(selectedId, step.id).catch((e: unknown) =>
-                                        setTimelineWarning(`Не удалось удалить снимки действия: ${String(e)}`)
-                                      );
-                                    }
-                                    setMacro((m) => ({
-                                      ...m,
-                                      steps: m.steps.filter((item) => item.id !== step.id),
-                                    }));
-                                  }}
-                                />
-                              }
-                            />
-                          )}
-                          <p className="-mt-1 text-xs text-white/45 tabular-nums">
-                            {step.type === "swipe"
-                              ? `Свайп · X ${Math.round(step.x * macro.width)} Y ${Math.round(
-                                  step.y * macro.height
-                                )} → X ${Math.round(step.x2 * macro.width)} Y ${Math.round(
-                                  step.y2 * macro.height
-                                )} · ${step.durationMs} мс`
-                              : `Клик · X ${Math.round(step.x * macro.width)} · Y ${Math.round(
-                                  step.y * macro.height
-                                )}`}
-                          </p>
-                        </div>
-                      </div>
-                    ))}
-                    {!macro.steps.length && (
-                      <div className="rounded-xl border border-dashed border-white/10 p-8 text-center text-xs text-white/40">
-                        Записанные клики появятся здесь
                       </div>
                     )}
                   </div>
-                </div>
-                <MacroTimeline actions={macro.steps} frames={timelineFrames} disabled={started || busy} imageWidth={macro.width} imageHeight={macro.height} onFrame={(id) => timelineEvents.current.dispatchEvent(new CustomEvent("frame", { detail: id }))} />
-              </section>
-              <section className="flex min-h-0 min-w-0 flex-col gap-3 overflow-hidden rounded-xl border border-white/[0.08] p-3">
-                <div className="flex shrink-0 items-center gap-2">
-                  <div className="min-w-0 flex-1">
-                    <StudioButton
-                      label={started ? "Остановить запись" : "Запись"}
-                      variant="destructive"
-                      disabled={busy || (processing && !started)}
-                      onClick={() => void (started ? close() : open())}
-                    />
+                )}
+              </div>
+            </div>
+            <div className="meitu-workspace min-h-0 min-w-0 flex-1">
+              <div className="meitu-macro-grid meitu-macro-grid--detail min-h-0 min-w-0">
+                <section className="flex min-h-0 min-w-0 flex-col gap-3 overflow-hidden rounded-xl border border-white/[0.08] p-3">
+                  <div className="macro-scroll min-h-0 flex-1 overflow-y-auto pr-3">
+                    <div className="flex w-full flex-col gap-3">
+                      {macro.steps.map((step) => (
+                        <div
+                          key={step.id}
+                          className={`ui-hover flex min-w-0 items-center gap-3 rounded-lg bg-white/[0.03] p-3 ${
+                            step.enabled ? "" : "opacity-60"
+                          }`}
+                          onMouseEnter={() => setHoveredStepId(step.id)}
+                          onMouseLeave={() => setHoveredStepId(null)}
+                        >
+                          <StudioKnob
+                            value={step.delayMs}
+                            min={0}
+                            max={30000}
+                            step={250}
+                            onChange={(value) =>
+                              setMacro((m) => ({
+                                ...m,
+                                steps: m.steps.map((item) =>
+                                  item.id === step.id ? { ...item, delayMs: value } : item
+                                ),
+                              }))
+                            }
+                          />
+                          <div className="flex min-w-0 flex-1 flex-col gap-0">
+                            {editingStepId === step.id ? (
+                              <div
+                                className="flex min-w-0 flex-wrap items-center gap-2"
+                                onMouseDown={(event) => {
+                                  if ((event.target as HTMLElement).closest("button")) {
+                                    event.preventDefault();
+                                  }
+                                }}
+                              >
+                                <div className="min-w-32 flex-1">
+                                  <StudioTextInput
+                                    value={editingName}
+                                    onChange={(value) => setEditingName(value.slice(0, 80))}
+                                    onEnter={commitRenameStep}
+                                    onEscape={cancelRenameStep}
+                                    onBlur={() => {
+                                      if (skipStepRenameBlur.current) {
+                                        skipStepRenameBlur.current = false;
+                                        return;
+                                      }
+                                      commitRenameStep();
+                                    }}
+                                    placeholder="Название действия"
+                                  />
+                                </div>
+                                <div className="w-24 shrink-0">
+                                  <StudioButton
+                                    label="Сохранить"
+                                    disabled={busy || !editingName.trim()}
+                                    onClick={commitRenameStep}
+                                  />
+                                </div>
+                                <div className="w-24 shrink-0">
+                                  <StudioButton
+                                    label="Отмена"
+                                    variant="secondary"
+                                    disabled={busy}
+                                    onClick={cancelRenameStep}
+                                  />
+                                </div>
+                              </div>
+                            ) : (
+                              <StudioSortableRow
+                                label={step.name}
+                                selected={false}
+                                disabled={busy}
+                                flush
+                                onSelect={() => startRenameStep(step.id, step.name)}
+                                trailing={
+                                  <StudioIconButton
+                                    icon={X}
+                                    variant="ghost"
+                                    label={`Удалить клик ${step.name}`}
+                                    disabled={busy}
+                                    onClick={() => {
+                                      setHoveredStepId(null);
+                                      if (selectedId) {
+                                        void queueDeleteMacroFrames(selectedId, step.id).catch(
+                                          (e: unknown) =>
+                                            setTimelineWarning(
+                                              `Не удалось удалить снимки действия: ${String(e)}`
+                                            )
+                                        );
+                                      }
+                                      setMacro((m) => ({
+                                        ...m,
+                                        steps: m.steps.filter((item) => item.id !== step.id),
+                                      }));
+                                    }}
+                                  />
+                                }
+                              />
+                            )}
+                            <p className="-mt-1 text-xs text-white/45 tabular-nums">
+                              {step.type === "swipe"
+                                ? `Свайп · X ${Math.round(step.x * macro.width)} Y ${Math.round(
+                                    step.y * macro.height
+                                  )} → X ${Math.round(step.x2 * macro.width)} Y ${Math.round(
+                                    step.y2 * macro.height
+                                  )} · ${step.durationMs} мс`
+                                : `Клик · X ${Math.round(step.x * macro.width)} · Y ${Math.round(
+                                    step.y * macro.height
+                                  )}`}
+                            </p>
+                          </div>
+                        </div>
+                      ))}
+                      {!macro.steps.length && (
+                        <div className="rounded-xl border border-dashed border-white/10 p-8 text-center text-xs text-white/40">
+                          Записанные клики появятся здесь
+                        </div>
+                      )}
+                    </div>
                   </div>
-                  <div className="min-w-0 flex-1">
-                    <StudioButton
-                      label="Запустить сценарий"
-                      disabled={!started || busy || !macro.steps.some((step) => step.enabled)}
-                      onClick={() => void run()}
-                    />
-                  </div>
-                </div>
-                <div className="flex min-h-0 flex-1 items-center justify-center">
-                  {src && started && sessionRef.current?.scenarioId === selectedId ? (
-                    <div className="meitu-preview-box meitu-preview-box--recording">
-                      <StudioImageSurface
-                        src={src}
-                        points={macro.steps.map((step) => ({
-                          id: step.id,
-                          x: step.x,
-                          y: step.y,
-                          ...(step.type === "swipe" ? { x2: step.x2, y2: step.y2 } : {}),
-                          disabled: !step.enabled,
-                        }))}
-                        highlightedId={hoveredStepId}
-                        disabled={busy}
-                        loading={busy}
-                        onPoint={(x, y) => void click(x, y)}
-                        onSwipe={(x, y, x2, y2, durationMs) => void swipe(x, y, x2, y2, durationMs)}
+                  <MacroTimeline
+                    actions={macro.steps}
+                    frames={timelineFrames}
+                    disabled={started || busy}
+                    imageWidth={macro.width}
+                    imageHeight={macro.height}
+                    onFrame={(id) =>
+                      timelineEvents.current.dispatchEvent(new CustomEvent("frame", { detail: id }))
+                    }
+                  />
+                </section>
+                <section className="flex min-h-0 min-w-0 flex-col gap-3 overflow-hidden rounded-xl border border-white/[0.08] p-3">
+                  <div className="flex shrink-0 items-center gap-2">
+                    <div className="min-w-0 flex-1">
+                      <StudioButton
+                        label={started ? "Остановить запись" : "Запись"}
+                        variant="destructive"
+                        disabled={busy || (processing && !started)}
+                        onClick={() => void (started ? close() : open())}
                       />
                     </div>
-                  ) : timelineFrames.length ? (
-                    <MacroHistoryPreview frames={timelineFrames} events={timelineEvents.current} />
-                  ) : (
-                    <div className="meitu-preview-box relative flex items-center justify-center rounded-lg bg-black/30 text-center text-xs text-white/40">
-                      {busy && <StudioLoadingGradient />}
-                      <span className={busy ? "text-center blur-sm" : "text-center"}>
-                        {busy ? "Запуск Meitu…" : "Здесь появится Meitu"}
-                      </span>
+                    <div className="min-w-0 flex-1">
+                      <StudioButton
+                        label="Запустить сценарий"
+                        disabled={!started || busy || !macro.steps.some((step) => step.enabled)}
+                        onClick={() => void run()}
+                      />
                     </div>
-                  )}
-                </div>
-              </section>
+                  </div>
+                  <div className="flex min-h-0 flex-1 items-center justify-center">
+                    {src && started && sessionRef.current?.scenarioId === selectedId ? (
+                      <div className="meitu-preview-box meitu-preview-box--recording">
+                        <StudioImageSurface
+                          src={src}
+                          points={macro.steps.map((step) => ({
+                            id: step.id,
+                            x: step.x,
+                            y: step.y,
+                            ...(step.type === "swipe" ? { x2: step.x2, y2: step.y2 } : {}),
+                            disabled: !step.enabled,
+                          }))}
+                          highlightedId={hoveredStepId}
+                          disabled={busy}
+                          loading={busy}
+                          onPoint={(x, y) => void click(x, y)}
+                          onSwipe={(x, y, x2, y2, durationMs) =>
+                            void swipe(x, y, x2, y2, durationMs)
+                          }
+                        />
+                      </div>
+                    ) : timelineFrames.length ? (
+                      <MacroHistoryPreview
+                        frames={timelineFrames}
+                        events={timelineEvents.current}
+                      />
+                    ) : (
+                      <div className="meitu-preview-box relative flex items-center justify-center rounded-lg bg-black/30 text-center text-xs text-white/40">
+                        {busy && <StudioLoadingGradient />}
+                        <span className={busy ? "text-center blur-sm" : "text-center"}>
+                          {busy ? "Запуск Meitu…" : "Здесь появится Meitu"}
+                        </span>
+                      </div>
+                    )}
+                  </div>
+                </section>
+              </div>
             </div>
-          </div>
-        </>
-      )}
+          </>
+        )}
+      </StudioScreenTransition>
       {deletingMacro && (
         <StudioConfirmDialog
           title="Удалить сценарий?"
@@ -770,4 +808,3 @@ export const MeituMacroPanel: React.FC = () => {
     </div>
   );
 };
-

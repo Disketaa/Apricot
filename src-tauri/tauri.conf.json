@@ -13,10 +13,12 @@
     "windows": [
       {
         "title": "Apricot",
-        "width": 1280,
-        "height": 800,
+        "width": 1440,
+        "height": 900,
+        "minWidth": 1650,
+        "minHeight": 1050,
         "center": true,
-        "maximized": true,
+        "maximized": false,
         "backgroundColor": "#111113"
       }
     ],

@@ -16,7 +16,7 @@ export const StudioToggle: React.FC<StudioToggleProps> = ({ label, checked, onCh
         aria-checked={checked}
         onClick={() => onChange(!checked)}
         className={`relative inline-flex h-[22px] w-[38px] shrink-0 cursor-pointer items-center rounded-full transition-colors duration-150 ${
-          checked ? "bg-[#0A84FF]" : "bg-[#2C2C2E]"
+          checked ? "bg-[#FB9F3A]" : "bg-[#2C2C2E]"
         }`}
       >
         <span

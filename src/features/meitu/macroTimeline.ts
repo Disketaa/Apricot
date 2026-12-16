@@ -78,7 +78,10 @@ const MAX_PENDING_SAVES = 4;
 
 const enqueueStorageOperation = <T>(operation: () => Promise<T>): Promise<T> => {
   const result = storageQueue.then(operation);
-  storageQueue = result.then(() => undefined, () => undefined);
+  storageQueue = result.then(
+    () => undefined,
+    () => undefined
+  );
   return result;
 };
 
@@ -93,7 +96,9 @@ export const queueMacroFrame = (
   return enqueueStorageOperation(async () => {
     const image = await encodeMacroFrame(bytes);
     await saveMacroFrame({ ...metadata, image });
-  }).finally(() => { pendingSaves -= 1; });
+  }).finally(() => {
+    pendingSaves -= 1;
+  });
 };
 
 export const queueDeleteMacroFrames = (scenarioId: string, actionId?: string): Promise<void> =>
@@ -178,7 +183,9 @@ export const deleteMacroFrames = async (scenarioId: string, actionId?: string): 
     const tx = db.transaction([STORE, IMAGES], "readwrite");
     const done = transactionDone(tx);
     const store = tx.objectStore(STORE);
-    const frames = await requestResult<MacroFrameMetadata[]>(store.index("scenarioId").getAll(scenarioId));
+    const frames = await requestResult<MacroFrameMetadata[]>(
+      store.index("scenarioId").getAll(scenarioId)
+    );
     for (const frame of frames) {
       if (!actionId || frame.actionId === actionId) {
         store.delete(frame.id);
@@ -191,7 +198,10 @@ export const deleteMacroFrames = async (scenarioId: string, actionId?: string): 
   }
 };
 
-export const frameAtTime = (frames: MacroFrameMetadata[], time: number): MacroFrameMetadata | undefined => {
+export const frameAtTime = (
+  frames: MacroFrameMetadata[],
+  time: number
+): MacroFrameMetadata | undefined => {
   let left = 0;
   let right = frames.length;
   while (left < right) {

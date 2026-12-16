@@ -20,16 +20,28 @@ export const MacroHistoryPreview: React.FC<Props> = ({ frames, events }) => {
     let cancelled = false;
     let url = "";
     setSrc("");
-    if (id) void getMacroFrame(id).then((frame) => {
-      if (!cancelled && frame) {
-        url = URL.createObjectURL(frame.image);
-        setSrc(url);
-      }
-    }).catch(() => { if (!cancelled) setSrc(""); });
-    return () => { cancelled = true; if (url) URL.revokeObjectURL(url); };
+    if (id)
+      void getMacroFrame(id)
+        .then((frame) => {
+          if (!cancelled && frame) {
+            url = URL.createObjectURL(frame.image);
+            setSrc(url);
+          }
+        })
+        .catch(() => {
+          if (!cancelled) setSrc("");
+        });
+    return () => {
+      cancelled = true;
+      if (url) URL.revokeObjectURL(url);
+    };
   }, [id]);
-  return <div className="meitu-preview-box relative">
-    {src && <img src={src} alt="Исторический кадр" className="h-full w-full object-contain" />}
-    <span className="absolute left-2 top-2 rounded bg-black/70 px-2 py-1 text-xs text-white">История</span>
-  </div>;
+  return (
+    <div className="meitu-preview-box relative">
+      {src && <img src={src} alt="Исторический кадр" className="h-full w-full object-contain" />}
+      <span className="absolute left-2 top-2 rounded bg-black/70 px-2 py-1 text-xs text-white">
+        История
+      </span>
+    </div>
+  );
 };

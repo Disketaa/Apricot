@@ -124,7 +124,7 @@ export const StudioKnob: React.FC<Props> = ({
         <path
           d={arcPath(progress)}
           fill="none"
-          stroke="#0A84FF"
+          stroke="#FB9F3A"
           strokeWidth={changing ? 5 : 4}
           strokeLinecap="round"
           style={{ transition: "stroke-width 150ms ease" }}

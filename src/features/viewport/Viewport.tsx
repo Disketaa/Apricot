@@ -310,7 +310,7 @@ export const Viewport: React.FC = () => {
                 </div>
                 <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
                   <div
-                    className="h-full rounded-full bg-[#0A84FF] transition-all duration-300"
+                    className="h-full rounded-full bg-[#FB9F3A] transition-all duration-300"
                     style={{ width: `${Math.max(5, percent)}%` }}
                   />
                 </div>

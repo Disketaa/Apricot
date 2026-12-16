@@ -86,11 +86,11 @@
 }
 
 .screen-transition--entering {
-  animation: screen-enter 180ms ease-out both;
+  animation: screen-enter 80ms ease-out both;
 }
 
 .screen-transition--leaving {
-  animation: screen-leave 160ms ease-in both;
+  animation: screen-leave 60ms ease-in both;
   pointer-events: none;
 }
 
@@ -185,8 +185,13 @@
 }
 
 @keyframes meitu-recording-pulse {
-  0%, 100% { opacity: 0.35; }
-  50% { opacity: 1; }
+  0%,
+  100% {
+    opacity: 0.35;
+  }
+  50% {
+    opacity: 1;
+  }
 }
 
 @media (prefers-reduced-motion: reduce) {
@@ -320,16 +325,82 @@
     animation: none;
   }
 }
-.macro-timeline { flex: none; min-width: 0; height: 124px; overflow: hidden; border-top: 1px solid #ffffff14; }
-.macro-timeline--disabled { opacity: 0.45; }
-.macro-timeline__scroll { height: 100%; overflow-x: auto; overflow-y: hidden; touch-action: pan-x; cursor: crosshair; }
-.macro-timeline__content { position: relative; height: 100%; }
-.macro-timeline__segment { position: absolute; top: 0; height: 100%; border-left: 1px solid #ffffff12; }
-.macro-timeline__tick { position: absolute; top: 0; height: 24px; padding-left: 4px; border-left: 1px solid #ffffff30; color: #ffffff80; font-size: 10px; font-variant-numeric: tabular-nums; }
-.macro-timeline__action { position: absolute; top: 44px; height: 16px; min-width: 1px; }
-.macro-timeline__diamond, .macro-timeline__frame { position: absolute; width: 8px; height: 8px; transform: translate(-50%, -50%) rotate(45deg); border-radius: 1px; }
-.macro-timeline__diamond { left: 0; top: 50%; background: #0a84ff; }
-.macro-timeline__diamond--end { left: 100%; }
-.macro-timeline__swipe-line { position: absolute; top: 7px; left: 0; width: 100%; height: 2px; background: #0a84ff; }
-.macro-timeline__frame { top: 80px; background: #ffffffaa; }
-.macro-timeline__playhead { position: absolute; top: 0; bottom: 0; width: 2px; background: #f66; pointer-events: none; }
+.macro-timeline {
+  flex: none;
+  min-width: 0;
+  height: 124px;
+  overflow: hidden;
+  border-top: 1px solid #ffffff14;
+}
+.macro-timeline--disabled {
+  opacity: 0.45;
+}
+.macro-timeline__scroll {
+  height: 100%;
+  overflow-x: auto;
+  overflow-y: hidden;
+  touch-action: pan-x;
+  cursor: crosshair;
+}
+.macro-timeline__content {
+  position: relative;
+  height: 100%;
+}
+.macro-timeline__segment {
+  position: absolute;
+  top: 0;
+  height: 100%;
+  border-left: 1px solid #ffffff12;
+}
+.macro-timeline__tick {
+  position: absolute;
+  top: 0;
+  height: 24px;
+  padding-left: 4px;
+  border-left: 1px solid #ffffff30;
+  color: #ffffff80;
+  font-size: 10px;
+  font-variant-numeric: tabular-nums;
+}
+.macro-timeline__action {
+  position: absolute;
+  top: 44px;
+  height: 16px;
+  min-width: 1px;
+}
+.macro-timeline__diamond,
+.macro-timeline__frame {
+  position: absolute;
+  width: 8px;
+  height: 8px;
+  transform: translate(-50%, -50%) rotate(45deg);
+  border-radius: 1px;
+}
+.macro-timeline__diamond {
+  left: 0;
+  top: 50%;
+  background: #fb9f3a;
+}
+.macro-timeline__diamond--end {
+  left: 100%;
+}
+.macro-timeline__swipe-line {
+  position: absolute;
+  top: 7px;
+  left: 0;
+  width: 100%;
+  height: 2px;
+  background: #fb9f3a;
+}
+.macro-timeline__frame {
+  top: 80px;
+  background: #ffffffaa;
+}
+.macro-timeline__playhead {
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  width: 2px;
+  background: #f66;
+  pointer-events: none;
+}

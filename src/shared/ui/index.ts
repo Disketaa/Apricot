@@ -1,9 +1,12 @@
 export { StudioButton } from "./StudioButton";
 export { StudioConfirmDialog } from "./StudioConfirmDialog";
+export { StudioGalleryItem } from "./StudioGalleryItem";
+export { StudioGalleryPage } from "./StudioGalleryPage";
 export { StudioIconButton } from "./StudioIconButton";
 export { StudioImageSurface } from "./StudioImageSurface";
 export { StudioKnob } from "./StudioKnob";
 export { StudioLoadingGradient } from "./StudioLoadingGradient";
+export { StudioScreenTransition } from "./StudioScreenTransition";
 export { StudioSection } from "./StudioSection";
 export { type SegmentedOption, StudioSegmentedControl } from "./StudioSegmentedControl";
 export { StudioSlider } from "./StudioSlider";

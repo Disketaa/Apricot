@@ -6,6 +6,9 @@ export const waitForMeituPreview = (): Promise<void> => pending;
 /** Serialize captures without reusing an earlier result. */
 export const captureMeituPreview = (): ReturnType<typeof getMeituPreview> => {
   const result = pending.then(() => getMeituPreview());
-  pending = result.then(() => undefined, () => undefined);
+  pending = result.then(
+    () => undefined,
+    () => undefined
+  );
   return result;
 };

@@ -25,7 +25,7 @@ export const StudioSortableRow: React.FC<Props> = ({
     }}
     className={`flex cursor-pointer items-center rounded-lg ${
       flush ? "" : "ui-hover gap-1 p-1"
-    } ${selected ? "bg-[#0A84FF] text-white" : flush ? "bg-transparent" : "bg-white/[0.03]"}`}
+    } ${selected ? "bg-[#FB9F3A] text-white" : flush ? "bg-transparent" : "bg-white/[0.03]"}`}
   >
     <button
       type="button"

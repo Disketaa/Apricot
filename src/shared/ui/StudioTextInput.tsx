@@ -65,7 +65,7 @@ export const StudioTextInput: React.FC<{
       className={
         plain
           ? "block w-full bg-transparent text-sm font-medium text-white caret-transparent outline-none"
-          : "h-8 w-full rounded-lg bg-[#111113] px-3 text-sm text-white outline-none ring-1 ring-white/15 focus:ring-[#0A84FF]"
+          : "h-8 w-full rounded-lg bg-[#111113] px-3 text-sm text-white outline-none ring-1 ring-white/15 focus:ring-[#FB9F3A]"
       }
     />
   );
@@ -84,7 +84,7 @@ export const StudioTextInput: React.FC<{
         <span
           ref={caretRef}
           aria-hidden
-          className="studio-caret pointer-events-none absolute inset-y-0 left-0 w-px bg-[#0A84FF]"
+          className="studio-caret pointer-events-none absolute inset-y-0 left-0 w-px bg-[#FB9F3A]"
         />
       )}
     </span>

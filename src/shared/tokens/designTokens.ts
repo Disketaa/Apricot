@@ -5,7 +5,7 @@ export const DESIGN_TOKENS = {
     control: "#2C2C2E",
     controlHover: "#3A3A3C",
     divider: "rgba(255, 255, 255, 0.08)",
-    accent: "#0A84FF",
+    accent: "#FB9F3A",
     textPrimary: "#FFFFFF",
     textSecondary: "rgba(255, 255, 255, 0.60)",
     textMuted: "rgba(255, 255, 255, 0.36)",

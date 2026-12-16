@@ -155,7 +155,7 @@ export const StudioImageSurface: React.FC<{
               y1={imageRect.top + point.y * imageRect.height}
               x2={imageRect.left + point.x2 * imageRect.width}
               y2={imageRect.top + point.y2 * imageRect.height}
-              stroke={highlighted ? "#FFFFFF" : "#0A84FF"}
+              stroke={highlighted ? "#FFFFFF" : "#FB9F3A"}
               strokeWidth={highlighted ? 3 : 2}
               strokeLinecap="round"
               vectorEffect="non-scaling-stroke"
@@ -175,8 +175,8 @@ export const StudioImageSurface: React.FC<{
               }}
               className={`pointer-events-none absolute flex h-5 w-5 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full text-[10px] ring-1 tabular-nums ${
                 highlighted
-                  ? "z-10 bg-white text-[#0A84FF] ring-2 ring-[#0A84FF] shadow-lg"
-                  : "bg-[#0A84FF] text-white ring-white"
+                  ? "z-10 bg-white text-[#FB9F3A] ring-2 ring-[#FB9F3A] shadow-lg"
+                  : "bg-[#FB9F3A] text-white ring-white"
               } ${point.disabled ? "opacity-40" : ""}`}
             >
               {index + 1}
@@ -188,7 +188,7 @@ export const StudioImageSurface: React.FC<{
                   top: `${imageRect.top + point.y2 * imageRect.height}%`,
                 }}
                 className={`pointer-events-none absolute h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full ring-1 ring-white ${
-                  highlighted ? "bg-white" : "bg-[#0A84FF]"
+                  highlighted ? "bg-white" : "bg-[#FB9F3A]"
                 } ${point.disabled ? "opacity-40" : ""}`}
               />
             )}

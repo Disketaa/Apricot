@@ -12,9 +12,12 @@ export const projectMacroTimeline = (actions: MacroAction[], frames: MacroFrameM
     positions.set(action.id, elapsed);
     return { ...action, timelineMs: position };
   });
-  const projectedFrames = frames.flatMap((frame) => {
-    const position = frame.kind === "initial" ? 0 : frame.actionId ? positions.get(frame.actionId) : undefined;
-    return position === undefined ? [] : [{ ...frame, timelineMs: position }];
-  }).sort((a, b) => a.timelineMs - b.timelineMs || a.capturedAt - b.capturedAt);
+  const projectedFrames = frames
+    .flatMap((frame) => {
+      const position =
+        frame.kind === "initial" ? 0 : frame.actionId ? positions.get(frame.actionId) : undefined;
+      return position === undefined ? [] : [{ ...frame, timelineMs: position }];
+    })
+    .sort((a, b) => a.timelineMs - b.timelineMs || a.capturedAt - b.capturedAt);
   return { actions: projectedActions, frames: projectedFrames };
 };
