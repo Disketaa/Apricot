@@ -1,17 +1,33 @@
 import { MACRO_ICONS, resolveMacroAppearance } from "@features/macro-appearance/macroAppearance";
 import { loadMacros } from "@features/meitu/macroModel";
-import { STUDIO_ACCENTS } from "@shared/tokens/studioAccent";
-import { StudioButton, StudioIconButton, StudioSection } from "@shared/ui";
-import { X } from "lucide-react";
-import { useState } from "react";
+import { studioAccentStyle } from "@shared/tokens/studioAccent";
+import { StudioButton, StudioSection } from "@shared/ui";
+import { useLayoutEffect, useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
 
 import { EMPTY_MACRO_CHAIN, instantiateMacro, projectMacroModule } from "./projectMacroModel";
 
+function ScenarioPosition({ position }: { position?: number }) {
+  const previous = useRef(position);
+  useLayoutEffect(() => {
+    if (position !== undefined) previous.current = position;
+  }, [position]);
+
+  return (
+    <span
+      aria-hidden
+      className={`pointer-events-none absolute top-2 right-2 grid h-5 min-w-5 place-items-center rounded-full bg-[color-mix(in_srgb,var(--studio-accent)_20%,#1C1C1E)] px-1 text-[11px] leading-none font-semibold text-[var(--studio-accent)] tabular-nums ring-1 ring-[color-mix(in_srgb,var(--studio-accent)_38%,transparent)] ring-inset transition-[opacity,scale,background-color] duration-200 ease-out motion-reduce:transition-none ${
+        position === undefined ? "scale-90 opacity-0" : "scale-100 opacity-100"
+      }`}
+    >
+      {position ?? previous.current}
+    </span>
+  );
+}
+
 export function ProjectMacroPanel() {
-  const [macros] = useState(loadMacros);
-  const macrosById = new Map(macros.map((macro) => [macro.id, macro]));
+  const [scenarios] = useState(loadMacros);
   const activePhotoId = useEditorStore((state) => state.activePhotoId);
   const selectedIds = useEditorStore((state) => state.selectedPhotoIds);
   const chain = useEditorStore(
@@ -21,85 +37,72 @@ export function ProjectMacroPanel() {
   const assignChain = useEditorStore((state) => state.assignMacroChain);
   const canAssign = chain.length > 0 && selectedIds.some((id) => id !== activePhotoId);
 
+  const tiles = new Map(scenarios.map((scenario) => [scenario.id, scenario]));
+  const positions = new Map<string, number>();
+  for (const entry of chain) {
+    const id = entry.sourceMacroId;
+    if (!positions.has(id)) positions.set(id, positions.size + 1);
+    if (!tiles.has(id)) tiles.set(id, entry);
+  }
+
   return (
-    <StudioSection title={projectMacroModule.name}>
-      <div className="text-xs text-white/60 tabular-nums" aria-live="polite">
-        Выделено фото: {selectedIds.length}
-      </div>
-      {macros.length > 0 ? (
+    <StudioSection
+      title={projectMacroModule.name}
+      headerMeta={
+        <span
+          className="shrink-0 text-xs font-medium tracking-normal text-white/55 tabular-nums"
+          aria-live="polite"
+        >
+          Выделено фото: {selectedIds.length}
+        </span>
+      }
+    >
+      {tiles.size > 0 ? (
         <div className="grid grid-cols-2 gap-2">
-          {macros.map((macro) => {
-            const appearance = resolveMacroAppearance(macro.appearance);
+          {Array.from(tiles, ([id, scenario]) => {
+            const appearance = resolveMacroAppearance(scenario.appearance);
+            const position = positions.get(id);
             return (
-              <StudioButton
-                key={macro.id}
-                label={macro.name}
-                icon={MACRO_ICONS[appearance.icon].icon}
-                accent={appearance.color}
-                variant="secondary"
-                tile
-                disabled={!activePhotoId}
-                onClick={() => {
-                  if (activePhotoId)
-                    updateChain(activePhotoId, (current) => [...current, instantiateMacro(macro)]);
-                }}
-              />
+              <div
+                key={id}
+                className="relative min-w-0"
+                style={studioAccentStyle(appearance.color)}
+              >
+                <StudioButton
+                  label={scenario.name}
+                  description={position === undefined ? undefined : `Позиция ${position}`}
+                  pressed={position !== undefined}
+                  active={position !== undefined}
+                  icon={MACRO_ICONS[appearance.icon].icon}
+                  accent={appearance.color}
+                  variant="secondary"
+                  tile
+                  disabled={!activePhotoId}
+                  onClick={() => {
+                    if (!activePhotoId) return;
+                    updateChain(activePhotoId, (current) =>
+                      current.some((entry) => entry.sourceMacroId === id)
+                        ? current.filter((entry) => entry.sourceMacroId !== id)
+                        : [...current, instantiateMacro(scenario, id)]
+                    );
+                  }}
+                />
+                <ScenarioPosition position={position} />
+              </div>
             );
           })}
         </div>
       ) : (
-        <p className="text-xs text-white/60">Сохраните макрос во вкладке «Сценарии».</p>
+        <p className="text-xs text-white/60">Создайте сценарий во вкладке «Сценарии».</p>
       )}
-      {macros.length > 0 && !activePhotoId && (
-        <p className="text-xs text-white/60">Добавьте фото, чтобы задать очередь.</p>
+      {tiles.size > 0 && !activePhotoId && (
+        <p className="text-xs text-white/60">Добавьте фото, чтобы выбрать сценарии.</p>
       )}
-      {activePhotoId && chain.length > 0 && (
-        <section aria-label="Очередь макросов" className="grid gap-1">
-          <h3 className="text-xs font-medium text-white/80">Очередь</h3>
-          <ol className="grid gap-1">
-            {chain.map((macro, index) => {
-              const source = macrosById.get(macro.sourceMacroId);
-              const appearance = resolveMacroAppearance((source ?? macro).appearance);
-              const Icon = MACRO_ICONS[appearance.icon].icon;
-              return (
-                <li
-                  key={macro.id}
-                  className="flex min-w-0 items-center gap-2 rounded-lg bg-white/[0.03] pl-2"
-                >
-                  <span aria-hidden className="text-xs text-white/50 tabular-nums">
-                    {index + 1}
-                  </span>
-                  <Icon
-                    aria-hidden
-                    size={16}
-                    strokeWidth={1.5}
-                    className="shrink-0"
-                    color={STUDIO_ACCENTS[appearance.color]}
-                  />
-                  <span className="min-w-0 flex-1 truncate text-xs" title={macro.name}>
-                    {macro.name}
-                  </span>
-                  <StudioIconButton
-                    icon={X}
-                    label={`Убрать «${macro.name}» из очереди, позиция ${index + 1}`}
-                    variant="ghost"
-                    onClick={() =>
-                      updateChain(activePhotoId, (current) =>
-                        current.filter((entry) => entry.id !== macro.id)
-                      )
-                    }
-                  />
-                </li>
-              );
-            })}
-          </ol>
-          {canAssign && (
-            <StudioButton
-              label="Назначить выделенным фото"
-              onClick={() => assignChain(activePhotoId)}
-            />
-          )}
-        </section>
+      {activePhotoId && canAssign && (
+        <StudioButton
+          label="Назначить выделенным фото"
+          onClick={() => assignChain(activePhotoId)}
+        />
       )}
     </StudioSection>
   );

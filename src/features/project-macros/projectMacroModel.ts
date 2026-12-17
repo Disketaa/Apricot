@@ -13,7 +13,7 @@ export const EMPTY_MACRO_CHAIN: ProjectMacroChain = [];
 
 export const projectMacroModule = {
   id: "project-macros",
-  name: "Макросы",
+  name: "Сценарии",
   iconName: "Layers",
   controls: [],
   defaultValues: {},
@@ -61,7 +61,12 @@ export function loadMacroRecipes(projectId: string, photoIds: string[]) {
   for (const id of photoIds) {
     const chain = (chains as Record<string, unknown>)[id];
     if (Array.isArray(chain) && chain.every(isStoredProjectMacro)) {
-      const entries = chain.flatMap(({ enabled, ...macro }) => (enabled === false ? [] : [macro]));
+      const selected = new Set<string>();
+      const entries = chain.flatMap(({ enabled, ...scenario }) => {
+        if (enabled === false || selected.has(scenario.sourceMacroId)) return [];
+        selected.add(scenario.sourceMacroId);
+        return [scenario];
+      });
       recipes[id] = withMacroChain(id, undefined, entries);
     }
   }

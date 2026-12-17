@@ -8,6 +8,7 @@ import {
   StudioGalleryPage,
   StudioScreenTransition,
 } from "@shared/ui";
+import { convertFileSrc } from "@tauri-apps/api/core";
 import { ArrowLeft, Clock, FolderOpen, MousePointerClick } from "lucide-react";
 import React, { useEffect, useState } from "react";
 
@@ -152,6 +153,11 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
                 <StudioGalleryItem
                   key={project.id}
                   label={project.name}
+                  backgroundSrc={
+                    project.photos[0]?.thumbnailPath
+                      ? convertFileSrc(project.photos[0].thumbnailPath)
+                      : undefined
+                  }
                   meta={
                     <>
                       <span className="truncate">{`${project.photos.length} фото`}</span>

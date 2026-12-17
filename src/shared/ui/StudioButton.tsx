@@ -4,11 +4,13 @@ import React from "react";
 
 interface StudioButtonProps {
   label: string;
+  description?: string;
   icon?: LucideIcon;
   accent?: StudioAccent;
   tile?: boolean;
   fullHeight?: boolean;
   active?: boolean;
+  pressed?: boolean;
   alignLeft?: boolean;
   variant?: "primary" | "secondary" | "destructive";
   disabled?: boolean;
@@ -17,11 +19,13 @@ interface StudioButtonProps {
 
 export const StudioButton: React.FC<StudioButtonProps> = ({
   label,
+  description,
   icon: Icon,
   accent,
   tile = false,
   fullHeight = false,
   active = false,
+  pressed,
   alignLeft = false,
   variant = "primary",
   disabled = false,
@@ -46,13 +50,17 @@ export const StudioButton: React.FC<StudioButtonProps> = ({
     : `w-full gap-2 px-3 text-[12px] ${fullHeight ? "h-full" : "h-8"}`;
   const accentClass =
     accent && (tile || variant === "secondary")
-      ? "bg-[color-mix(in_srgb,var(--studio-accent)_9%,#2C2C2E)] enabled:hover:bg-[color-mix(in_srgb,var(--studio-accent)_18%,#2C2C2E)] ring-[color-mix(in_srgb,var(--studio-accent)_28%,transparent)] disabled:opacity-50"
+      ? active
+        ? "bg-[color-mix(in_srgb,var(--studio-accent)_16%,#2C2C2E)] enabled:hover:bg-[color-mix(in_srgb,var(--studio-accent)_22%,#2C2C2E)] ring-[color-mix(in_srgb,var(--studio-accent)_55%,transparent)] disabled:opacity-50"
+        : "bg-[color-mix(in_srgb,var(--studio-accent)_9%,#2C2C2E)] enabled:hover:bg-[color-mix(in_srgb,var(--studio-accent)_18%,#2C2C2E)] ring-[color-mix(in_srgb,var(--studio-accent)_28%,transparent)] disabled:opacity-50"
       : "";
 
   return (
     <button
       type="button"
       disabled={disabled}
+      aria-description={description}
+      aria-pressed={pressed}
       style={accent ? studioAccentStyle(accent) : undefined}
       title={tile ? label : undefined}
       onClick={onClick}

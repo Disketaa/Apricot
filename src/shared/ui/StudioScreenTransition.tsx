@@ -1,48 +1,49 @@
-import React, { useEffect, useRef, useState } from "react";
+import React, { useLayoutEffect, useRef, useState } from "react";
 
-// Keep in sync with the `screen-leave` animation duration in index.css.
-const LEAVE_MS = 60;
+// Keep in sync with the exit fade in index.css.
+const FADE_OUT_MS = 120;
 
-/**
- * Shared animated switch between screens (tabs, list/detail views).
- * Plays the leave animation on the current content, then swaps to the
- * content for the new `screenKey` and plays the enter animation.
- */
 export const StudioScreenTransition: React.FC<{
   screenKey: string;
   className?: string;
   children: React.ReactNode;
 }> = ({ screenKey, className, children }) => {
-  const [shown, setShown] = useState({ key: screenKey, node: children });
-  const [leaving, setLeaving] = useState(false);
-  const timer = useRef<ReturnType<typeof setTimeout> | null>(null);
-  const latest = useRef({ key: screenKey, node: children });
-  latest.current = { key: screenKey, node: children };
-  useEffect(
-    () => () => {
-      if (timer.current !== null) clearTimeout(timer.current);
-    },
-    []
-  );
-  useEffect(() => {
-    if (screenKey === shown.key || timer.current !== null) return;
-    setLeaving(true);
-    const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
-    timer.current = setTimeout(
-      () => {
-        timer.current = null;
-        setShown({ key: latest.current.key, node: latest.current.node });
-        setLeaving(false);
-      },
-      reducedMotion ? 0 : LEAVE_MS
-    );
-  }, [screenKey, shown.key]);
+  const [shown, setShown] = useState({ key: screenKey, animateEntry: false });
+  const leaving = screenKey !== shown.key;
+  const visibleScreen = useRef({ className, children });
+  const pendingKey = useRef(screenKey);
+
+  useLayoutEffect(() => {
+    pendingKey.current = screenKey;
+    // Keep the latest committed content mounted while its exit fade runs.
+    if (!leaving) visibleScreen.current = { className, children };
+  }, [screenKey, className, children, leaving]);
+
+  useLayoutEffect(() => {
+    if (!leaving) return;
+    const showPendingScreen = () => setShown({ key: pendingKey.current, animateEntry: true });
+    if (window.matchMedia("(prefers-reduced-motion: reduce)").matches) {
+      showPendingScreen();
+      return;
+    }
+    const timer = setTimeout(showPendingScreen, FADE_OUT_MS);
+    return () => clearTimeout(timer);
+  }, [leaving]);
+
+  const screen = leaving ? visibleScreen.current : { className, children };
+  const phaseClass = leaving
+    ? "screen-transition--leaving"
+    : shown.animateEntry
+      ? "screen-transition--entering"
+      : "";
+
   return (
     <div
       key={shown.key}
-      className={`screen-transition ${leaving ? "screen-transition--leaving" : "screen-transition--entering"} ${className ?? ""}`}
+      inert={leaving}
+      className={`screen-transition ${phaseClass} ${screen.className ?? ""}`}
     >
-      {leaving ? shown.node : children}
+      {screen.children}
     </div>
   );
 };

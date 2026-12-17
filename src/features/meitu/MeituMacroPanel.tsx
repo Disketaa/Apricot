@@ -393,7 +393,7 @@ export const MeituMacroPanel: React.FC = () => {
         `Ожидалась геометрия окна ${MEITU_EDITOR_WIDTH}×${MEITU_EDITOR_HEIGHT}, получено ${p.width}×${p.height}. Дождитесь калибровки Meitu.`
       );
     if (macro.steps.length && (macro.width !== p.width || macro.height !== p.height))
-      throw new Error("Размер окна изменился. Очистите макрос и запишите заново.");
+      throw new Error("Размер окна изменился. Очистите сценарий и запишите заново.");
     return p;
   };
   const sessionTime = (scenarioId: string) => {
@@ -583,7 +583,7 @@ export const MeituMacroPanel: React.FC = () => {
     setBusy(true);
     setError("");
     try {
-      console.log("[Apricot][scenario] запуск макроса:", steps.length, "шагов");
+      console.log("[Apricot][scenario] запуск сценария:", steps.length, "шагов");
       if (!cancelReplay.current) {
         await waitPreviewSettled(liveCapture.canvas.current);
         console.info("[Apricot][scenario] загрузчик скрыт:", Date.now());
@@ -619,7 +619,7 @@ export const MeituMacroPanel: React.FC = () => {
         if (index === 0) console.info("[Apricot][scenario] первое действие выполнено:", Date.now());
       }
     } catch (e) {
-      console.error("[Apricot][scenario] макрос не выполнился:", e);
+      console.error("[Apricot][scenario] сценарий не выполнился:", e);
       setError(String(e));
     } finally {
       setReplayStepId(null);

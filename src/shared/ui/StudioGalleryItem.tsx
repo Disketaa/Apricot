@@ -9,6 +9,7 @@ interface StudioGalleryItemProps {
   label: string;
   meta?: React.ReactNode;
   icon: LucideIcon;
+  backgroundSrc?: string;
   accent?: StudioAccent;
   disabled?: boolean;
   onDelete?: () => void;
@@ -19,6 +20,7 @@ export const StudioGalleryItem: React.FC<StudioGalleryItemProps> = ({
   label,
   meta,
   icon: Icon,
+  backgroundSrc,
   accent,
   disabled = false,
   onDelete,
@@ -27,12 +29,29 @@ export const StudioGalleryItem: React.FC<StudioGalleryItemProps> = ({
   return (
     <div
       style={accent ? studioAccentStyle(accent) : undefined}
-      className={`flex min-w-0 flex-col gap-4 rounded-xl border p-4 transition-colors duration-200 motion-reduce:transition-none ${
+      className={`relative isolate flex min-w-0 flex-col gap-4 overflow-hidden rounded-xl border p-4 transition-colors duration-200 motion-reduce:transition-none ${
         accent
           ? "border-[color-mix(in_srgb,var(--studio-accent)_17%,transparent)] bg-[color-mix(in_srgb,var(--studio-accent)_7%,#1C1C1E)]"
           : "border-white/[0.08] bg-[#1C1C1E]"
       }`}
     >
+      {backgroundSrc && (
+        <div aria-hidden className="pointer-events-none absolute inset-0 -z-10">
+          <img
+            key={backgroundSrc}
+            src={backgroundSrc}
+            alt=""
+            loading="lazy"
+            decoding="async"
+            draggable={false}
+            className="absolute inset-0 h-full w-full object-cover opacity-35 saturate-75"
+            onError={(event) => {
+              event.currentTarget.hidden = true;
+            }}
+          />
+          <div className="absolute inset-0 bg-linear-to-r from-[#1C1C1E] via-[#1C1C1E]/55 to-[#1C1C1E]/15" />
+        </div>
+      )}
       <div className="flex items-center gap-3">
         <span
           className={`flex h-10 w-10 shrink-0 items-center justify-center rounded-lg transition-colors duration-200 motion-reduce:transition-none ${

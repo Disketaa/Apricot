@@ -71,7 +71,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
     try {
       saveMacroRecipes(projectId, recipes);
     } catch (error) {
-      get().addLog(`Не удалось сохранить цепочку макросов: ${String(error)}`);
+      get().addLog(`Не удалось сохранить сценарии проекта: ${String(error)}`);
     }
   };
 
@@ -88,7 +88,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
             photos.map((photo) => photo.id)
           );
         } catch (error) {
-          get().addLog(`Не удалось загрузить цепочки макросов: ${String(error)}`);
+          get().addLog(`Не удалось загрузить сценарии проекта: ${String(error)}`);
         }
       }
       set({
