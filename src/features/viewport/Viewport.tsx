@@ -1,11 +1,12 @@
 import { uploadPhoto } from "@features/projects/uploadPhoto";
 import type { ViewMode } from "@shared/types";
 import { StudioButton, StudioLoadingGradient } from "@shared/ui";
-import { convertFileSrc } from "@tauri-apps/api/core";
-import { FolderOpen } from "lucide-react";
-import React, { useEffect, useRef, useState } from "react";
+import { Plus } from "lucide-react";
+import React, { useEffect, useLayoutEffect, useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
+
+import { ViewportPhoto } from "./ViewportPhoto";
 
 const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 5;
@@ -25,6 +26,7 @@ export const Viewport: React.FC = () => {
   const dragStartRef = useRef<{ x: number; y: number; originX: number; originY: number } | null>(
     null
   );
+  const viewportRef = useRef<HTMLElement>(null);
   const splitContainerRef = useRef<HTMLDivElement>(null);
   const peekReturnModeRef = useRef<ViewMode | null>(null);
 
@@ -40,7 +42,7 @@ export const Viewport: React.FC = () => {
 
   const activePhoto = photos.find((p) => p.id === activePhotoId) ?? null;
 
-  useEffect(() => {
+  useLayoutEffect(() => {
     setView({ scale: 1, x: 0, y: 0 });
   }, [activePhotoId]);
   const isActivePhotoProcessing = isProcessing && processingPhotoId === activePhoto?.id;
@@ -86,11 +88,6 @@ export const Viewport: React.FC = () => {
       clearInterval(tickEta);
     };
   }, [isActivePhotoProcessing, processingPhotoId]);
-
-  const beforeSrc = activePhoto ? convertFileSrc(activePhoto.path) : "";
-  const afterSrc = activePhoto?.processedPath
-    ? convertFileSrc(activePhoto.processedPath)
-    : beforeSrc;
 
   const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!activePhoto || isActivePhotoLocked) return;
@@ -159,9 +156,10 @@ export const Viewport: React.FC = () => {
   };
 
   const handlePointerUp = (e: React.PointerEvent<HTMLDivElement>) => {
-    if (e.buttons === 0 && e.currentTarget.hasPointerCapture(e.pointerId)) {
+    if (e.buttons !== 0) return;
+    if (isSplitting) setIsSplitting(false);
+    if (e.currentTarget.hasPointerCapture(e.pointerId))
       e.currentTarget.releasePointerCapture(e.pointerId);
-    }
   };
 
   const handlePointerCancel = () => {
@@ -200,6 +198,8 @@ export const Viewport: React.FC = () => {
 
   return (
     <main
+      ref={viewportRef}
+      data-photo-viewport
       onContextMenu={(e) => e.preventDefault()}
       onMouseDown={handleMouseDown}
       onMouseUp={handleMouseUp}
@@ -220,15 +220,14 @@ export const Viewport: React.FC = () => {
           onPointerDown={(e) => e.stopPropagation()}
         >
           <StudioButton
-            icon={FolderOpen}
-            label="Загрузить фото"
+            icon={Plus}
+            label="Добавить фото"
             disabled={isUpdatingPhotos || isProcessing}
             onClick={uploadPhoto}
           />
         </div>
       ) : (
         <div
-          key={activePhoto.id}
           ref={splitContainerRef}
           style={{
             transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})`,
@@ -241,61 +240,17 @@ export const Viewport: React.FC = () => {
               isActivePhotoLocked ? "animate-blur-breathe" : "blur-0 brightness-100"
             }`}
           >
-            {viewMode === "split" && activePhoto.processedPath ? (
-              <div className="relative flex items-center justify-center">
-                <img
-                  src={afterSrc}
-                  alt="После"
-                  decoding="sync"
-                  draggable={false}
-                  className="max-h-[calc(100vh-172px)] max-w-[calc(100vw-360px)] object-contain"
-                />
-                <img
-                  src={beforeSrc}
-                  alt="До"
-                  decoding="sync"
-                  draggable={false}
-                  style={{ clipPath: `inset(0 ${100 - splitPercent}% 0 0)` }}
-                  className="pointer-events-none absolute inset-0 h-full w-full object-contain"
-                />
-                <div
-                  onMouseDown={(e) => e.stopPropagation()}
-                  onPointerDown={(e) => {
-                    e.stopPropagation();
-                    setIsSplitting(true);
-                  }}
-                  style={{ left: `${splitPercent}%` }}
-                  className="absolute inset-y-0 z-10 w-0.5 -translate-x-1/2 cursor-ew-resize bg-white/90"
-                >
-                  <div className="absolute top-1/2 left-1/2 flex h-7 w-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-white/25 bg-[#1C1C1E]/90 text-[10px] font-semibold text-white backdrop-blur-md">
-                    ⇄
-                  </div>
-                </div>
-              </div>
-            ) : (
-              <div className="relative flex items-center justify-center">
-                <img
-                  src={afterSrc}
-                  alt="После"
-                  decoding="sync"
-                  draggable={false}
-                  className={`max-h-[calc(100vh-172px)] max-w-[calc(100vw-360px)] object-contain ${
-                    viewMode === "before" && activePhoto.processedPath ? "opacity-0" : "opacity-100"
-                  }`}
-                />
-                {activePhoto.processedPath && (
-                  <img
-                    src={beforeSrc}
-                    alt="До"
-                    decoding="sync"
-                    draggable={false}
-                    className={`pointer-events-none absolute inset-0 h-full w-full object-contain ${
-                      viewMode === "before" ? "opacity-100" : "opacity-0"
-                    }`}
-                  />
-                )}
-              </div>
-            )}
+            <ViewportPhoto
+              photo={activePhoto}
+              viewMode={viewMode}
+              splitPercent={splitPercent}
+              onSplitStart={(event) => {
+                if (event.button !== 0 || isActivePhotoLocked) return;
+                event.stopPropagation();
+                viewportRef.current?.setPointerCapture(event.pointerId);
+                setIsSplitting(true);
+              }}
+            />
           </div>
 
           {isActivePhotoProcessing ? (

@@ -1,12 +1,18 @@
 import { Filmstrip } from "@features/filmstrip/Filmstrip";
+import { PhotoSelectionSurface } from "@features/filmstrip/PhotoSelectionSurface";
 import { Inspector } from "@features/inspector/Inspector";
 import { ProjectPicker } from "@features/projects/ProjectPicker";
 import { uploadPhoto } from "@features/projects/uploadPhoto";
 import { Viewport } from "@features/viewport/Viewport";
 import { onMeituProgress } from "@shared/lib/tauri";
 import type { ViewMode } from "@shared/types";
-import { type SegmentedOption, StudioIconButton, StudioSegmentedControl } from "@shared/ui";
-import { FolderOpen, Folders, Sparkles, X } from "lucide-react";
+import {
+  type SegmentedOption,
+  StudioButton,
+  StudioIconButton,
+  StudioSegmentedControl,
+} from "@shared/ui";
+import { Plus, Sparkles } from "lucide-react";
 import React, { useEffect, useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
@@ -22,19 +28,13 @@ export const AppShell: React.FC = () => {
   const [isLeavingScreen, setIsLeavingScreen] = useState(false);
   const transitionTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const transitionPending = useRef(false);
-  const setProject = useEditorStore((state) => state.setProject);
-
-  const navigateTo = (projects: boolean, closeProject = false) => {
+  const navigateTo = (projects: boolean) => {
     if (transitionPending.current) return;
     transitionPending.current = true;
     setIsLeavingScreen(true);
     const reducedMotion = window.matchMedia("(prefers-reduced-motion: reduce)").matches;
     transitionTimer.current = setTimeout(
       () => {
-        if (closeProject) {
-          setProject(null);
-          localStorage.removeItem("photoes:lastProject");
-        }
         setShowProjects(projects);
         setIsLeavingScreen(false);
         transitionPending.current = false;
@@ -63,10 +63,12 @@ export const AppShell: React.FC = () => {
   const selectPrevPhoto = useEditorStore((state) => state.selectPrevPhoto);
   const addLog = useEditorStore((state) => state.addLog);
   const setProgress = useEditorStore((state) => state.setProgress);
+  const inProjectPicker = showProjects || !project;
+  const toolbarDisabled = isProcessing || isUpdatingPhotos || isLeavingScreen;
 
   useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (showProjects || e.ctrlKey || e.metaKey || e.altKey) return;
+      if (inProjectPicker || e.ctrlKey || e.metaKey || e.altKey) return;
       const target = e.target as HTMLElement | null;
       if (
         target &&
@@ -89,7 +91,7 @@ export const AppShell: React.FC = () => {
 
     window.addEventListener("keydown", handleKeyDown);
     return () => window.removeEventListener("keydown", handleKeyDown);
-  }, [selectNextPhoto, selectPrevPhoto, showProjects]);
+  }, [inProjectPicker, selectNextPhoto, selectPrevPhoto]);
 
   useEffect(() => {
     const unlistenPromise = onMeituProgress((progress) => {
@@ -102,10 +104,7 @@ export const AppShell: React.FC = () => {
   }, [addLog, setProgress]);
 
   const activeIndex = photos.findIndex((p) => p.id === activePhotoId);
-  const counterText =
-    photos.length > 0 && activeIndex >= 0 ? `${activeIndex + 1} / ${photos.length}` : "0 / 0";
-
-  if (showProjects)
+  if (inProjectPicker)
     return (
       <div
         key="projects"
@@ -116,7 +115,7 @@ export const AppShell: React.FC = () => {
     );
 
   return (
-    <div
+    <PhotoSelectionSurface
       key="editor"
       className={`screen-transition relative flex h-screen w-screen flex-col overflow-hidden bg-[#111113] text-white select-none ${isLeavingScreen ? "screen-transition--leaving" : "screen-transition--entering"}`}
     >
@@ -127,25 +126,18 @@ export const AppShell: React.FC = () => {
 
       {/* Top Toolbar (44px) */}
       <header className="relative z-10 grid h-11 w-full shrink-0 grid-cols-[minmax(0,1fr)_auto_minmax(0,1fr)] items-center gap-4 border-b border-white/[0.12] bg-[#1C1C1E]/45 px-3 backdrop-blur-2xl backdrop-saturate-180">
-        <div className="flex min-w-0 items-center gap-2">
-          <StudioIconButton
-            icon={Folders}
-            label="Проекты"
-            disabled={isProcessing || isUpdatingPhotos || isLeavingScreen}
-            onClick={() => navigateTo(true)}
-          />
-          <span
-            className="min-w-0 max-w-48 truncate px-1 text-xs text-white/70"
-            title={project?.name}
-          >
-            {project?.name ?? "Проект не выбран"}
+        <div className="flex min-w-0 items-center gap-3">
+          <div className="shrink-0">
+            <StudioButton
+              label="Проекты"
+              variant="secondary"
+              disabled={toolbarDisabled}
+              onClick={() => navigateTo(true)}
+            />
+          </div>
+          <span className="min-w-0 truncate text-xs font-medium text-white/80" title={project.name}>
+            {project.name}
           </span>
-          <StudioIconButton
-            icon={X}
-            label="Закрыть проект"
-            disabled={isProcessing || isUpdatingPhotos || isLeavingScreen}
-            onClick={() => navigateTo(true, true)}
-          />
         </div>
 
         <StudioSegmentedControl
@@ -155,13 +147,19 @@ export const AppShell: React.FC = () => {
         />
 
         <div className="flex min-w-0 items-center justify-end gap-3">
-          <span className="text-[12px] font-medium text-white/60 tabular-nums">{counterText}</span>
-          <StudioIconButton
-            disabled={!project || isProcessing || isUpdatingPhotos || isLeavingScreen}
-            icon={FolderOpen}
-            label="Загрузить фото"
-            onClick={uploadPhoto}
-          />
+          {activeIndex >= 0 && (
+            <span className="shrink-0 text-xs font-medium whitespace-nowrap text-white/60 tabular-nums">
+              {activeIndex + 1} / {photos.length}
+            </span>
+          )}
+          <div className="shrink-0">
+            <StudioButton
+              label="Добавить фото"
+              icon={Plus}
+              disabled={toolbarDisabled}
+              onClick={uploadPhoto}
+            />
+          </div>
         </div>
       </header>
 
@@ -187,6 +185,6 @@ export const AppShell: React.FC = () => {
       <div className="relative z-10">
         <Filmstrip />
       </div>
-    </div>
+    </PhotoSelectionSurface>
   );
 };

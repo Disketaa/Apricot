@@ -38,6 +38,10 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
     localStorage.setItem("photoes:lastProject", project.id);
     onClose();
   };
+  const closeProject = () => {
+    setProject(null);
+    localStorage.removeItem("photoes:lastProject");
+  };
   const create = async () => {
     if (!name.trim() || busy) return;
     setBusy(true);
@@ -57,8 +61,8 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
     try {
       await deleteProject(deleting.id);
       setProjects((items) => items.filter((item) => item.id !== deleting.id));
-      if (current?.id === deleting.id) setProject(null);
-      if (localStorage.getItem("photoes:lastProject") === deleting.id)
+      if (current?.id === deleting.id) closeProject();
+      else if (localStorage.getItem("photoes:lastProject") === deleting.id)
         localStorage.removeItem("photoes:lastProject");
       setDeleting(null);
     } catch (e) {
@@ -105,13 +109,19 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
           />
         </div>
         {current && (
-          <div className="mt-auto">
+          <div className="mt-auto flex flex-col gap-2">
             <StudioButton
               icon={ArrowLeft}
               label="Вернуться в редактор"
               variant="secondary"
               disabled={processing}
               onClick={onClose}
+            />
+            <StudioButton
+              label="Закрыть проект"
+              variant="secondary"
+              disabled={processing || busy}
+              onClick={closeProject}
             />
           </div>
         )}
