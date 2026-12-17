@@ -1,3 +1,5 @@
+import type { ProjectMacroChain } from "@features/project-macros/projectMacroModel";
+
 export type ViewMode = "after" | "before" | "split";
 
 export interface PhotoItem {
@@ -14,6 +16,7 @@ export interface AdjustmentRecipe {
   photoId: string;
   version: number;
   modules: Record<string, Record<string, number | boolean | string>>;
+  macroChain?: ProjectMacroChain;
 }
 
 export type ToolControlSchema =

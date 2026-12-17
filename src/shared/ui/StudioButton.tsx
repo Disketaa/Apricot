@@ -7,6 +7,7 @@ interface StudioButtonProps {
   tile?: boolean;
   fullHeight?: boolean;
   active?: boolean;
+  expanded?: boolean;
   alignLeft?: boolean;
   variant?: "primary" | "secondary" | "destructive";
   disabled?: boolean;
@@ -19,6 +20,7 @@ export const StudioButton: React.FC<StudioButtonProps> = ({
   tile = false,
   fullHeight = false,
   active = false,
+  expanded,
   alignLeft = false,
   variant = "primary",
   disabled = false,
@@ -46,6 +48,7 @@ export const StudioButton: React.FC<StudioButtonProps> = ({
     <button
       type="button"
       disabled={disabled}
+      aria-expanded={expanded}
       onClick={onClick}
       className={`flex cursor-pointer items-center rounded-[8px] font-medium backdrop-blur-md transition-all duration-150 active:scale-[0.98] disabled:cursor-not-allowed disabled:active:scale-100 ${alignLeft ? "justify-start" : "justify-center"} ${layoutClass} ${variantClass}`}
     >

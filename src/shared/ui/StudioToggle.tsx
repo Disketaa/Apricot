@@ -13,6 +13,7 @@ export const StudioToggle: React.FC<StudioToggleProps> = ({ label, checked, onCh
       <button
         type="button"
         role="switch"
+        aria-label={label}
         aria-checked={checked}
         onClick={() => onChange(!checked)}
         className={`relative inline-flex h-[22px] w-[38px] shrink-0 cursor-pointer items-center rounded-full transition-colors duration-150 ${

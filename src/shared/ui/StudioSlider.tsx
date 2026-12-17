@@ -42,15 +42,16 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
         </div>
         <input
           type="range"
+          aria-label={label}
           min={min}
           max={max}
           step={step}
           value={value}
           onChange={(e) => onChange(Number(e.target.value))}
-          className="absolute inset-0 h-full w-full cursor-pointer opacity-0"
+          className="peer absolute inset-0 h-full w-full cursor-pointer opacity-0"
         />
         <div
-          className="pointer-events-none absolute h-3.5 w-3.5 -translate-x-1/2 rounded-full bg-white shadow-sm"
+          className="pointer-events-none absolute h-3.5 w-3.5 -translate-x-1/2 rounded-full bg-white shadow-sm peer-focus-visible:ring-2 peer-focus-visible:ring-[#FB9F3A]"
           style={{ left: `${percentage}%` }}
         />
       </div>

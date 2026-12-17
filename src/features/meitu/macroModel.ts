@@ -95,7 +95,7 @@ const isMacroAction = (value: unknown): value is MacroAction =>
   isFiniteNumber(value.y) &&
   isFiniteNumber(value.delayMs);
 
-const isNamedMacro = (value: unknown): value is NamedMacro =>
+export const isNamedMacro = (value: unknown): value is NamedMacro =>
   isRecord(value) &&
   typeof value.id === "string" &&
   typeof value.name === "string" &&

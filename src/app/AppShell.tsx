@@ -1,7 +1,7 @@
 import { Filmstrip } from "@features/filmstrip/Filmstrip";
 import { Inspector } from "@features/inspector/Inspector";
-import { uploadAndProcessPhoto } from "@features/meitu/uploadPhoto";
 import { ProjectPicker } from "@features/projects/ProjectPicker";
+import { uploadPhoto } from "@features/projects/uploadPhoto";
 import { Viewport } from "@features/viewport/Viewport";
 import { onMeituProgress } from "@shared/lib/tauri";
 import type { ViewMode } from "@shared/types";
@@ -52,6 +52,7 @@ export const AppShell: React.FC = () => {
   );
   const project = useEditorStore((state) => state.project);
   const isProcessing = useEditorStore((state) => state.isProcessing);
+  const isUpdatingPhotos = useEditorStore((state) => state.isUpdatingPhotos);
   const photos = useEditorStore((state) => state.photos);
   const activePhotoId = useEditorStore((state) => state.activePhotoId);
   const activeToolId = useEditorStore((state) => state.activeToolId);
@@ -130,7 +131,7 @@ export const AppShell: React.FC = () => {
           <StudioIconButton
             icon={Folders}
             label="Проекты"
-            disabled={isProcessing || isLeavingScreen}
+            disabled={isProcessing || isUpdatingPhotos || isLeavingScreen}
             onClick={() => navigateTo(true)}
           />
           <span
@@ -142,7 +143,7 @@ export const AppShell: React.FC = () => {
           <StudioIconButton
             icon={X}
             label="Закрыть проект"
-            disabled={isProcessing || isLeavingScreen}
+            disabled={isProcessing || isUpdatingPhotos || isLeavingScreen}
             onClick={() => navigateTo(true, true)}
           />
         </div>
@@ -156,10 +157,10 @@ export const AppShell: React.FC = () => {
         <div className="flex min-w-0 items-center justify-end gap-3">
           <span className="text-[12px] font-medium text-white/60 tabular-nums">{counterText}</span>
           <StudioIconButton
-            disabled={!project || isProcessing || isLeavingScreen}
+            disabled={!project || isProcessing || isUpdatingPhotos || isLeavingScreen}
             icon={FolderOpen}
             label="Загрузить фото"
-            onClick={uploadAndProcessPhoto}
+            onClick={uploadPhoto}
           />
         </div>
       </header>

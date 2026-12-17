@@ -8,6 +8,12 @@ import React, { useEffect, useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
 
+import { usePhotoAreaSelection } from "./usePhotoAreaSelection";
+
+const PHOTO_SIZE = 72;
+const ITEM_SIZE = 80;
+const ITEM_GAP = 8;
+
 export const Filmstrip: React.FC = () => {
   const [deleting, setDeleting] = useState<PhotoItem | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
@@ -17,15 +23,22 @@ export const Filmstrip: React.FC = () => {
   const photos = useEditorStore((state) => state.photos);
   const activePhotoId = useEditorStore((state) => state.activePhotoId);
   const isProcessing = useEditorStore((state) => state.isProcessing);
+  const isUpdatingPhotos = useEditorStore((state) => state.isUpdatingPhotos);
   const processingPhotoId = useEditorStore((state) => state.processingPhotoId);
-  const setActivePhotoId = useEditorStore((state) => state.setActivePhotoId);
+  const selectPhoto = useEditorStore((state) => state.selectPhoto);
+  const selectAllPhotos = useEditorStore((state) => state.selectAllPhotos);
+  const { area, selected, handlers } = usePhotoAreaSelection(
+    parentRef,
+    PHOTO_SIZE,
+    ITEM_SIZE + ITEM_GAP
+  );
 
   const virtualizer = useVirtualizer({
     horizontal: true,
     count: photos.length,
     getScrollElement: () => parentRef.current,
-    estimateSize: () => 80,
-    gap: 8,
+    estimateSize: () => ITEM_SIZE,
+    gap: ITEM_GAP,
   });
 
   useEffect(() => {
@@ -37,24 +50,17 @@ export const Filmstrip: React.FC = () => {
   }, [activePhotoId, photos, virtualizer]);
 
   const confirmDelete = async () => {
-    if (!project || !deleting || deleteBusy || useEditorStore.getState().isProcessing) return;
+    const { beginPhotoUpdate, finishPhotoUpdate, syncProjectPhotos } = useEditorStore.getState();
+    if (!project || !deleting || deleteBusy || !beginPhotoUpdate()) return;
     setDeleteBusy(true);
     setDeleteError("");
     try {
-      const updated = await deleteProjectPhoto(project.id, deleting.id);
-      useEditorStore.setState((state) => {
-        if (state.project?.id !== project.id) return state;
-        const deletedIndex = state.photos.findIndex((photo) => photo.id === deleting.id);
-        const nextId =
-          state.activePhotoId === deleting.id
-            ? (updated.photos[Math.min(deletedIndex, updated.photos.length - 1)]?.id ?? null)
-            : state.activePhotoId;
-        return { project: updated, photos: updated.photos, activePhotoId: nextId };
-      });
+      syncProjectPhotos(await deleteProjectPhoto(project.id, deleting.id));
       setDeleting(null);
     } catch (error) {
       setDeleteError(String(error));
     } finally {
+      finishPhotoUpdate();
       setDeleteBusy(false);
     }
   };
@@ -74,58 +80,109 @@ export const Filmstrip: React.FC = () => {
       {photos.length === 0 ? (
         <div className="flex h-full w-full items-center justify-center text-[12px] text-white/25" />
       ) : (
-        <div ref={parentRef} className="h-[72px] w-full overflow-x-auto overflow-y-hidden">
-          <div className="relative h-full" style={{ width: `${virtualizer.getTotalSize()}px` }}>
-            {virtualizer.getVirtualItems().map((virtualItem) => {
-              const photo = photos[virtualItem.index];
-              const isActive = photo.id === activePhotoId;
-              const src = convertFileSrc(photo.thumbnailPath ?? photo.path);
-              const isCurrentProcessing = isProcessing && photo.id === processingPhotoId;
-              const isQueued = isProcessing && !photo.processedPath && !isCurrentProcessing;
-              return (
-                <div
-                  key={photo.id}
-                  onClick={() => setActivePhotoId(photo.id)}
-                  title={photo.name}
-                  className={`group absolute top-0 left-0 h-[72px] w-[72px] cursor-pointer overflow-hidden rounded-[6px] border bg-[#2C2C2E] ${
-                    isActive ? "border-[#FB9F3A]" : "border-white/[0.08]"
-                  }`}
-                  style={{
-                    transform: `translateX(${virtualItem.start}px)`,
-                  }}
-                >
-                  <img
-                    src={src}
-                    alt={photo.name}
-                    className={`h-full w-full object-cover transition-[filter,transform] duration-300 ${
-                      isCurrentProcessing
-                        ? "animate-blur-breathe scale-105"
-                        : isQueued
-                          ? "scale-105 blur-[3px] brightness-60"
-                          : "scale-100 blur-0 brightness-100"
-                    }`}
-                    draggable={false}
-                  />
-                  {!isProcessing && (
-                    <div
-                      className="absolute right-0 top-0 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100"
-                      onClick={(event) => event.stopPropagation()}
-                    >
-                      <StudioIconButton
-                        icon={X}
-                        label={`Удалить фото ${photo.name}`}
-                        onClick={() => {
-                          setDeleteError("");
-                          setDeleting(photo);
-                        }}
+        <div
+          {...handlers}
+          role="listbox"
+          aria-label="Галерея фотографий"
+          aria-multiselectable="true"
+          tabIndex={0}
+          onKeyDown={(event) => {
+            if ((event.ctrlKey || event.metaKey) && event.code === "KeyA" && !event.altKey) {
+              event.preventDefault();
+              selectAllPhotos();
+            }
+          }}
+          className="relative h-[72px] w-full rounded focus-visible:outline focus-visible:outline-white/40"
+        >
+          <div ref={parentRef} className="h-full w-full overflow-x-auto overflow-y-hidden">
+            <div className="relative h-full" style={{ width: `${virtualizer.getTotalSize()}px` }}>
+              {virtualizer.getVirtualItems().map((virtualItem) => {
+                const photo = photos[virtualItem.index];
+                const isActive = photo.id === activePhotoId;
+                const isSelected = selected.has(photo.id);
+                const src = photo.thumbnailPath ? convertFileSrc(photo.thumbnailPath) : null;
+                const isCurrentProcessing = isProcessing && photo.id === processingPhotoId;
+                const isQueued = isProcessing && !photo.processedPath && !isCurrentProcessing;
+                return (
+                  <div
+                    key={photo.id}
+                    role="option"
+                    aria-selected={isSelected}
+                    aria-current={isActive ? "true" : undefined}
+                    onClick={(event) =>
+                      selectPhoto(
+                        photo.id,
+                        event.shiftKey
+                          ? "range"
+                          : event.ctrlKey || event.metaKey
+                            ? "toggle"
+                            : "single"
+                      )
+                    }
+                    title={photo.name}
+                    className="group absolute top-0 left-0 h-[72px] w-[72px] cursor-pointer overflow-hidden rounded-[6px] border border-white/[0.08] bg-[#2C2C2E]"
+                    style={{
+                      transform: `translateX(${virtualItem.start}px)`,
+                    }}
+                  >
+                    {src && (
+                      <img
+                        src={src}
+                        alt={photo.name}
+                        className={`h-full w-full object-cover transition-[filter,transform] duration-300 ${
+                          isCurrentProcessing
+                            ? "animate-blur-breathe scale-105"
+                            : isQueued
+                              ? "scale-105 blur-[3px] brightness-60"
+                              : "scale-100 blur-0 brightness-100"
+                        }`}
+                        draggable={false}
                       />
-                    </div>
-                  )}
-                  {isCurrentProcessing && <StudioLoadingGradient />}
-                </div>
-              );
-            })}
+                    )}
+                    <div
+                      aria-hidden
+                      className={`pointer-events-none absolute inset-0 rounded-[4px] ${
+                        isSelected
+                          ? "ring-2 ring-inset ring-[#FB9F3A]"
+                          : isActive
+                            ? "ring-1 ring-inset ring-white/60"
+                            : ""
+                      }`}
+                    />
+                    {!isProcessing && (
+                      <div
+                        className="absolute right-0 top-0 opacity-0 transition-opacity group-hover:opacity-100 focus-within:opacity-100"
+                        onClick={(event) => event.stopPropagation()}
+                      >
+                        <StudioIconButton
+                          icon={X}
+                          label={`Удалить фото ${photo.name}`}
+                          disabled={isUpdatingPhotos}
+                          onClick={() => {
+                            setDeleteError("");
+                            setDeleting(photo);
+                          }}
+                        />
+                      </div>
+                    )}
+                    {isCurrentProcessing && <StudioLoadingGradient />}
+                  </div>
+                );
+              })}
+            </div>
           </div>
+          {area && (
+            <div
+              aria-hidden
+              className="pointer-events-none absolute z-10 border border-[#FB9F3A] bg-[#FB9F3A]/15"
+              style={{
+                left: area.left,
+                top: area.top,
+                width: area.right - area.left,
+                height: area.bottom - area.top,
+              }}
+            />
+          )}
         </div>
       )}
     </footer>

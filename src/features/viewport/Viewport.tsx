@@ -1,4 +1,4 @@
-import { uploadAndProcessPhoto } from "@features/meitu/uploadPhoto";
+import { uploadPhoto } from "@features/projects/uploadPhoto";
 import type { ViewMode } from "@shared/types";
 import { StudioButton, StudioLoadingGradient } from "@shared/ui";
 import { convertFileSrc } from "@tauri-apps/api/core";
@@ -17,10 +17,10 @@ export const Viewport: React.FC = () => {
   const viewMode = useEditorStore((state) => state.viewMode);
   const setViewMode = useEditorStore((state) => state.setViewMode);
   const isProcessing = useEditorStore((state) => state.isProcessing);
+  const isUpdatingPhotos = useEditorStore((state) => state.isUpdatingPhotos);
   const processingPhotoId = useEditorStore((state) => state.processingPhotoId);
   const batchProgress = useEditorStore((state) => state.batchProgress);
   const progress = useEditorStore((state) => state.progress);
-  const selectedPresetId = useEditorStore((state) => state.selectedPresetId);
 
   const dragStartRef = useRef<{ x: number; y: number; originX: number; originY: number } | null>(
     null
@@ -221,9 +221,9 @@ export const Viewport: React.FC = () => {
         >
           <StudioButton
             icon={FolderOpen}
-            label={selectedPresetId ? "Загрузить фото" : "Выберите пресет справа"}
-            disabled={!selectedPresetId}
-            onClick={uploadAndProcessPhoto}
+            label="Загрузить фото"
+            disabled={isUpdatingPhotos || isProcessing}
+            onClick={uploadPhoto}
           />
         </div>
       ) : (
