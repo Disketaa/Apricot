@@ -38,10 +38,6 @@ fn diag(message: &str) {
     eprintln!("[Apricot][bridge] {message}");
 }
 
-// Preview polling logs the missing editor window once until it reappears.
-static PREVIEW_WINDOW_MISSING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
-
 #[cfg(target_os = "windows")]
 mod win32_window {
     use std::ffi::c_void;
@@ -330,7 +326,7 @@ pub async fn check_bridge_status() -> Result<BridgeStatus, String> {
     .map_err(|e| e.to_string())?
 }
 
-fn capture_rgba(adb: &Path) -> Option<(i32, i32, Vec<u8>)> {
+pub(crate) fn capture_rgba(adb: &Path) -> Option<(i32, i32, Vec<u8>)> {
     capture_rgba_timeout(adb, std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS))
 }
 
@@ -710,7 +706,7 @@ fn parse_meitu_windows(dump: &str) -> Result<([i32; 4], Option<[i32; 4]>), Strin
     Ok((main, dialog))
 }
 
-fn get_meitu_frame(adb: &Path) -> Result<[i32; 4], String> {
+pub(crate) fn get_meitu_frame(adb: &Path) -> Result<[i32; 4], String> {
     let (main, _) = inspect_meitu_windows(adb)?;
     Ok(main)
 }
@@ -956,11 +952,15 @@ pub async fn open_photo_in_meitu(
     path: String,
     params: AutoValues,
     calibration: Option<bool>,
+    capture_session_id: Option<String>,
 ) -> Result<MeituProcessResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut logs = Vec::new();
         let adb = adb_path()?;
         let small = calibration.unwrap_or(false);
+        if small && capture_session_id.is_none() {
+            return Err("Для сценария требуется активная сессия захвата Meitu".into());
+        }
         diag(&format!(
             "▶ open_photo_in_meitu: path={path:?} calibration={small} adb={adb:?}"
         ));
@@ -1056,6 +1056,7 @@ pub async fn open_photo_in_meitu(
         diag(&format!("этап: MediaStore id={id}, uri={content_uri}"));
 
         emit_progress(&app, "Открытие редактора Meitu...", 40, 8);
+        let intent_started = std::time::Instant::now();
         let start = adb_cmd(&adb)
             .args([
                 "shell",
@@ -1118,11 +1119,13 @@ pub async fn open_photo_in_meitu(
                         if let (Some(_), Some(dialog)) =
                             (state.editor_frame, &state.unknown_dialog)
                         {
-                            // Android Back dismisses the dialog (same as "Cancel").
-                            diag(&format!(
-                                "диалог поверх редактора Meitu, нажимаем Back: {dialog}"
-                            ));
-                            if last_back.is_none_or(|sent| sent.elapsed() >= std::time::Duration::from_secs(2)) {
+                            let remaining = deadline.saturating_duration_since(std::time::Instant::now())
+                                .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
+                            if remaining.is_zero() { break; }
+                            let ui = inspect_macro_editor_ui(&adb, remaining);
+                            if ui == MacroEditorUi::RestoreDialog
+                                && last_back.is_none_or(|sent| sent.elapsed() >= std::time::Duration::from_secs(2)) {
+                                diag(&format!("диалог восстановления Meitu, нажимаем Back: {dialog}"));
                                 let mut back = adb_cmd(&adb);
                                 back.args(["shell", "input", "keyevent", "4"]);
                                 let remaining = deadline.saturating_duration_since(std::time::Instant::now())
@@ -1130,6 +1133,8 @@ pub async fn open_photo_in_meitu(
                                 if remaining.is_zero() { break; }
                                 let _ = run_command(&mut back, remaining);
                                 last_back = Some(std::time::Instant::now());
+                            } else if ui != MacroEditorUi::RestoreDialog {
+                                diag(&format!("ожидаем закрытия диалога Meitu: {dialog}"));
                             }
                             previous = None;
                             continue;
@@ -1171,7 +1176,14 @@ pub async fn open_photo_in_meitu(
                                 let remaining = deadline.saturating_duration_since(std::time::Instant::now())
                                     .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
                                 if remaining.is_zero() { break; }
-                                let Some(patch) = sample_center_patch_timeout(&adb, f, remaining).filter(|p| macro_photo_patch_is_ready(p)) else {
+                                let patch = match capture_session_id.as_deref() {
+                                    Some(id) => {
+                                        crate::commands::meitu_live_capture::macro_capture_set_editor_frame(id, f)
+                                            .and_then(|_| crate::commands::meitu_live_capture::macro_capture_center_patch(id, intent_started))
+                                    },
+                                    None => None,
+                                };
+                                let Some(patch) = patch.filter(|p| macro_photo_patch_is_ready(p)) else {
                                     previous = None;
                                     continue;
                                 };
@@ -1403,70 +1415,62 @@ pub async fn save_meitu_photo() -> Result<MeituProcessResult, String> {
     .map_err(|e| e.to_string())?
 }
 
-#[derive(Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct MeituPreview {
-    bytes: Vec<u8>,
-    width: u32,
-    height: u32,
+fn verify_macro_capture(id: Option<&str>, frame: [i32; 4]) -> Result<(), String> {
+    if frame[2] - frame[0] != 374 || frame[3] - frame[1] != 805 {
+        return Err("Размер окна Meitu изменился: повторите настройку макроса".into());
+    }
+    if let Some(id) = id {
+        match crate::commands::meitu_live_capture::macro_capture_set_editor_frame(id, frame) {
+            Some(false) => {}
+            Some(true) => return Err(
+                "Положение редактора изменилось. Дождитесь обновления превью и повторите действие."
+                    .into(),
+            ),
+            None => {
+                return Err(
+                    "Захват окна Meitu недоступен. Дождитесь восстановления превью.".into(),
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+fn get_macro_input_frame(adb: &Path) -> Result<[i32; 4], String> {
+    let state =
+        inspect_calibration_window(adb, std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS))?;
+    if state.unknown_dialog.is_some() {
+        return Err(
+            "Поверх редактора Meitu открыт диалог. Закройте его перед продолжением.".into(),
+        );
+    }
+    state
+        .editor_frame
+        .ok_or_else(|| "Open the Meitu editor".into())
 }
 
 #[tauri::command]
-pub async fn meitu_preview(after_action: Option<bool>) -> Result<MeituPreview, String> {
+pub async fn refresh_meitu_capture_geometry(id: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let adb = adb_path()?;
-        let after_action = after_action.unwrap_or(false);
-        if after_action {
-            // ADB acknowledges input before Meitu finishes its toolbar transition.
-            std::thread::sleep(std::time::Duration::from_millis(300));
+        let frame = get_macro_input_frame(&adb)?;
+        if frame[2] - frame[0] != 374 || frame[3] - frame[1] != 805 {
+            return Err("Размер окна Meitu изменился: повторите настройку макроса".into());
         }
-        let mut frame = get_meitu_frame(&adb);
-        if after_action {
-            for _ in 0..3 {
-                if !matches!(&frame, Err(error) if error == "Open the Meitu editor") {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(150));
-                frame = get_meitu_frame(&adb);
-            }
-        }
-        let frame = frame.map_err(|e| {
-            if !PREVIEW_WINDOW_MISSING.swap(true, std::sync::atomic::Ordering::Relaxed) {
-                diag(&format!("meitu_preview: ошибка границ окна: {e}"));
-            }
-            e
-        })?;
-        PREVIEW_WINDOW_MISSING.store(false, std::sync::atomic::Ordering::Relaxed);
-        let (w, h, rgba) = capture_rgba(&adb).ok_or_else(|| {
-            diag("meitu_preview: capture_rgba вернул пустой результат");
-            "Не удалось получить снимок Meitu".to_string()
-        })?;
-        if frame[0] < 0 || frame[1] < 0 || frame[2] > w || frame[3] > h {
-            return Err("Окно Meitu за пределами экрана Android".into());
-        }
-        let image =
-            image::RgbaImage::from_raw(w as u32, h as u32, rgba).ok_or("Некорректный снимок")?;
-        let width = (frame[2] - frame[0]) as u32;
-        let height = (frame[3] - frame[1]) as u32;
-        let crop =
-            image::imageops::crop_imm(&image, frame[0] as u32, frame[1] as u32, width, height)
-                .to_image();
-        let mut bytes = std::io::Cursor::new(Vec::new());
-        image::DynamicImage::ImageRgba8(crop)
-            .write_to(&mut bytes, image::ImageFormat::Png)
-            .map_err(|e| e.to_string())?;
-        Ok(MeituPreview {
-            bytes: bytes.into_inner(),
-            width,
-            height,
-        })
+        crate::commands::meitu_live_capture::macro_capture_set_editor_frame(&id, frame)
+            .ok_or("Не удалось сопоставить окно Meitu с областью редактора")?;
+        Ok(())
     })
     .await
     .map_err(|e| e.to_string())?
 }
 
 #[tauri::command]
-pub async fn meitu_preview_tap(x: f32, y: f32) -> Result<(), String> {
+pub async fn meitu_preview_tap(
+    x: f32,
+    y: f32,
+    capture_session_id: Option<String>,
+) -> Result<Option<u64>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         if !x.is_finite()
             || !y.is_finite()
@@ -1476,12 +1480,16 @@ pub async fn meitu_preview_tap(x: f32, y: f32) -> Result<(), String> {
             return Err("Некорректные координаты".into());
         }
         let adb = adb_path()?;
-        let frame = get_meitu_frame(&adb)?;
+        let frame = get_macro_input_frame(&adb)?;
+        verify_macro_capture(capture_session_id.as_deref(), frame)?;
+        let before = capture_session_id
+            .as_deref()
+            .and_then(crate::commands::meitu_live_capture::macro_capture_sequence);
         let (abs_x, abs_y) = adb_macro_tap_rel(&adb, frame, x, y)?;
         diag(&format!(
             "preview tap: frame={frame:?} rel=({x:.3}, {y:.3}) abs=({abs_x}, {abs_y})"
         ));
-        Ok(())
+        Ok(before)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1494,7 +1502,8 @@ pub async fn meitu_preview_swipe(
     x2: f32,
     y2: f32,
     duration_ms: u64,
-) -> Result<(), String> {
+    capture_session_id: Option<String>,
+) -> Result<Option<u64>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let valid_coord = |value: f32| value.is_finite() && (0.0..=1.0).contains(&value);
         if !valid_coord(x)
@@ -1506,7 +1515,9 @@ pub async fn meitu_preview_swipe(
             return Err("Некорректные координаты".into());
         }
         let adb = adb_path()?;
-        let frame = get_meitu_frame(&adb)?;
+        let frame = get_macro_input_frame(&adb)?;
+        verify_macro_capture(capture_session_id.as_deref(), frame)?;
+        let before = capture_session_id.as_deref().and_then(crate::commands::meitu_live_capture::macro_capture_sequence);
         adb_swipe_rel(&adb, frame, x, y, x2, y2, duration_ms)?;
         diag(&format!(
             "preview swipe: frame={frame:?} rel=({x:.3}, {y:.3})->({x2:.3}, {y2:.3}) abs={:?}->{:?} duration_ms={}",
@@ -1514,7 +1525,7 @@ pub async fn meitu_preview_swipe(
             rel_pt(frame, x2, y2),
             duration_ms.min(500)
         ));
-        Ok(())
+        Ok(before)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -1541,6 +1552,7 @@ pub async fn replay_meitu_macro(
     steps: Vec<MeituMacroStep>,
     width: i32,
     height: i32,
+    capture_session_id: Option<String>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         if steps.is_empty() || steps.len() > 200 {
@@ -1557,10 +1569,11 @@ pub async fn replay_meitu_macro(
                 return Err("Некорректный шаг макроса".into());
             }
             std::thread::sleep(std::time::Duration::from_millis(step.delay_ms));
-            let frame = get_meitu_frame(&adb)?;
+            let frame = get_macro_input_frame(&adb)?;
             if frame[2] - frame[0] != width || frame[3] - frame[1] != height {
                 return Err("Размер окна Meitu изменился: повторите настройку макроса".into());
             }
+            verify_macro_capture(capture_session_id.as_deref(), frame)?;
             match step.step_type.as_deref() {
                 None | Some("tap") => {
                     let (abs_x, abs_y) = adb_macro_tap_rel(&adb, frame, step.x, step.y)?;

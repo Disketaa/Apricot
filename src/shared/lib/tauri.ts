@@ -52,9 +52,15 @@ export async function pickPhotos(): Promise<PhotoItem[]> {
 export async function openPhotoInMeitu(
   path: string,
   params: MeituAutoParams,
-  calibration = false
+  calibration = false,
+  captureSessionId?: string
 ): Promise<MeituProcessResult> {
-  return loggedInvoke<MeituProcessResult>("open_photo_in_meitu", { path, params, calibration });
+  return loggedInvoke<MeituProcessResult>("open_photo_in_meitu", {
+    path,
+    params,
+    calibration,
+    captureSessionId,
+  });
 }
 
 export async function applyMeituAuto(params: MeituAutoParams): Promise<MeituProcessResult> {
@@ -91,25 +97,36 @@ export interface MeituMacroStep {
   y2?: number;
   durationMs?: number;
 }
-export const getMeituPreview = (afterAction = false) =>
-  loggedInvoke<{ bytes: number[]; width: number; height: number }>("meitu_preview", {
-    afterAction,
-  });
-export const tapMeituPreview = (x: number, y: number) =>
-  loggedInvoke<void>("meitu_preview_tap", { x, y });
+export const tapMeituPreview = (x: number, y: number, captureSessionId: string) =>
+  loggedInvoke<number | null>("meitu_preview_tap", { x, y, captureSessionId });
 export const startMeituLiveCapture = (id: string) =>
   invoke<void>("start_meitu_live_capture", { id });
 export const getMeituLiveFrame = (id: string) => invoke<ArrayBuffer>("meitu_live_frame", { id });
+export const refreshMeituCaptureGeometry = (id: string) =>
+  invoke<void>("refresh_meitu_capture_geometry", { id });
 export const stopMeituLiveCapture = (id: string) => invoke<void>("stop_meitu_live_capture", { id });
 export const swipeMeituPreview = (
   x: number,
   y: number,
   x2: number,
   y2: number,
-  durationMs: number
-) => loggedInvoke<void>("meitu_preview_swipe", { x, y, x2, y2, durationMs });
-export const replayMeituMacro = (steps: MeituMacroStep[], width: number, height: number) =>
-  loggedInvoke<void>("replay_meitu_macro", { steps, width, height });
+  durationMs: number,
+  captureSessionId: string
+) =>
+  loggedInvoke<number | null>("meitu_preview_swipe", {
+    x,
+    y,
+    x2,
+    y2,
+    durationMs,
+    captureSessionId,
+  });
+export const replayMeituMacro = (
+  steps: MeituMacroStep[],
+  width: number,
+  height: number,
+  captureSessionId: string
+) => loggedInvoke<void>("replay_meitu_macro", { steps, width, height, captureSessionId });
 
 export const getMacroReferencePhoto = () => loggedInvoke<string>("macro_reference_photo");
 export const checkBridgeStatus = () => loggedInvoke<BridgeStatus>("check_bridge_status");

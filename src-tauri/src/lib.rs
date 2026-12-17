@@ -32,7 +32,7 @@ pub fn run() {
             commands::fs_io::pick_photos,
             commands::fs_io::macro_reference_photo,
             commands::thumbnails::generate_thumbnail,
-            commands::bridge::meitu_preview,
+            commands::bridge::refresh_meitu_capture_geometry,
             commands::meitu_live_capture::start_meitu_live_capture,
             commands::meitu_live_capture::meitu_live_frame,
             commands::meitu_live_capture::stop_meitu_live_capture,

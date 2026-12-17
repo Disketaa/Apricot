@@ -44,7 +44,10 @@ export const StudioImageSurface: React.FC<{
   const buttonRef = useRef<HTMLButtonElement>(null);
   const gestureRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
   const gestureHandledRef = useRef(false);
-  const [natural, setNatural] = useState<{ width: number; height: number } | null>(null);
+  const [natural, setNatural] = useState<{ width: number; height: number } | null>({
+    width: 374,
+    height: 805,
+  });
   const [box, setBox] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
   useEffect(() => {
     const element = buttonRef.current;
@@ -140,20 +143,22 @@ export const StudioImageSurface: React.FC<{
       }}
       className={`relative block h-full w-full touch-none overflow-hidden rounded-lg bg-black ${playing ? "" : "disabled:opacity-60"}`}
     >
-      <img
-        src={src}
-        onLoad={(event) =>
-          setNatural({
-            width: event.currentTarget.naturalWidth,
-            height: event.currentTarget.naturalHeight,
-          })
-        }
-        className={`block h-full w-full object-contain transition-[filter] duration-300 ${
-          loading ? "blur-sm brightness-75" : "blur-0"
-        }`}
-        draggable={false}
-        alt="Окно Meitu"
-      />
+      {src && (
+        <img
+          src={src}
+          onLoad={(event) =>
+            setNatural({
+              width: event.currentTarget.naturalWidth,
+              height: event.currentTarget.naturalHeight,
+            })
+          }
+          className={`block h-full w-full object-contain transition-[filter] duration-300 ${
+            loading ? "blur-sm brightness-75" : "blur-0"
+          }`}
+          draggable={false}
+          alt="Окно Meitu"
+        />
+      )}
       {liveCanvasRef && (
         <canvas
           ref={liveCanvasRef}
