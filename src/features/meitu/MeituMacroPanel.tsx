@@ -211,6 +211,7 @@ export const MeituMacroPanel: React.FC = () => {
   useEffect(() => {
     setReplayCompletedIds(null);
     setFocusedStepId(null);
+    setHoveredStepId(null);
   }, [selectedId]);
   const playbackState = (id: string) =>
     replayStepId === id
@@ -779,14 +780,12 @@ export const MeituMacroPanel: React.FC = () => {
                             step.enabled ? "" : "opacity-60"
                           }`}
                           onMouseEnter={() => {
-                            setHoveredStepId(step.id);
-                            // Hover moves the timeline playhead to this action
-                            // and shows its frame, outside of a live session.
-                            // Sticky: leaving to the gap between rows keeps the
-                            // last position, so crossing gaps does not flicker.
+                            // Sticky hover: moving the cursor over the gap
+                            // between rows keeps the last action highlighted
+                            // on the preview, timeline, and history frame.
                             if (!started) setFocusedStepId(step.id);
+                            setHoveredStepId(step.id);
                           }}
-                          onMouseLeave={() => setHoveredStepId(null)}
                           onClick={(event) => {
                             if (
                               busy ||
