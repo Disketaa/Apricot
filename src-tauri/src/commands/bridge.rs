@@ -736,14 +736,24 @@ fn inspect_macro_editor_ui(adb: &Path, timeout: std::time::Duration) -> MacroEdi
 }
 
 fn meitu_control_point(xml: &str, labels: &[&str], frame: [i32; 4]) -> Option<(i32, i32)> {
+    meitu_node_point(xml, frame, |attrs| {
+        labels.iter().any(|label| {
+            attrs.contains(&format!("text=\"{label}\""))
+                || attrs.contains(&format!("content-desc=\"{label}\""))
+        })
+    })
+}
+
+fn meitu_node_point(
+    xml: &str,
+    frame: [i32; 4],
+    matches_control: impl Fn(&str) -> bool,
+) -> Option<(i32, i32)> {
     xml.split("<node ").find_map(|node| {
         let attrs = node.split('>').next()?;
         if !attrs.contains("package=\"com.mt.mtxx.mtxx\"")
             || !attrs.contains("enabled=\"true\"")
-            || !labels.iter().any(|label| {
-                attrs.contains(&format!("text=\"{label}\""))
-                    || attrs.contains(&format!("content-desc=\"{label}\""))
-            })
+            || !matches_control(attrs)
         {
             return None;
         }
@@ -766,19 +776,36 @@ fn meitu_control_point(xml: &str, labels: &[&str], frame: [i32; 4]) -> Option<(i
     })
 }
 
-fn project_save_point(xml: &str, frame: [i32; 4]) -> Option<(i32, i32)> {
+#[derive(Debug, PartialEq, Eq)]
+enum ProjectSaveAction {
+    QuickMenu((i32, i32)),
+    Save((i32, i32)),
+}
+
+const QUICK_SAVE_LABELS: &[&str] = &["Быстрое сохранение", "Quick Save", "Quick save"];
+const ANDROID_SCREEN: [i32; 4] = [0, 0, i32::MAX, i32::MAX];
+
+fn project_save_action(xml: &str, frame: [i32; 4]) -> Option<ProjectSaveAction> {
     let toolbar = [
         frame[0] + (frame[2] - frame[0]) / 2,
         frame[1],
         frame[2],
         frame[1] + (frame[3] - frame[1]) / 4,
     ];
-    meitu_control_point(xml, &["Сохранить", "Save"], toolbar)
+    meitu_node_point(xml, toolbar, |attrs| {
+        attrs.contains("resource-id=\"com.mt.mtxx.mtxx:id/TE\"")
+            && attrs.contains("clickable=\"true\"")
+    })
+    .map(ProjectSaveAction::QuickMenu)
+    .or_else(|| {
+        meitu_control_point(xml, &["Сохранить", "Save"], toolbar).map(ProjectSaveAction::Save)
+    })
 }
 
-fn wait_for_project_save(adb: &Path) -> Result<([i32; 4], (i32, i32)), String> {
+fn wait_for_project_save(adb: &Path) -> Result<ProjectSaveAction, String> {
     let deadline = Instant::now() + Duration::from_secs(12);
-    let mut focus_requested = false;
+    #[cfg(target_os = "windows")]
+    win32_window::focus_meitu();
     while Instant::now() < deadline {
         if let Ok(frame) = get_macro_input_frame(adb) {
             let timeout = deadline
@@ -787,19 +814,50 @@ fn wait_for_project_save(adb: &Path) -> Result<([i32; 4], (i32, i32)), String> {
             if timeout.is_zero() {
                 break;
             }
-            if let Some(xml) = read_macro_editor_ui(adb, timeout) {
-                if let Some(point) = project_save_point(&xml, frame) {
-                    return Ok((frame, point));
-                }
-            } else if !focus_requested {
-                focus_requested = true;
-                #[cfg(target_os = "windows")]
-                win32_window::focus_meitu();
+            if let Some(xml) = read_macro_editor_ui(adb, timeout)
+                && let Some(action) = project_save_action(&xml, frame)
+            {
+                return Ok(action);
             }
         }
         std::thread::sleep(Duration::from_millis(250));
     }
-    Err("После последнего действия не появилась кнопка «Сохранить» в Meitu.".into())
+    Err("После последнего действия Meitu не показала меню или кнопку сохранения.".into())
+}
+
+fn start_project_export(adb: &Path, logs: &mut Vec<String>) -> Result<((i32, i32), bool), String> {
+    match wait_for_project_save(adb)? {
+        ProjectSaveAction::QuickMenu((x, y)) => {
+            diag(&format!(
+                "Экспорт сценария: открылось меню сохранения ({x}, {y})"
+            ));
+            adb_tap_xy(adb, x, y)?;
+            let deadline = Instant::now() + Duration::from_secs(8);
+            while Instant::now() < deadline {
+                let timeout = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(COMMAND_TIMEOUT_SECS));
+                if let Some(xml) = read_macro_editor_ui(adb, timeout)
+                    && let Some(point) =
+                        meitu_control_point(&xml, QUICK_SAVE_LABELS, ANDROID_SCREEN)
+                {
+                    // WSA can place this popup outside the photo editor window.
+                    adb_tap_xy(adb, point.0, point.1)?;
+                    diag(&format!("Экспорт сценария: «Быстрое сохранение» {point:?}"));
+                    logs.push(format!("Быстрое сохранение: {point:?}"));
+                    return Ok((point, true));
+                }
+                std::thread::sleep(Duration::from_millis(250));
+            }
+            Err("В меню Meitu не найден пункт «Быстрое сохранение».".into())
+        }
+        ProjectSaveAction::Save(point) => {
+            adb_tap_xy(adb, point.0, point.1)?;
+            diag(&format!("Экспорт сценария: «Сохранить» {point:?}"));
+            logs.push(format!("Сохранить: {point:?}"));
+            Ok((point, false))
+        }
+    }
 }
 
 fn recent_meitu_exports(adb: &Path) -> Result<Vec<String>, String> {
@@ -808,7 +866,7 @@ fn recent_meitu_exports(adb: &Path) -> Result<Vec<String>, String> {
         "shell",
         "find /sdcard/DCIM /sdcard/Pictures /sdcard/MTXX -maxdepth 3 -type f \
          \\( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.webp' \\) \
-         ! -path '*/Apricot/*' -exec stat -c '%Y|%s|%n' {} + 2>/dev/null \
+         ! -name '.*' ! -path '*/Apricot/*' -exec stat -c '%Y|%s|%n' {} + 2>/dev/null \
          | sort -t '|' -k1,1nr | head -n 16",
     ]);
     let result = run_command(&mut command, Duration::from_secs(COMMAND_TIMEOUT_SECS));
@@ -819,14 +877,12 @@ fn recent_meitu_exports(adb: &Path) -> Result<Vec<String>, String> {
 }
 
 fn save_project_scenario_photo(adb: &Path, logs: &mut Vec<String>) -> Result<String, String> {
-    let (frame, save) = wait_for_project_save(adb)?;
     let labels = ["Сохранить", "Save"];
     let before = recent_meitu_exports(adb)?;
-    adb_tap_xy(adb, save.0, save.1)?;
+    let (save, mut confirmed) = start_project_export(adb, logs)?;
 
     let started = Instant::now();
     let mut next_confirmation_check = started + Duration::from_secs(2);
-    let mut confirmed = false;
     let mut previous = None;
     while started.elapsed() < Duration::from_secs(14) {
         std::thread::sleep(Duration::from_millis(450));
@@ -866,6 +922,7 @@ fn save_project_scenario_photo(adb: &Path, logs: &mut Vec<String>) -> Result<Str
                     && std::fs::metadata(&local).is_ok_and(|metadata| metadata.len() == size)
                 {
                     let local = local.to_string_lossy().into_owned();
+                    diag(&format!("Экспорт сценария получен из Android: {local}"));
                     logs.push(format!("Сохранено: {local}"));
                     return Ok(local);
                 }
@@ -884,11 +941,12 @@ fn save_project_scenario_photo(adb: &Path, logs: &mut Vec<String>) -> Result<Str
                     "Сохранить в альбом",
                     "Save to album",
                 ];
-                let confirm = meitu_control_point(&xml, &quick_save, frame).or_else(|| {
-                    (classify_macro_editor_ui(&xml) != MacroEditorUi::Ready)
-                        .then(|| meitu_control_point(&xml, &labels, frame))
-                        .flatten()
-                });
+                let confirm =
+                    meitu_control_point(&xml, &quick_save, ANDROID_SCREEN).or_else(|| {
+                        (classify_macro_editor_ui(&xml) != MacroEditorUi::Ready)
+                            .then(|| meitu_control_point(&xml, &labels, ANDROID_SCREEN))
+                            .flatten()
+                    });
                 if let Some((x, y)) = confirm
                     && (x, y) != save
                 {
@@ -1702,13 +1760,15 @@ pub async fn apply_meitu_auto(
 
 #[tauri::command]
 pub async fn save_meitu_photo(
+    window: tauri::WebviewWindow,
     project_scenario: Option<bool>,
 ) -> Result<MeituProcessResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let project_scenario = project_scenario.unwrap_or(false);
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let mut logs = Vec::new();
         let adb = adb_path()?;
         ensure_adb_connected(&adb)?;
-        let processed_path = if project_scenario.unwrap_or(false) {
+        let processed_path = if project_scenario {
             Some(save_project_scenario_photo(&adb, &mut logs)?)
         } else {
             let frame = get_meitu_frame(&adb)?;
@@ -1720,7 +1780,11 @@ pub async fn save_meitu_photo(
         })
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    if project_scenario {
+        let _ = window.set_focus();
+    }
+    result
 }
 
 fn verify_macro_capture(id: Option<&str>, frame: [i32; 4]) -> Result<(), String> {
@@ -1996,17 +2060,38 @@ mod meitu_window_tests {
             <node package="com.mt.mtxx.mtxx" enabled="true" text="Сохранить" bounds="[1339,359][1419,391]"/>
         </hierarchy>"#;
         assert_eq!(classify_macro_editor_ui(xml), MacroEditorUi::Loading);
-        assert_eq!(project_save_point(xml, frame), Some((1379, 375)));
         assert_eq!(
-            project_save_point(&xml.replace("Сохранить", "Готово"), frame),
+            project_save_action(xml, frame),
+            Some(ProjectSaveAction::Save((1379, 375)))
+        );
+        assert_eq!(
+            project_save_action(&xml.replace("Сохранить", "Готово"), frame),
             None
         );
         assert_eq!(
-            project_save_point(
+            project_save_action(
                 &xml.replace("[1339,359][1419,391]", "[1339,900][1419,932]"),
                 frame
             ),
             None
+        );
+    }
+
+    #[test]
+    fn project_export_prefers_quick_save_menu_and_accepts_popover_outside_editor() {
+        let frame = [1093, 329, 1467, 1134];
+        let xml = r#"<hierarchy>
+            <node package="com.mt.mtxx.mtxx" enabled="true" text="Сохранить" bounds="[1339,359][1419,391]"/>
+            <node package="com.mt.mtxx.mtxx" enabled="true" clickable="true" resource-id="com.mt.mtxx.mtxx:id/TE" bounds="[1423,359][1455,391]"/>
+        </hierarchy>"#;
+        assert_eq!(
+            project_save_action(xml, frame),
+            Some(ProjectSaveAction::QuickMenu((1439, 375)))
+        );
+        let popup = r#"<hierarchy><node package="com.mt.mtxx.mtxx" enabled="true" text="Быстрое сохранение" bounds="[1829,637][2115,658]"/></hierarchy>"#;
+        assert_eq!(
+            meitu_control_point(popup, QUICK_SAVE_LABELS, ANDROID_SCREEN),
+            Some((1972, 647))
         );
     }
 
