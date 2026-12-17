@@ -1,4 +1,4 @@
-import { enabledSteps } from "@features/meitu/macroModel";
+import { enabledSteps, loadMacros } from "@features/meitu/macroModel";
 import {
   openProjectPhotoInMeitu,
   replayMeituMacro,
@@ -9,6 +9,8 @@ import {
 } from "@shared/lib/tauri";
 
 import { useEditorStore } from "@/store/useEditorStore";
+
+import { instantiateMacro } from "./projectMacroModel";
 
 interface ProjectRunResult {
   total: number;
@@ -41,7 +43,12 @@ export async function runProjectScenarios(sourcePhotoId: string): Promise<Projec
     throw new Error("Сейчас нельзя запустить обработку проекта.");
   }
   const targets = photos.filter((photo) => selectedPhotoIds.includes(photo.id));
-  const scenarios = (recipes[sourcePhotoId]?.macroChain ?? []).map((scenario) => {
+  const savedScenarios = new Map(loadMacros().map((scenario) => [scenario.id, scenario]));
+  const snapshot = (recipes[sourcePhotoId]?.macroChain ?? []).map((entry) => {
+    const saved = savedScenarios.get(entry.sourceMacroId);
+    return saved ? instantiateMacro(saved, entry.sourceMacroId, entry.id) : entry;
+  });
+  const scenarios = snapshot.map((scenario) => {
     const steps = enabledSteps(scenario);
     // Include input and ADB overhead in addition to the recorded delay.
     const plannedMs = steps.reduce((sum, step) => {
@@ -61,7 +68,7 @@ export async function runProjectScenarios(sourcePhotoId: string): Promise<Projec
       throw new Error(`«${scenario.name}»: запишите сценарий в редакторе.`);
     }
   }
-  if (!assignMacroChain(sourcePhotoId)) {
+  if (!assignMacroChain(sourcePhotoId, snapshot)) {
     throw new Error("Не удалось сохранить сценарии для выбранных фото.");
   }
 

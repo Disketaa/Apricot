@@ -757,23 +757,22 @@ fn meitu_node_point(
         {
             return None;
         }
-        let bounds = attrs.split_once("bounds=\"")?.1.split('"').next()?;
-        let values = bounds
-            .split(|c: char| !c.is_ascii_digit() && c != '-')
-            .filter(|value| !value.is_empty())
-            .map(str::parse)
-            .collect::<Result<Vec<i32>, _>>()
-            .ok()?;
-        let [left, top, right, bottom] = values.as_slice() else {
-            return None;
-        };
-        let (x, y) = (left.checked_add(*right)? / 2, top.checked_add(*bottom)? / 2);
-        (left < right
-            && top < bottom
-            && (frame[0]..frame[2]).contains(&x)
-            && (frame[1]..frame[3]).contains(&y))
-        .then_some((x, y))
+        let [left, top, right, bottom] = meitu_node_bounds(attrs)?;
+        let (x, y) = (left.checked_add(right)? / 2, top.checked_add(bottom)? / 2);
+        ((frame[0]..frame[2]).contains(&x) && (frame[1]..frame[3]).contains(&y)).then_some((x, y))
     })
+}
+
+fn meitu_node_bounds(attrs: &str) -> Option<[i32; 4]> {
+    let bounds = attrs.split_once("bounds=\"")?.1.split('"').next()?;
+    let values = bounds
+        .split(|c: char| !c.is_ascii_digit() && c != '-')
+        .filter(|value| !value.is_empty())
+        .map(str::parse)
+        .collect::<Result<Vec<i32>, _>>()
+        .ok()?;
+    let [left, top, right, bottom]: [i32; 4] = values.try_into().ok()?;
+    (left < right && top < bottom).then_some([left, top, right, bottom])
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -800,6 +799,98 @@ fn project_save_action(xml: &str, frame: [i32; 4]) -> Option<ProjectSaveAction> 
     .or_else(|| {
         meitu_control_point(xml, &["Сохранить", "Save"], toolbar).map(ProjectSaveAction::Save)
     })
+}
+
+fn meitu_confirmation_at(
+    xml: &str,
+    frame: [i32; 4],
+    point: (i32, i32),
+) -> Option<(&str, [i32; 4])> {
+    if point.0 < frame[0] + (frame[2] - frame[0]) * 3 / 4
+        || project_save_action(xml, frame).is_some()
+    {
+        return None;
+    }
+    let controls = || {
+        xml.split("<node ")
+            .filter_map(|node| node.split('>').next())
+            .filter(|attrs| {
+                attrs.contains("package=\"com.mt.mtxx.mtxx\"")
+                    && attrs.contains("enabled=\"true\"")
+                    && attrs.contains("clickable=\"true\"")
+            })
+    };
+    let cancel_bounds = controls().find_map(|attrs| {
+        let id = attrs.split_once("resource-id=\"")?.1.split('"').next()?;
+        if !["btn_cancel", "iv_cancel"].contains(&id.rsplit('/').next()?) {
+            return None;
+        }
+        let bounds = meitu_node_bounds(attrs)?;
+        (bounds[0] <= frame[0] + (frame[2] - frame[0]) / 4).then_some(bounds)
+    });
+    controls().find_map(|attrs| {
+        let id = attrs.split_once("resource-id=\"")?.1.split('"').next()?;
+        if id.is_empty() {
+            return None;
+        }
+        let [left, top, right, bottom] = meitu_node_bounds(attrs)?;
+        if !(left..right).contains(&point.0)
+            || !(top..bottom).contains(&point.1)
+            || left < frame[0] + (frame[2] - frame[0]) * 3 / 4
+            || right - left > (frame[2] - frame[0]) / 5
+        {
+            return None;
+        }
+        let explicit_confirm = ["Qg", "btn_ok", "btn_confirm", "iv_confirm", "btn_apply"]
+            .contains(&id.rsplit('/').next()?);
+        let paired_with_cancel = cancel_bounds
+            .is_some_and(|cancel| cancel[1].abs_diff(top) <= 8 && cancel[3].abs_diff(bottom) <= 8);
+        (explicit_confirm || paired_with_cancel).then_some((id, [left, top, right, bottom]))
+    })
+}
+
+fn replay_project_final_tap(
+    adb: &Path,
+    frame: [i32; 4],
+    x: f32,
+    y: f32,
+) -> Result<(i32, i32), String> {
+    let point = rel_pt(frame, x, y);
+    if x < 0.75 {
+        return adb_macro_tap_rel(adb, frame, x, y);
+    }
+    let before = read_macro_editor_ui(adb, Duration::from_secs(3));
+    let confirmation = before
+        .as_deref()
+        .and_then(|xml| meitu_confirmation_at(xml, frame, point));
+    let tapped = adb_macro_tap_rel(adb, frame, x, y)?;
+    if let Some(control) = confirmation {
+        std::thread::sleep(Duration::from_millis(450));
+        #[cfg(target_os = "windows")]
+        win32_window::focus_meitu();
+        if let Some(after) = read_macro_editor_ui(adb, Duration::from_secs(3))
+            && meitu_confirmation_at(&after, frame, point) == Some(control)
+            && get_macro_input_frame(adb).is_ok_and(|current| current == frame)
+        {
+            // Retry the recorded touch only if the same confirmation control remains.
+            let mut command = adb_cmd(adb);
+            command.args([
+                "shell",
+                "input",
+                "tap",
+                &point.0.to_string(),
+                &point.1.to_string(),
+            ]);
+            let result = run_command(&mut command, Duration::from_secs(COMMAND_TIMEOUT_SECS));
+            if !result.success {
+                return Err(describe_result(&result));
+            }
+            diag(&format!(
+                "replay: repeated recorded confirmation at {point:?}"
+            ));
+        }
+    }
+    Ok(tapped)
 }
 
 fn wait_for_project_save(adb: &Path) -> Result<ProjectSaveAction, String> {
@@ -2007,7 +2098,11 @@ pub async fn replay_meitu_macro(
             verify_macro_capture(capture_session_id.as_deref(), frame)?;
             match step.step_type.as_deref() {
                 None | Some("tap") => {
-                    let (abs_x, abs_y) = adb_macro_tap_rel(&adb, frame, step.x, step.y)?;
+                    let (abs_x, abs_y) = if project_progress.is_some() && index + 1 == count {
+                        replay_project_final_tap(&adb, frame, step.x, step.y)?
+                    } else {
+                        adb_macro_tap_rel(&adb, frame, step.x, step.y)?
+                    };
                     diag(&format!(
                         "replay tap: frame={frame:?} rel=({:.3}, {:.3}) abs=({abs_x}, {abs_y})",
                         step.x, step.y
@@ -2051,6 +2146,30 @@ mod meitu_window_tests {
     use super::*;
 
     const ACTIVITY: &str = "com.mt.mtxx.mtxx/com.meitu.mtxx.img.IMGMainActivity";
+
+    #[test]
+    fn project_retries_only_the_recorded_confirmation_control() {
+        let frame = [1093, 329, 1467, 1134];
+        let xml = r#"<hierarchy>
+            <node package="com.mt.mtxx.mtxx" enabled="true" clickable="true" resource-id="com.mt.mtxx.mtxx:id/btn_cancel" bounds="[1093,902][1133,946]"/>
+            <node package="com.mt.mtxx.mtxx" enabled="true" clickable="true" resource-id="com.mt.mtxx.mtxx:id/Qg" bounds="[1427,902][1467,946]"/>
+            <node package="com.mt.mtxx.mtxx" enabled="true" clickable="true" resource-id="com.mt.mtxx.mtxx:id/filter" bounds="[1370,986][1455,1118]"/>
+        </hierarchy>"#;
+        assert_eq!(
+            meitu_confirmation_at(xml, frame, (1447, 924)),
+            Some(("com.mt.mtxx.mtxx:id/Qg", [1427, 902, 1467, 946]))
+        );
+        assert_eq!(meitu_confirmation_at(xml, frame, (1447, 1090)), None);
+        assert_eq!(meitu_confirmation_at(xml, frame, (1112, 924)), None);
+        assert_eq!(
+            meitu_confirmation_at(
+                &xml.replace("enabled=\"true\"", "enabled=\"false\""),
+                frame,
+                (1447, 924)
+            ),
+            None
+        );
+    }
 
     #[test]
     fn project_save_uses_visible_top_button_without_other_toolbar_labels() {

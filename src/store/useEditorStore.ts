@@ -46,7 +46,7 @@ interface EditorState {
     photoId: string,
     update: (chain: ProjectMacroChain) => ProjectMacroChain
   ) => void;
-  assignMacroChain: (sourcePhotoId: string) => boolean;
+  assignMacroChain: (sourcePhotoId: string, snapshot: ProjectMacroChain) => boolean;
   selectNextPhoto: () => void;
   selectPrevPhoto: () => void;
   setProcessedPath: (photoId: string, processedPath: string) => void;
@@ -219,12 +219,14 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const chain = update(existing?.macroChain ?? EMPTY_MACRO_CHAIN);
       saveRecipes(project.id, { ...recipes, [photoId]: withMacroChain(photoId, existing, chain) });
     },
-    assignMacroChain: (sourcePhotoId) => {
+    assignMacroChain: (sourcePhotoId, chain) => {
       const { project, photos, recipes, selectedPhotoIds } = get();
       if (!project || !photos.some((photo) => photo.id === sourcePhotoId)) return false;
-      const chain = recipes[sourcePhotoId]?.macroChain ?? EMPTY_MACRO_CHAIN;
       if (!selectedPhotoIds.length || !chain.length) return false;
-      const next = { ...recipes };
+      const next = {
+        ...recipes,
+        [sourcePhotoId]: withMacroChain(sourcePhotoId, recipes[sourcePhotoId], chain),
+      };
       for (const id of selectedPhotoIds) {
         if (id === sourcePhotoId) continue;
         next[id] = withMacroChain(id, recipes[id], chain.map(duplicateMacro));

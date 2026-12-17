@@ -19,9 +19,13 @@ export const projectMacroModule = {
   defaultValues: {},
 } as const satisfies ToolModule;
 
-export const instantiateMacro = (source: NamedMacro, sourceMacroId = source.id): ProjectMacro => ({
+export const instantiateMacro = (
+  source: NamedMacro,
+  sourceMacroId = source.id,
+  instanceId: string = crypto.randomUUID()
+): ProjectMacro => ({
   ...source,
-  id: crypto.randomUUID(),
+  id: instanceId,
   sourceMacroId,
   appearance: source.appearance ? resolveMacroAppearance(source.appearance) : undefined,
   steps: source.steps.map((step) => ({ ...step })),
