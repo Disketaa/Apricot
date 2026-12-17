@@ -20,6 +20,7 @@ export const Viewport: React.FC = () => {
   const isProcessing = useEditorStore((state) => state.isProcessing);
   const isUpdatingPhotos = useEditorStore((state) => state.isUpdatingPhotos);
   const processingPhotoId = useEditorStore((state) => state.processingPhotoId);
+  const queuedPhotoIds = useEditorStore((state) => state.queuedPhotoIds);
   const batchProgress = useEditorStore((state) => state.batchProgress);
   const progress = useEditorStore((state) => state.progress);
 
@@ -48,18 +49,19 @@ export const Viewport: React.FC = () => {
   const isActivePhotoProcessing = isProcessing && processingPhotoId === activePhoto?.id;
   const isActivePhotoQueued =
     isProcessing &&
-    Boolean(activePhoto) &&
-    !activePhoto?.processedPath &&
-    processingPhotoId !== activePhoto?.id;
+    activePhoto !== null &&
+    !isActivePhotoProcessing &&
+    (queuedPhotoIds?.includes(activePhoto.id) ?? !activePhoto.processedPath);
   const isActivePhotoLocked = isActivePhotoProcessing || isActivePhotoQueued;
 
+  useLayoutEffect(() => {
+    etaInitializedRef.current = false;
+    setSmoothPercent(0);
+    setEtaLeft(0);
+  }, [processingPhotoId, isActivePhotoProcessing]);
+
   useEffect(() => {
-    if (!isActivePhotoProcessing) {
-      etaInitializedRef.current = false;
-      setSmoothPercent(0);
-      setEtaLeft(0);
-      return;
-    }
+    if (!isActivePhotoProcessing) return;
     if (progress) {
       setSmoothPercent((prev) => Math.max(prev, progress.percent));
       if (!etaInitializedRef.current && progress.etaSeconds > 0) {

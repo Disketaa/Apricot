@@ -63,12 +63,15 @@ export async function openPhotoInMeitu(
   });
 }
 
+export const openProjectPhotoInMeitu = (path: string) =>
+  loggedInvoke<MeituProcessResult>("open_photo_in_meitu", { path, projectScenario: true });
+
 export async function applyMeituAuto(params: MeituAutoParams): Promise<MeituProcessResult> {
   return loggedInvoke<MeituProcessResult>("apply_meitu_auto", { ...params });
 }
 
-export async function saveMeituPhoto(): Promise<MeituProcessResult> {
-  return loggedInvoke<MeituProcessResult>("save_meitu_photo");
+export async function saveMeituPhoto(projectScenario = false): Promise<MeituProcessResult> {
+  return loggedInvoke<MeituProcessResult>("save_meitu_photo", { projectScenario });
 }
 
 export function onMeituProgress(handler: (progress: MeituProgress) => void): Promise<UnlistenFn> {
@@ -129,7 +132,7 @@ export const replayMeituMacro = (
   steps: MeituMacroStep[],
   width: number,
   height: number,
-  captureSessionId: string
+  captureSessionId?: string
 ) => loggedInvoke<void>("replay_meitu_macro", { steps, width, height, captureSessionId });
 
 export const getMacroReferencePhoto = () => loggedInvoke<string>("macro_reference_photo");

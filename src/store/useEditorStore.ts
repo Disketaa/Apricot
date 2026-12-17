@@ -23,12 +23,14 @@ interface EditorState {
   selectedPhotoIds: string[];
   selectionAnchorId: string | null;
   isUpdatingPhotos: boolean;
+  pendingImportCount: number;
   recipes: Record<string, AdjustmentRecipe>;
   viewMode: ViewMode;
   logs: string[];
   selectedPresetId: string | null;
   isProcessing: boolean;
   processingPhotoId: string | null;
+  queuedPhotoIds: string[] | null;
   batchProgress: BatchProgress | null;
   progress: MeituProgress | null;
   setPhotos: (photos: PhotoItem[]) => void;
@@ -37,13 +39,14 @@ interface EditorState {
   selectAllPhotos: () => void;
   selectPhotoArea: (ids: string[], additive: boolean) => void;
   beginPhotoUpdate: () => boolean;
+  setPendingImportCount: (count: number) => void;
   finishPhotoUpdate: () => void;
   syncProjectPhotos: (project: Project, selectImported?: boolean) => number;
   updateMacroChain: (
     photoId: string,
     update: (chain: ProjectMacroChain) => ProjectMacroChain
   ) => void;
-  assignMacroChain: (sourcePhotoId: string) => void;
+  assignMacroChain: (sourcePhotoId: string) => boolean;
   selectNextPhoto: () => void;
   selectPrevPhoto: () => void;
   setProcessedPath: (photoId: string, processedPath: string) => void;
@@ -54,7 +57,8 @@ interface EditorState {
     isProcessing: boolean,
     progress?: MeituProgress | null,
     processingPhotoId?: string | null,
-    batchProgress?: BatchProgress | null
+    batchProgress?: BatchProgress | null,
+    queuedPhotoIds?: string[] | null
   ) => void;
   setProgress: (progress: MeituProgress | null) => void;
   updateRecipeValue: (
@@ -70,8 +74,10 @@ export const useEditorStore = create<EditorState>((set, get) => {
     set({ recipes });
     try {
       saveMacroRecipes(projectId, recipes);
+      return true;
     } catch (error) {
       get().addLog(`Не удалось сохранить сценарии проекта: ${String(error)}`);
+      return false;
     }
   };
 
@@ -98,6 +104,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
         activePhotoId,
         selectedPhotoIds: activePhotoId ? [activePhotoId] : [],
         selectionAnchorId: activePhotoId,
+        pendingImportCount: 0,
       });
     },
     photos: [],
@@ -105,12 +112,14 @@ export const useEditorStore = create<EditorState>((set, get) => {
     selectedPhotoIds: [],
     selectionAnchorId: null,
     isUpdatingPhotos: false,
+    pendingImportCount: 0,
     recipes: {},
     viewMode: "after",
     logs: [],
     selectedPresetId: "standard",
     isProcessing: false,
     processingPhotoId: null,
+    queuedPhotoIds: null,
     batchProgress: null,
     progress: null,
     setPhotos: (photos) =>
@@ -164,7 +173,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
       set({ isUpdatingPhotos: true });
       return true;
     },
-    finishPhotoUpdate: () => set({ isUpdatingPhotos: false }),
+    setPendingImportCount: (pendingImportCount) => set({ pendingImportCount }),
+    finishPhotoUpdate: () => set({ isUpdatingPhotos: false, pendingImportCount: 0 }),
     syncProjectPhotos: (project, selectImported = false) => {
       const state = get();
       if (state.project?.id !== project.id) return 0;
@@ -187,7 +197,14 @@ export const useEditorStore = create<EditorState>((set, get) => {
         (state.selectionAnchorId && ids.has(state.selectionAnchorId)
           ? state.selectionAnchorId
           : activePhotoId);
-      set({ project, photos: project.photos, activePhotoId, selectedPhotoIds, selectionAnchorId });
+      set({
+        project,
+        photos: project.photos,
+        activePhotoId,
+        selectedPhotoIds,
+        selectionAnchorId,
+        pendingImportCount: selectImported ? 0 : state.pendingImportCount,
+      });
       const recipeEntries = Object.entries(state.recipes);
       const remaining = recipeEntries.filter(([id]) => ids.has(id));
       if (remaining.length !== recipeEntries.length) {
@@ -204,16 +221,17 @@ export const useEditorStore = create<EditorState>((set, get) => {
     },
     assignMacroChain: (sourcePhotoId) => {
       const { project, photos, recipes, selectedPhotoIds } = get();
-      if (!project || !photos.some((photo) => photo.id === sourcePhotoId)) return;
-      const targets = selectedPhotoIds.filter((id) => id !== sourcePhotoId);
+      if (!project || !photos.some((photo) => photo.id === sourcePhotoId)) return false;
       const chain = recipes[sourcePhotoId]?.macroChain ?? EMPTY_MACRO_CHAIN;
-      if (!targets.length || !chain.length) return;
+      if (!selectedPhotoIds.length || !chain.length) return false;
       const next = { ...recipes };
-      for (const id of targets) {
+      for (const id of selectedPhotoIds) {
+        if (id === sourcePhotoId) continue;
         next[id] = withMacroChain(id, recipes[id], chain.map(duplicateMacro));
       }
-      saveRecipes(project.id, next);
-      get().addLog(`Цепочка назначена фото: ${targets.length}`);
+      if (!saveRecipes(project.id, next)) return false;
+      get().addLog(`Сценарии сохранены для фото: ${selectedPhotoIds.length}`);
+      return true;
     },
     selectNextPhoto: () =>
       set((state) => {
@@ -248,8 +266,9 @@ export const useEditorStore = create<EditorState>((set, get) => {
       isProcessing,
       progress = null,
       processingPhotoId = null,
-      batchProgress = null
-    ) => set({ isProcessing, progress, processingPhotoId, batchProgress }),
+      batchProgress = null,
+      queuedPhotoIds = null
+    ) => set({ isProcessing, progress, processingPhotoId, batchProgress, queuedPhotoIds }),
     setProgress: (progress) => set({ progress }),
     updateRecipeValue: (photoId, moduleId, key, value) =>
       set((state) => {

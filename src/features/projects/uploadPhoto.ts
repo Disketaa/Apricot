@@ -3,8 +3,14 @@ import { importProjectPhotos, listProjects, pickPhotos } from "@shared/lib/tauri
 import { useEditorStore } from "@/store/useEditorStore";
 
 export async function uploadPhoto(): Promise<void> {
-  const { project, addLog, beginPhotoUpdate, finishPhotoUpdate, syncProjectPhotos } =
-    useEditorStore.getState();
+  const {
+    project,
+    addLog,
+    beginPhotoUpdate,
+    finishPhotoUpdate,
+    setPendingImportCount,
+    syncProjectPhotos,
+  } = useEditorStore.getState();
   if (!project || !beginPhotoUpdate()) return;
 
   try {
@@ -15,6 +21,7 @@ export async function uploadPhoto(): Promise<void> {
       return;
     }
 
+    setPendingImportCount(selected.length);
     try {
       const updated = await importProjectPhotos(project.id, selected);
       const imported = syncProjectPhotos(updated, true);

@@ -21,6 +21,7 @@ interface Area {
 interface Gallery {
   footerRef: RefObject<HTMLElement | null>;
   scrollRef: RefObject<HTMLDivElement | null>;
+  rowRef: RefObject<HTMLDivElement | null>;
   previewSelection: ReadonlySet<string> | null;
 }
 
@@ -43,6 +44,7 @@ export function PhotoSelectionSurface({
 }) {
   const footerRef = useRef<HTMLElement>(null);
   const scrollRef = useRef<HTMLDivElement>(null);
+  const rowRef = useRef<HTMLDivElement>(null);
   const start = useRef<{ pointerId: number; x: number; y: number; additive: boolean } | null>(null);
   const dragged = useRef(false);
   const [area, setArea] = useState<Area | null>(null);
@@ -64,12 +66,14 @@ export function PhotoSelectionSurface({
 
   function intersectingIds(box: Area, surface: HTMLDivElement) {
     const scroll = scrollRef.current;
-    if (!scroll) return [];
+    const row = rowRef.current;
+    if (!scroll || !row) return [];
     const bounds = surface.getBoundingClientRect();
     const gallery = scroll.getBoundingClientRect();
-    const top = gallery.top - bounds.top;
-    const height = Math.min(FILMSTRIP_PHOTO_SIZE, scroll.clientHeight);
-    if (box.top >= top + height || box.bottom <= top) return [];
+    const thumbnails = row.getBoundingClientRect();
+    const top = thumbnails.top - bounds.top;
+    const bottom = Math.min(thumbnails.bottom, gallery.top + scroll.clientHeight) - bounds.top;
+    if (box.top >= bottom || box.bottom <= top) return [];
     const left = gallery.left - bounds.left;
     const firstX = Math.max(box.left, left) - left + scroll.scrollLeft;
     const lastX = Math.min(box.right, left + scroll.clientWidth) - left + scroll.scrollLeft;
@@ -150,7 +154,7 @@ export function PhotoSelectionSurface({
   }
 
   return (
-    <GalleryContext.Provider value={{ footerRef, scrollRef, previewSelection }}>
+    <GalleryContext.Provider value={{ footerRef, scrollRef, rowRef, previewSelection }}>
       <div
         className={className}
         onPointerDownCapture={handlePointerDown}

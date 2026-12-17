@@ -1,0 +1,120 @@
+import { enabledSteps } from "@features/meitu/macroModel";
+import {
+  openProjectPhotoInMeitu,
+  replayMeituMacro,
+  saveMeituPhoto,
+  saveProjectResult,
+  settleMeituWindow,
+  stopMeitu,
+} from "@shared/lib/tauri";
+
+import { useEditorStore } from "@/store/useEditorStore";
+
+interface ProjectRunResult {
+  total: number;
+  saved: number;
+  failures: string[];
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error);
+}
+
+export async function runProjectScenarios(sourcePhotoId: string): Promise<ProjectRunResult> {
+  const {
+    project,
+    photos,
+    recipes,
+    selectedPhotoIds,
+    isProcessing,
+    isUpdatingPhotos,
+    assignMacroChain,
+    setProcessing,
+    setProgress,
+    setActivePhotoId,
+    setViewMode,
+    syncProjectPhotos,
+    addLog,
+  } = useEditorStore.getState();
+
+  if (!project || isProcessing || isUpdatingPhotos) {
+    throw new Error("Сейчас нельзя запустить обработку проекта.");
+  }
+  const targets = photos.filter((photo) => selectedPhotoIds.includes(photo.id));
+  const scenarios = (recipes[sourcePhotoId]?.macroChain ?? []).map((scenario) => ({
+    ...scenario,
+    steps: enabledSteps(scenario),
+  }));
+  if (!targets.length || !scenarios.length) {
+    throw new Error("Выберите фотографии и сценарии.");
+  }
+  for (const scenario of scenarios) {
+    if (!scenario.steps.length || scenario.steps.length > 200) {
+      throw new Error(`«${scenario.name}»: нужно от 1 до 200 включённых действий.`);
+    }
+    if (!scenario.width || !scenario.height) {
+      throw new Error(`«${scenario.name}»: запишите сценарий в редакторе.`);
+    }
+  }
+  if (!assignMacroChain(sourcePhotoId)) {
+    throw new Error("Не удалось сохранить сценарии для выбранных фото.");
+  }
+
+  const total = targets.length;
+  const targetIds = targets.map((photo) => photo.id);
+  const failures: string[] = [];
+  let saved = 0;
+  setViewMode("after");
+  try {
+    for (const [index, photo] of targets.entries()) {
+      setProcessing(
+        true,
+        { stage: "Открытие фото в Meitu…", percent: 2, etaSeconds: 0 },
+        photo.id,
+        { current: index + 1, total },
+        targetIds.slice(index + 1)
+      );
+      setActivePhotoId(photo.id);
+      try {
+        const opened = await openProjectPhotoInMeitu(photo.path);
+        opened.logs.forEach(addLog);
+        await settleMeituWindow().catch((error: unknown) =>
+          addLog(`Не удалось вернуть фокус Apricot: ${errorMessage(error)}`)
+        );
+
+        for (const [scenarioIndex, scenario] of scenarios.entries()) {
+          setProgress({
+            stage: scenario.name,
+            percent: 48 + Math.floor((44 * scenarioIndex) / scenarios.length),
+            etaSeconds: 0,
+          });
+          await replayMeituMacro(scenario.steps, scenario.width, scenario.height);
+        }
+
+        setProgress({ stage: "Сохранение результата…", percent: 94, etaSeconds: 0 });
+        const exported = await saveMeituPhoto(true);
+        exported.logs.forEach(addLog);
+        if (!exported.processedPath) throw new Error("Meitu не вернула сохранённое фото.");
+        const updatedProject = await saveProjectResult(
+          project.id,
+          photo.id,
+          exported.processedPath
+        );
+        syncProjectPhotos(updatedProject);
+        setProgress({ stage: "Результат сохранён", percent: 100, etaSeconds: 0 });
+        saved++;
+      } catch (error) {
+        const failure = `${photo.name}: ${errorMessage(error)}`;
+        failures.push(failure);
+        addLog(failure);
+      } finally {
+        await stopMeitu().catch((error: unknown) =>
+          addLog(`Не удалось закрыть Meitu: ${errorMessage(error)}`)
+        );
+      }
+    }
+  } finally {
+    setProcessing(false);
+  }
+  return { total, saved, failures };
+}

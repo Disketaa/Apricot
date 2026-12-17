@@ -1,5 +1,6 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
+use std::time::{Duration, Instant};
 use tauri::Emitter;
 
 use crate::commands::adb_connection::{
@@ -704,17 +705,18 @@ fn classify_macro_editor_ui(xml: &str) -> MacroEditorUi {
     }
 }
 
+fn read_macro_editor_ui(adb: &Path, timeout: std::time::Duration) -> Option<String> {
+    let mut cmd = adb_cmd(adb);
+    cmd.args(["shell", "rm -f /data/local/tmp/apricot-meitu-ready.xml; uiautomator dump /data/local/tmp/apricot-meitu-ready.xml && cat /data/local/tmp/apricot-meitu-ready.xml; rm -f /data/local/tmp/apricot-meitu-ready.xml"]);
+    let result = run_command(&mut cmd, timeout);
+    (result.success && result.stdout.contains("</hierarchy>")).then_some(result.stdout)
+}
+
 fn inspect_macro_editor_ui(adb: &Path, timeout: std::time::Duration) -> MacroEditorUi {
     let started = std::time::Instant::now();
     let inspect = |budget| {
-        let mut cmd = adb_cmd(adb);
-        cmd.args(["shell", "rm -f /data/local/tmp/apricot-meitu-ready.xml; uiautomator dump /data/local/tmp/apricot-meitu-ready.xml && cat /data/local/tmp/apricot-meitu-ready.xml; rm -f /data/local/tmp/apricot-meitu-ready.xml"]);
-        let result = run_command(&mut cmd, budget);
-        if result.success {
-            classify_macro_editor_ui(&result.stdout)
-        } else {
-            MacroEditorUi::Loading
-        }
+        read_macro_editor_ui(adb, budget)
+            .map_or(MacroEditorUi::Loading, |xml| classify_macro_editor_ui(&xml))
     };
     let state = inspect(timeout);
     if state != MacroEditorUi::Loading {
@@ -729,6 +731,150 @@ fn inspect_macro_editor_ui(adb: &Path, timeout: std::time::Duration) -> MacroEdi
     }
     let _ = started;
     state
+}
+
+fn wait_for_project_editor(adb: &Path) -> Result<String, String> {
+    for _ in 0..2 {
+        if let Some(xml) = read_macro_editor_ui(adb, Duration::from_secs(COMMAND_TIMEOUT_SECS))
+            && classify_macro_editor_ui(&xml) == MacroEditorUi::Ready
+        {
+            return Ok(xml);
+        }
+    }
+    Err("Сценарий должен начаться и завершиться в основном редакторе Meitu.".into())
+}
+
+fn meitu_control_point(xml: &str, labels: &[&str], frame: [i32; 4]) -> Option<(i32, i32)> {
+    xml.split("<node ").find_map(|node| {
+        let attrs = node.split('>').next()?;
+        if !attrs.contains("package=\"com.mt.mtxx.mtxx\"")
+            || !attrs.contains("enabled=\"true\"")
+            || !labels.iter().any(|label| {
+                attrs.contains(&format!("text=\"{label}\""))
+                    || attrs.contains(&format!("content-desc=\"{label}\""))
+            })
+        {
+            return None;
+        }
+        let bounds = attrs.split_once("bounds=\"")?.1.split('"').next()?;
+        let values = bounds
+            .split(|c: char| !c.is_ascii_digit() && c != '-')
+            .filter(|value| !value.is_empty())
+            .map(str::parse)
+            .collect::<Result<Vec<i32>, _>>()
+            .ok()?;
+        let [left, top, right, bottom] = values.as_slice() else {
+            return None;
+        };
+        let (x, y) = (left.checked_add(*right)? / 2, top.checked_add(*bottom)? / 2);
+        (left < right
+            && top < bottom
+            && (frame[0]..frame[2]).contains(&x)
+            && (frame[1]..frame[3]).contains(&y))
+        .then_some((x, y))
+    })
+}
+
+fn recent_meitu_exports(adb: &Path) -> Result<Vec<String>, String> {
+    let mut command = adb_cmd(adb);
+    command.args([
+        "shell",
+        "find /sdcard/DCIM /sdcard/Pictures /sdcard/MTXX -maxdepth 3 -type f \
+         \\( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.webp' \\) \
+         ! -path '*/Apricot/*' -exec stat -c '%Y|%s|%n' {} + 2>/dev/null \
+         | sort -t '|' -k1,1nr | head -n 16",
+    ]);
+    let result = run_command(&mut command, Duration::from_secs(COMMAND_TIMEOUT_SECS));
+    if !result.success {
+        return Err(describe_result(&result));
+    }
+    Ok(result.stdout.lines().map(str::to_owned).collect())
+}
+
+fn save_project_scenario_photo(adb: &Path, logs: &mut Vec<String>) -> Result<String, String> {
+    let xml = wait_for_project_editor(adb)?;
+    let frame = get_macro_input_frame(adb)?;
+    let labels = ["Сохранить", "Save"];
+    let save = meitu_control_point(&xml, &labels, frame)
+        .ok_or("Кнопка «Сохранить» не найдена в редакторе Meitu")?;
+    let before = recent_meitu_exports(adb)?;
+    adb_tap_xy(adb, save.0, save.1)?;
+
+    let started = Instant::now();
+    let mut confirmation_checked = false;
+    let mut previous = None;
+    while started.elapsed() < Duration::from_secs(14) {
+        std::thread::sleep(Duration::from_millis(450));
+        let current = recent_meitu_exports(adb)?
+            .into_iter()
+            .find(|file| !before.contains(file));
+        if let Some(file) = current.as_deref()
+            && previous.as_deref() == Some(file)
+        {
+            let mut fields = file.splitn(3, '|');
+            fields.next();
+            let size: u64 = fields
+                .next()
+                .and_then(|size| size.parse().ok())
+                .unwrap_or(0);
+            let remote = fields.next().unwrap_or_default();
+            if size > 0 && !remote.is_empty() {
+                let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
+                    .parent()
+                    .ok_or("Project directory not found")?
+                    .join("projects")
+                    .join(".meitu-temp");
+                std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
+                let extension = Path::new(remote)
+                    .extension()
+                    .and_then(|ext| ext.to_str())
+                    .unwrap_or("jpg");
+                let stamp = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_err(|error| error.to_string())?
+                    .as_nanos();
+                let local = directory.join(format!("scenario_{stamp}.{extension}"));
+                let mut pull = adb_cmd(adb);
+                pull.args(["pull", remote]).arg(&local);
+                let result = run_command(&mut pull, Duration::from_secs(30));
+                if result.success
+                    && std::fs::metadata(&local).is_ok_and(|metadata| metadata.len() == size)
+                {
+                    let local = local.to_string_lossy().into_owned();
+                    logs.push(format!("Сохранено: {local}"));
+                    return Ok(local);
+                }
+                let _ = std::fs::remove_file(local);
+                return Err("Не удалось получить сохранённое фото из Meitu".into());
+            }
+        }
+        if current.is_none() && !confirmation_checked && started.elapsed() >= Duration::from_secs(2)
+        {
+            confirmation_checked = true;
+            if let Some(xml) = read_macro_editor_ui(adb, Duration::from_secs(COMMAND_TIMEOUT_SECS))
+            {
+                let quick_save = [
+                    "Быстрое сохранение",
+                    "Quick Save",
+                    "Quick save",
+                    "Сохранить в альбом",
+                    "Save to album",
+                ];
+                let confirm = meitu_control_point(&xml, &quick_save, frame).or_else(|| {
+                    (classify_macro_editor_ui(&xml) != MacroEditorUi::Ready)
+                        .then(|| meitu_control_point(&xml, &labels, frame))
+                        .flatten()
+                });
+                if let Some((x, y)) = confirm
+                    && (x, y) != save
+                {
+                    adb_tap_xy(adb, x, y)?;
+                }
+            }
+        }
+        previous = current;
+    }
+    Err("Meitu не создала файл результата. Проверьте, где заканчивается сценарий.".into())
 }
 
 fn macro_photo_patch_is_ready(patch: &[u8]) -> bool {
@@ -1051,27 +1197,33 @@ pub async fn open_photo_in_meitu(
     app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     path: String,
-    params: AutoValues,
+    params: Option<AutoValues>,
     calibration: Option<bool>,
     capture_session_id: Option<String>,
+    project_scenario: Option<bool>,
 ) -> Result<MeituProcessResult, String> {
+    let project_scenario = project_scenario.unwrap_or(false);
+    let small = calibration.unwrap_or(false) || project_scenario;
     let result = tauri::async_runtime::spawn_blocking(move || {
         let mut logs = Vec::new();
         let adb = adb_path()?;
-        let small = calibration.unwrap_or(false);
-        if small && capture_session_id.is_none() {
+        if small && !project_scenario && capture_session_id.is_none() {
             return Err("Для сценария требуется активная сессия захвата Meitu".into());
         }
         diag(&format!(
             "▶ open_photo_in_meitu: path={path:?} calibration={small} adb={adb:?}"
         ));
 
-        let mut last_percent: u8 = 0;
-        emit_stage_progress(&app, "Подключение к WSA и Meitu...", 10, 15, &mut last_percent);
+        let mut last_percent = 0;
+        let mut emit_open_stage = |stage, percent, eta| {
+            let percent = if project_scenario { percent / 2 } else { percent };
+            emit_stage_progress(&app, stage, percent, eta, &mut last_percent);
+        };
+        emit_open_stage("Подключение к WSA и Meitu...", 10, 15);
         ensure_adb_connected(&adb)?;
         diag("этап: ADB подключён");
         if small {
-            emit_stage_progress(&app, "Очистка временных данных сессии...", 14, 13, &mut last_percent);
+            emit_open_stage("Очистка временных данных сессии...", 14, 13);
             force_stop_meitu().map_err(|e| format!("Не удалось остановить Meitu перед очисткой: {e}"))?;
             let started = std::time::Instant::now();
             clear_meitu_session_temp(&adb)
@@ -1081,7 +1233,7 @@ pub async fn open_photo_in_meitu(
                 started.elapsed()
             ));
         }
-        emit_stage_progress(&app, "Проверка процесса Meitu...", 18, 12, &mut last_percent);
+        emit_open_stage("Проверка процесса Meitu...", 18, 12);
         if ensure_meitu_running(&adb, small)? {
             logs.push("Meitu был закрыт — выполнен автозапуск".to_string());
             diag("этап: Meitu был не запущен, выполнен автозапуск");
@@ -1089,7 +1241,7 @@ pub async fn open_photo_in_meitu(
             diag("этап: Meitu уже запущен");
         }
 
-        emit_stage_progress(&app, "Отправка фото в Android...", 25, 10, &mut last_percent);
+        emit_open_stage("Отправка фото в Android...", 25, 10);
         let src_path = Path::new(&path);
         let ext = src_path.extension().and_then(|e| e.to_str()).unwrap_or("jpg");
         let file_name = format!(
@@ -1168,7 +1320,7 @@ pub async fn open_photo_in_meitu(
         let content_uri = format!("content://media/external/images/media/{id}");
         diag(&format!("этап: MediaStore id={id}, uri={content_uri}"));
 
-        emit_stage_progress(&app, "Открытие редактора Meitu...", 40, 8, &mut last_percent);
+        emit_open_stage("Открытие редактора Meitu...", 40, 8);
         let intent_started = std::time::Instant::now();
         let start = adb_cmd(&adb)
             .args([
@@ -1208,7 +1360,7 @@ pub async fn open_photo_in_meitu(
         if small { win32_window::ensure_meitu_small(); } else { win32_window::ensure_meitu_maximized(); }
 
         if small {
-            emit_stage_progress(&app, "Ожидание редактора Meitu...", 55, 8, &mut last_percent);
+            emit_open_stage("Ожидание редактора Meitu...", 55, 8);
             // One dumpsys per iteration; overall 30 s deadline including ADB
             // time (a cold WSA start of Meitu can easily exceed 10 s); each
             // dumpsys capped at 5 s and at the remaining budget.
@@ -1265,7 +1417,7 @@ pub async fn open_photo_in_meitu(
                                     win32_window::MEITU_EDITOR_WIDTH,
                                     win32_window::MEITU_EDITOR_HEIGHT,
                                 ));
-                                emit_stage_progress(&app, "Проверка готовности редактора...", 65, 6, &mut last_percent);
+                                emit_open_stage("Проверка готовности редактора...", 65, 6);
                                 let ui_timeout = deadline.saturating_duration_since(std::time::Instant::now())
                                     .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
                                 if ui_timeout.is_zero() { break; }
@@ -1290,18 +1442,20 @@ pub async fn open_photo_in_meitu(
                                     }
                                     MacroEditorUi::Ready => {}
                                 }
-                                emit_stage_progress(&app, "Стабилизация кадра фото...", 78, 4, &mut last_percent);
+                                emit_open_stage("Стабилизация кадра фото...", 78, 4);
                                 let remaining = deadline.saturating_duration_since(std::time::Instant::now())
                                     .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
                                 if remaining.is_zero() { break; }
-                                let patch = match capture_session_id.as_deref() {
-                                    Some(id) => {
+                                let patch = if project_scenario {
+                                    // Projects need the same editor-ready barrier without a live canvas.
+                                    sample_center_patch_timeout(&adb, f, remaining)
+                                } else {
+                                    capture_session_id.as_deref().and_then(|id| {
                                         crate::commands::meitu_live_capture::macro_capture_set_editor_frame(id, f)
                                             .and_then(|_| crate::commands::meitu_live_capture::macro_capture_center_patch(id, intent_started))
-                                    },
-                                    None => None,
+                                    })
                                 };
-                                let Some(patch) = patch.filter(|p| macro_photo_patch_is_ready(p)) else {
+                                let Some(patch) = patch.filter(|p| project_scenario || macro_photo_patch_is_ready(p)) else {
                                     previous = None;
                                     continue;
                                 };
@@ -1356,7 +1510,7 @@ pub async fn open_photo_in_meitu(
                     win32_window::MEITU_EDITOR_HEIGHT
                 )
             })?;
-            emit_stage_progress(&app, "Синхронизация превью...", 92, 2, &mut last_percent);
+            emit_open_stage(if project_scenario { "Редактор готов" } else { "Синхронизация превью..." }, 92, 2);
             diag(&format!(
                 "этап (calibration): requested_window='' ''{}x{}, android_frame={frame:?}, android_size={}x{}, готово",
                 win32_window::MEITU_WINDOW_WIDTH,
@@ -1441,7 +1595,7 @@ pub async fn open_photo_in_meitu(
                     apply_auto_values(
                         &adb,
                         frame,
-                        params,
+                        params.ok_or("Не заданы параметры автообработки Meitu")?,
                         &mut logs,
                     )?;
                     emit_progress(&app, "Автосохранение результата...", 92, 1);
@@ -1475,9 +1629,7 @@ pub async fn open_photo_in_meitu(
     })
     .await
     .map_err(|e| e.to_string());
-    if calibration == Some(true)
-        && let Err(error) = window.set_focus()
-    {
+    if small && let Err(error) = window.set_focus() {
         diag(&format!("Could not restore Apricot focus: {error}"));
     }
     result?
@@ -1524,13 +1676,19 @@ pub async fn apply_meitu_auto(
 }
 
 #[tauri::command]
-pub async fn save_meitu_photo() -> Result<MeituProcessResult, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+pub async fn save_meitu_photo(
+    project_scenario: Option<bool>,
+) -> Result<MeituProcessResult, String> {
+    tauri::async_runtime::spawn_blocking(move || {
         let mut logs = Vec::new();
         let adb = adb_path()?;
         ensure_adb_connected(&adb)?;
-        let frame = get_meitu_frame(&adb)?;
-        let processed_path = save_meitu_photo_internal(&adb, frame, &mut logs)?;
+        let processed_path = if project_scenario.unwrap_or(false) {
+            Some(save_project_scenario_photo(&adb, &mut logs)?)
+        } else {
+            let frame = get_meitu_frame(&adb)?;
+            save_meitu_photo_internal(&adb, frame, &mut logs)?
+        };
         Ok(MeituProcessResult {
             processed_path,
             logs,
@@ -1684,6 +1842,9 @@ pub async fn replay_meitu_macro(
             return Err("Макрос должен содержать от 1 до 200 шагов".into());
         }
         let adb = adb_path()?;
+        if capture_session_id.is_none() {
+            wait_for_project_editor(&adb)?;
+        }
         for step in steps {
             if !step.x.is_finite()
                 || !step.y.is_finite()

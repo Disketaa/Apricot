@@ -7,6 +7,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 import { useEditorStore } from "@/store/useEditorStore";
 
 import { EMPTY_MACRO_CHAIN, instantiateMacro, projectMacroModule } from "./projectMacroModel";
+import { runProjectScenarios } from "./runProjectScenarios";
 
 function ScenarioPosition({ position }: { position?: number }) {
   const previous = useRef(position);
@@ -28,14 +29,21 @@ function ScenarioPosition({ position }: { position?: number }) {
 
 export function ProjectMacroPanel() {
   const [scenarios] = useState(loadMacros);
+  const [resultMessage, setResultMessage] = useState("");
   const activePhotoId = useEditorStore((state) => state.activePhotoId);
   const selectedIds = useEditorStore((state) => state.selectedPhotoIds);
+  const isProcessing = useEditorStore((state) => state.isProcessing);
+  const isUpdatingPhotos = useEditorStore((state) => state.isUpdatingPhotos);
   const chain = useEditorStore(
     (state) => (activePhotoId && state.recipes[activePhotoId]?.macroChain) || EMPTY_MACRO_CHAIN
   );
   const updateChain = useEditorStore((state) => state.updateMacroChain);
-  const assignChain = useEditorStore((state) => state.assignMacroChain);
-  const canAssign = chain.length > 0 && selectedIds.some((id) => id !== activePhotoId);
+  const canApply =
+    activePhotoId !== null &&
+    chain.length > 0 &&
+    selectedIds.length > 0 &&
+    !isProcessing &&
+    !isUpdatingPhotos;
 
   const tiles = new Map(scenarios.map((scenario) => [scenario.id, scenario]));
   const positions = new Map<string, number>();
@@ -77,7 +85,7 @@ export function ProjectMacroPanel() {
                   accent={appearance.color}
                   variant="secondary"
                   tile
-                  disabled={!activePhotoId}
+                  disabled={!activePhotoId || isProcessing}
                   onClick={() => {
                     if (!activePhotoId) return;
                     updateChain(activePhotoId, (current) =>
@@ -98,11 +106,30 @@ export function ProjectMacroPanel() {
       {tiles.size > 0 && !activePhotoId && (
         <p className="text-xs text-white/60">Добавьте фото, чтобы выбрать сценарии.</p>
       )}
-      {activePhotoId && canAssign && (
-        <StudioButton
-          label="Назначить выделенным фото"
-          onClick={() => assignChain(activePhotoId)}
-        />
+      <StudioButton
+        label={isProcessing ? "Обработка…" : "Применить"}
+        description="Запустить выбранные сценарии и сохранить результаты"
+        variant="secondary"
+        accent="apricot"
+        disabled={!canApply}
+        onClick={async () => {
+          if (!canApply) return;
+          setResultMessage("");
+          try {
+            const result = await runProjectScenarios(activePhotoId);
+            const summary = `Сохранено фото: ${result.saved} из ${result.total}`;
+            setResultMessage(
+              result.failures.length ? `${summary}. ${result.failures[0]}` : summary
+            );
+          } catch (error) {
+            setResultMessage(error instanceof Error ? error.message : String(error));
+          }
+        }}
+      />
+      {resultMessage && (
+        <p role="status" className="break-words text-xs text-white/60 tabular-nums">
+          {resultMessage}
+        </p>
       )}
     </StudioSection>
   );
