@@ -16,6 +16,17 @@ const queueLifecycle = <T>(operation: () => Promise<T>): Promise<T> => {
   return result;
 };
 
+// A freshly created (or resized) window surface captures as uniformly black
+// until the editor paints for the first time. Such frames must never reach
+// the canvas, the readiness barrier, or saved snapshots.
+const hasFrameContent = (pixels: Uint8ClampedArray) => {
+  const stride = Math.max(4, ((pixels.length / 4 / 256) | 0) * 4);
+  for (let i = 0; i < pixels.length; i += stride) {
+    if (pixels[i] > 16 || pixels[i + 1] > 16 || pixels[i + 2] > 16) return true;
+  }
+  return false;
+};
+
 export const useMeituLiveCapture = (active: boolean, editorReady: boolean) => {
   const canvas = useRef<HTMLCanvasElement>(null);
   const ready = useRef(false);
@@ -44,6 +55,14 @@ export const useMeituLiveCapture = (active: boolean, editorReady: boolean) => {
           const width = header.getUint32(0, true);
           const height = header.getUint32(4, true);
           if (width && height && frame.byteLength === 16 + width * height * 4) {
+            const pixels = new Uint8ClampedArray(frame, 16);
+            if (!hasFrameContent(pixels)) {
+              // Skip the frame entirely: keep the last painted canvas state
+              // and do not advance the sequence, so freshness checks wait
+              // for the first frame with real content.
+              if (!disposed) animation = requestAnimationFrame(() => void draw());
+              return;
+            }
             if (editorReadyRef.current && (width !== 374 || height !== 805)) {
               await refreshMeituCaptureGeometry(id);
               if (!disposed) animation = requestAnimationFrame(() => void draw());
@@ -51,11 +70,7 @@ export const useMeituLiveCapture = (active: boolean, editorReady: boolean) => {
             }
             if (surface.width !== width) surface.width = width;
             if (surface.height !== height) surface.height = height;
-            context.putImageData(
-              new ImageData(new Uint8ClampedArray(frame, 16), width, height),
-              0,
-              0
-            );
+            context.putImageData(new ImageData(pixels, width, height), 0, 0);
             surface.style.visibility = "visible";
             if (!ready.current) {
               ready.current = true;

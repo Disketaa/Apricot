@@ -778,7 +778,14 @@ export const MeituMacroPanel: React.FC = () => {
                           className={`macro-step-row cursor-pointer relative flex min-w-0 items-center gap-3 overflow-hidden rounded-lg bg-white/[0.03] p-3 ${
                             step.enabled ? "" : "opacity-60"
                           }`}
-                          onMouseEnter={() => setHoveredStepId(step.id)}
+                          onMouseEnter={() => {
+                            setHoveredStepId(step.id);
+                            // Hover moves the timeline playhead to this action
+                            // and shows its frame, outside of a live session.
+                            // Sticky: leaving to the gap between rows keeps the
+                            // last position, so crossing gaps does not flicker.
+                            if (!started) setFocusedStepId(step.id);
+                          }}
                           onMouseLeave={() => setHoveredStepId(null)}
                           onClick={(event) => {
                             if (
