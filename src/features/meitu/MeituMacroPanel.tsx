@@ -1,7 +1,9 @@
 import {
   getMacroReferencePhoto,
+  onMeituProgress,
   openPhotoInMeitu,
   replayMeituMacro,
+  settleMeituWindow,
   stopMeitu,
   swipeMeituPreview,
   tapMeituPreview,
@@ -224,6 +226,26 @@ export const MeituMacroPanel: React.FC = () => {
   const [error, setError] = useState("");
   const [timelineWarning, setTimelineWarning] = useState("");
   const [sessionMode, setSessionMode] = useState<"recording" | "preview" | null>(null);
+  // Startup progress driven by Rust `meitu://progress` events; kept monotonic
+  // within one launch. 100% is only shown after the editor-ready barrier.
+  const [startupProgress, setStartupProgress] = useState<{
+    percent: number;
+    stage: string;
+  } | null>(null);
+  const startupPercentRef = useRef(0);
+  useEffect(() => {
+    if (openingMode === null) return;
+    let active = true;
+    const unlistenPromise = onMeituProgress((progress) => {
+      if (!active || progress.percent < startupPercentRef.current) return;
+      startupPercentRef.current = progress.percent;
+      setStartupProgress({ percent: progress.percent, stage: progress.stage });
+    });
+    return () => {
+      active = false;
+      void unlistenPromise.then((unlisten) => unlisten());
+    };
+  }, [openingMode]);
   const liveCapture = useMeituLiveCapture(
     sessionMode !== null || openingMode !== null,
     sessionMode !== null
@@ -276,6 +298,11 @@ export const MeituMacroPanel: React.FC = () => {
     setBusy(true);
     setProcessing(true);
     setError("");
+    startupPercentRef.current = 0;
+    setStartupProgress({
+      percent: 0,
+      stage: replay ? "Запуск сценария…" : "Запуск Meitu…",
+    });
     const openingStarted = performance.now();
     try {
       const referencePath = await getMacroReferencePhoto();
@@ -294,6 +321,16 @@ export const MeituMacroPanel: React.FC = () => {
         MEITU_EDITOR_HEIGHT
       );
       console.info("[Apricot][scenario] свежий кадр готов:", Date.now());
+      // Ready barrier passed: Meitu goes below Apricot and focus returns to
+      // Apricot, once per launch, without minimizing or hiding Meitu.
+      await settleMeituWindow().catch((stackingError: unknown) =>
+        console.warn(
+          "[Apricot][scenario] не удалось переместить Meitu под Apricot:",
+          stackingError
+        )
+      );
+      startupPercentRef.current = 100;
+      setStartupProgress({ percent: 100, stage: "Готово" });
       const p = { width: MEITU_EDITOR_WIDTH, height: MEITU_EDITOR_HEIGHT };
       const startedAt = performance.now();
       const existing = await listMacroFrames(scenarioId).catch((e: unknown) => {
@@ -314,6 +351,9 @@ export const MeituMacroPanel: React.FC = () => {
         height: m.steps.length ? m.height : p.height,
       }));
       setSessionMode(replay ? "preview" : "recording");
+      // Keep the 100% overlay visible until the preview blur transition ends,
+      // then remove the whole loading overlay.
+      await waitPreviewSettled(liveCapture.canvas.current);
       console.info(
         "[Apricot][scenario] редактор готов, мс:",
         Math.round(performance.now() - openingStarted)
@@ -991,7 +1031,7 @@ export const MeituMacroPanel: React.FC = () => {
                   <div className="flex min-h-0 flex-1 items-center justify-center">
                     {(started && sessionRef.current?.scenarioId === selectedId) || openingMode ? (
                       <div
-                        className={`meitu-preview-box ${sessionMode === "preview" ? "meitu-preview-box--playing" : "meitu-preview-box--recording"}`}
+                        className={`meitu-preview-box ${openingMode ? "meitu-preview-box--loading" : sessionMode === "preview" ? "meitu-preview-box--playing" : "meitu-preview-box--recording"}`}
                       >
                         <StudioImageSurface
                           src=""
@@ -1021,6 +1061,26 @@ export const MeituMacroPanel: React.FC = () => {
                             void swipe(x, y, x2, y2, durationMs)
                           }
                         />
+                        {openingMode && startupProgress && (
+                          <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
+                            <div className="flex w-3/5 min-w-40 flex-col gap-2 rounded-[12px] border border-white/[0.10] bg-[#1C1C1E]/85 p-3 backdrop-blur-xl">
+                              <div className="flex items-baseline justify-between gap-2 text-[12px]">
+                                <span className="truncate text-white/90">
+                                  {startupProgress.stage}
+                                </span>
+                                <span className="shrink-0 text-white/55 tabular-nums">
+                                  {startupProgress.percent}%
+                                </span>
+                              </div>
+                              <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                                <div
+                                  className="h-full rounded-full bg-[#FB9F3A] transition-all duration-300"
+                                  style={{ width: `${startupProgress.percent}%` }}
+                                />
+                              </div>
+                            </div>
+                          </div>
+                        )}
                       </div>
                     ) : timelineFrames.length && !openingMode ? (
                       <MacroHistoryPreview

@@ -33,6 +33,21 @@ fn emit_progress(app: &tauri::AppHandle, stage: &str, percent: u8, eta_seconds: 
     );
 }
 
+/// Emits a stage only when its percent is higher than anything already sent,
+/// so the client-side progress stays monotonic within one launch.
+fn emit_stage_progress(
+    app: &tauri::AppHandle,
+    stage: &str,
+    percent: u8,
+    eta_seconds: u8,
+    last_percent: &mut u8,
+) {
+    if percent > *last_percent {
+        *last_percent = percent;
+        emit_progress(app, stage, percent, eta_seconds);
+    }
+}
+
 /// Diagnostics written to the terminal running `cargo run` / the dev app.
 fn diag(message: &str) {
     eprintln!("[Apricot][bridge] {message}");
@@ -60,7 +75,6 @@ mod win32_window {
 
     const SW_MAXIMIZE: i32 = 3;
     const HWND_TOPMOST: Hwnd = -1isize as Hwnd;
-    const HWND_NOTOPMOST: Hwnd = -2isize as Hwnd;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
@@ -120,6 +134,27 @@ mod win32_window {
         }
     }
 
+    /// Moves the Meitu window directly below the given Apricot HWND in the
+    /// Z-order without moving, resizing, minimizing or hiding it, so the
+    /// live capture keeps receiving frames.
+    pub fn place_meitu_below(apricot_hwnd: isize) -> bool {
+        unsafe {
+            let mut target: Option<Hwnd> = None;
+            EnumWindows(enum_cb, (&mut target as *mut Option<Hwnd>) as isize);
+            target.is_some_and(|hwnd| {
+                SetWindowPos(
+                    hwnd,
+                    apricot_hwnd as Hwnd,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+                ) != 0
+            })
+        }
+    }
+
     pub fn ensure_meitu_small() {
         unsafe {
             let mut target: Option<Hwnd> = None;
@@ -129,12 +164,14 @@ mod win32_window {
                     ShowWindowAsync(hwnd, 9);
                     std::thread::sleep(std::time::Duration::from_millis(300));
                 }
-                // Center the capture window without keeping it above Apricot.
+                // Center the capture window and keep it above Apricot while
+                // the scenario session is loading (the client moves it below
+                // Apricot once the editor-ready barrier passes).
                 let x = ((GetSystemMetrics(SM_CXSCREEN) - MEITU_WINDOW_WIDTH) / 2).max(0);
                 let y = ((GetSystemMetrics(SM_CYSCREEN) - MEITU_WINDOW_HEIGHT) / 2).max(0);
                 let ok = SetWindowPos(
                     hwnd,
-                    HWND_NOTOPMOST,
+                    HWND_TOPMOST,
                     x,
                     y,
                     MEITU_WINDOW_WIDTH,
@@ -194,6 +231,25 @@ pub async fn stop_meitu() -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(force_stop_meitu)
         .await
         .map_err(|e| e.to_string())?
+}
+
+/// Called once after the editor-ready barrier: moves Meitu below Apricot in
+/// the Z-order and returns focus to Apricot. Meitu is not minimized or hidden,
+/// so the live window capture keeps working.
+#[tauri::command]
+pub async fn settle_meitu_window(window: tauri::WebviewWindow) -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    {
+        let apricot_hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
+        tauri::async_runtime::spawn_blocking(move || {
+            if !win32_window::place_meitu_below(apricot_hwnd) {
+                diag("settle_meitu_window: окно Meitu не найдено");
+            }
+        })
+        .await
+        .map_err(|e| e.to_string())?;
+    }
+    window.set_focus().map_err(|e| e.to_string())
 }
 
 fn force_stop_meitu() -> Result<(), String> {
@@ -1010,10 +1066,12 @@ pub async fn open_photo_in_meitu(
             "▶ open_photo_in_meitu: path={path:?} calibration={small} adb={adb:?}"
         ));
 
-        emit_progress(&app, "Подключение к WSA и Meitu...", 10, 15);
+        let mut last_percent: u8 = 0;
+        emit_stage_progress(&app, "Подключение к WSA и Meitu...", 10, 15, &mut last_percent);
         ensure_adb_connected(&adb)?;
         diag("этап: ADB подключён");
         if small {
+            emit_stage_progress(&app, "Очистка временных данных сессии...", 14, 13, &mut last_percent);
             force_stop_meitu().map_err(|e| format!("Не удалось остановить Meitu перед очисткой: {e}"))?;
             let started = std::time::Instant::now();
             clear_meitu_session_temp(&adb)
@@ -1023,7 +1081,7 @@ pub async fn open_photo_in_meitu(
                 started.elapsed()
             ));
         }
-        emit_progress(&app, "Проверка процесса Meitu...", 18, 12);
+        emit_stage_progress(&app, "Проверка процесса Meitu...", 18, 12, &mut last_percent);
         if ensure_meitu_running(&adb, small)? {
             logs.push("Meitu был закрыт — выполнен автозапуск".to_string());
             diag("этап: Meitu был не запущен, выполнен автозапуск");
@@ -1031,7 +1089,7 @@ pub async fn open_photo_in_meitu(
             diag("этап: Meitu уже запущен");
         }
 
-        emit_progress(&app, "Отправка фото в Android...", 25, 10);
+        emit_stage_progress(&app, "Отправка фото в Android...", 25, 10, &mut last_percent);
         let src_path = Path::new(&path);
         let ext = src_path.extension().and_then(|e| e.to_str()).unwrap_or("jpg");
         let file_name = format!(
@@ -1110,7 +1168,7 @@ pub async fn open_photo_in_meitu(
         let content_uri = format!("content://media/external/images/media/{id}");
         diag(&format!("этап: MediaStore id={id}, uri={content_uri}"));
 
-        emit_progress(&app, "Открытие редактора Meitu...", 40, 8);
+        emit_stage_progress(&app, "Открытие редактора Meitu...", 40, 8, &mut last_percent);
         let intent_started = std::time::Instant::now();
         let start = adb_cmd(&adb)
             .args([
@@ -1150,6 +1208,7 @@ pub async fn open_photo_in_meitu(
         if small { win32_window::ensure_meitu_small(); } else { win32_window::ensure_meitu_maximized(); }
 
         if small {
+            emit_stage_progress(&app, "Ожидание редактора Meitu...", 55, 8, &mut last_percent);
             // One dumpsys per iteration; overall 30 s deadline including ADB
             // time (a cold WSA start of Meitu can easily exceed 10 s); each
             // dumpsys capped at 5 s and at the remaining budget.
@@ -1206,6 +1265,7 @@ pub async fn open_photo_in_meitu(
                                     win32_window::MEITU_EDITOR_WIDTH,
                                     win32_window::MEITU_EDITOR_HEIGHT,
                                 ));
+                                emit_stage_progress(&app, "Проверка готовности редактора...", 65, 6, &mut last_percent);
                                 let ui_timeout = deadline.saturating_duration_since(std::time::Instant::now())
                                     .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
                                 if ui_timeout.is_zero() { break; }
@@ -1230,6 +1290,7 @@ pub async fn open_photo_in_meitu(
                                     }
                                     MacroEditorUi::Ready => {}
                                 }
+                                emit_stage_progress(&app, "Стабилизация кадра фото...", 78, 4, &mut last_percent);
                                 let remaining = deadline.saturating_duration_since(std::time::Instant::now())
                                     .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
                                 if remaining.is_zero() { break; }
@@ -1295,8 +1356,9 @@ pub async fn open_photo_in_meitu(
                     win32_window::MEITU_EDITOR_HEIGHT
                 )
             })?;
+            emit_stage_progress(&app, "Синхронизация превью...", 92, 2, &mut last_percent);
             diag(&format!(
-                "этап (calibration): requested_window={}x{}, android_frame={frame:?}, android_size={}x{}, готово",
+                "этап (calibration): requested_window='' ''{}x{}, android_frame={frame:?}, android_size={}x{}, готово",
                 win32_window::MEITU_WINDOW_WIDTH,
                 win32_window::MEITU_WINDOW_HEIGHT,
                 frame[2] - frame[0],

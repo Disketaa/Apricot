@@ -174,13 +174,21 @@
   position: relative;
 }
 
-.meitu-preview-box--recording::after {
+.meitu-preview-box--recording::after,
+.meitu-preview-box--loading::after {
   position: absolute;
   inset: 0;
   border: 2px solid #e04444;
   border-radius: 8px;
   content: "";
   pointer-events: none;
+}
+
+.meitu-preview-box--loading {
+  position: relative;
+}
+
+.meitu-preview-box--recording::after {
   animation: meitu-recording-pulse 2s ease-in-out infinite;
 }
 
