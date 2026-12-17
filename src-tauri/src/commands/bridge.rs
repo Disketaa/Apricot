@@ -1475,7 +1475,9 @@ pub async fn open_photo_in_meitu(
     })
     .await
     .map_err(|e| e.to_string());
-    if calibration == Some(true) && let Err(error) = window.set_focus() {
+    if calibration == Some(true)
+        && let Err(error) = window.set_focus()
+    {
         diag(&format!("Could not restore Apricot focus: {error}"));
     }
     result?

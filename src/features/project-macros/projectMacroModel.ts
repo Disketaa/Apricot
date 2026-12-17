@@ -1,9 +1,9 @@
+import { resolveMacroAppearance } from "@features/macro-appearance/macroAppearance";
 import { isNamedMacro, type NamedMacro } from "@features/meitu/macroModel";
 import type { AdjustmentRecipe, ToolModule } from "@shared/types";
 
 export interface ProjectMacro extends NamedMacro {
   sourceMacroId: string;
-  enabled: boolean;
 }
 
 export type ProjectMacroChain = ProjectMacro[];
@@ -15,34 +15,20 @@ export const projectMacroModule = {
   id: "project-macros",
   name: "Макросы",
   iconName: "Layers",
-  controls: [
-    { type: "toggle", key: "enabled", label: "Включено", defaultValue: true },
-    {
-      type: "slider",
-      key: "delayMs",
-      label: "Задержка",
-      min: 0,
-      max: 30000,
-      step: 1,
-      unit: " мс",
-      defaultValue: 0,
-    },
-  ],
-  defaultValues: { enabled: true, delayMs: 0 },
+  controls: [],
+  defaultValues: {},
 } as const satisfies ToolModule;
 
 export const instantiateMacro = (source: NamedMacro, sourceMacroId = source.id): ProjectMacro => ({
   ...source,
   id: crypto.randomUUID(),
   sourceMacroId,
-  enabled: true,
+  appearance: source.appearance ? resolveMacroAppearance(source.appearance) : undefined,
   steps: source.steps.map((step) => ({ ...step })),
 });
 
-export const duplicateMacro = (macro: ProjectMacro): ProjectMacro => ({
-  ...instantiateMacro(macro, macro.sourceMacroId),
-  enabled: macro.enabled,
-});
+export const duplicateMacro = (macro: ProjectMacro): ProjectMacro =>
+  instantiateMacro(macro, macro.sourceMacroId);
 
 export const withMacroChain = (
   photoId: string,
@@ -56,12 +42,13 @@ export const withMacroChain = (
   macroChain,
 });
 
-const isProjectMacro = (value: unknown): value is ProjectMacro =>
+type StoredProjectMacro = ProjectMacro & { enabled?: boolean };
+
+const isStoredProjectMacro = (value: unknown): value is StoredProjectMacro =>
   isNamedMacro(value) &&
   "sourceMacroId" in value &&
   typeof value.sourceMacroId === "string" &&
-  "enabled" in value &&
-  typeof value.enabled === "boolean";
+  (!("enabled" in value) || typeof value.enabled === "boolean");
 
 export function loadMacroRecipes(projectId: string, photoIds: string[]) {
   const recipes: Record<string, AdjustmentRecipe> = {};
@@ -73,8 +60,9 @@ export function loadMacroRecipes(projectId: string, photoIds: string[]) {
 
   for (const id of photoIds) {
     const chain = (chains as Record<string, unknown>)[id];
-    if (Array.isArray(chain) && chain.every(isProjectMacro)) {
-      recipes[id] = withMacroChain(id, undefined, chain);
+    if (Array.isArray(chain) && chain.every(isStoredProjectMacro)) {
+      const entries = chain.flatMap(({ enabled, ...macro }) => (enabled === false ? [] : [macro]));
+      recipes[id] = withMacroChain(id, undefined, entries);
     }
   }
   return recipes;

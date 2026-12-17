@@ -1,3 +1,4 @@
+import type { MacroAppearance } from "@features/macro-appearance/macroAppearance";
 import type { MeituMacroStep } from "@shared/lib/tauri";
 
 interface MacroActionBase {
@@ -33,6 +34,7 @@ export interface Macro {
 export interface NamedMacro extends Macro {
   id: string;
   name: string;
+  appearance?: MacroAppearance;
 }
 
 export const MACRO_STORAGE_KEY = "apricot:meitu-macros";

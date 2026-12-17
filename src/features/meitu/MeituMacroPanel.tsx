@@ -1,4 +1,10 @@
 import {
+  MACRO_ICONS,
+  type MacroAppearance,
+  resolveMacroAppearance,
+} from "@features/macro-appearance/macroAppearance";
+import { MacroAppearanceDialog } from "@features/macro-appearance/MacroAppearanceDialog";
+import {
   getMacroReferencePhoto,
   onMeituProgress,
   openPhotoInMeitu,
@@ -8,6 +14,7 @@ import {
   swipeMeituPreview,
   tapMeituPreview,
 } from "@shared/lib/tauri";
+import { studioAccentStyle } from "@shared/tokens/studioAccent";
 import {
   StudioButton,
   StudioConfirmDialog,
@@ -22,7 +29,7 @@ import {
   StudioTextInput,
   StudioTimedProgress,
 } from "@shared/ui";
-import { ArrowLeft, Check, Clock, MousePointerClick, Pencil, X } from "lucide-react";
+import { ArrowLeft, Check, Clock, Palette, Pencil, X } from "lucide-react";
 import React, { useEffect, useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
@@ -117,7 +124,16 @@ export const MeituMacroPanel: React.FC = () => {
   const [view, setView] = useState<"list" | "detail">("list");
   const [selectedId, setSelectedId] = useState<string | null>(() => null);
   const [name, setName] = useState("");
+  const [appearanceDraft, setAppearanceDraft] = useState<MacroAppearance | null>(null);
   const selected = macros.find((item) => item.id === selectedId);
+  const editorAppearance = appearanceDraft ?? resolveMacroAppearance(selected?.appearance);
+  const ScenarioIcon = MACRO_ICONS[editorAppearance.icon].icon;
+  const saveAppearance = (appearance: MacroAppearance) => {
+    setMacros((items) =>
+      items.map((item) => (item.id === selectedId ? { ...item, appearance } : item))
+    );
+    setAppearanceDraft(null);
+  };
   const macro = selected ?? emptyMacro();
   const setMacro = (update: (previous: Macro) => Macro) => {
     if (!selectedId) return;
@@ -315,19 +331,12 @@ export const MeituMacroPanel: React.FC = () => {
       );
       const readySequence = liveCapture.sequence.current;
       await liveCapture.waitForDimensions(MEITU_EDITOR_WIDTH, MEITU_EDITOR_HEIGHT);
-      await liveCapture.waitForFreshFrame(
-        readySequence,
-        MEITU_EDITOR_WIDTH,
-        MEITU_EDITOR_HEIGHT
-      );
+      await liveCapture.waitForFreshFrame(readySequence, MEITU_EDITOR_WIDTH, MEITU_EDITOR_HEIGHT);
       console.info("[Apricot][scenario] свежий кадр готов:", Date.now());
       // Ready barrier passed: Meitu goes below Apricot and focus returns to
       // Apricot, once per launch, without minimizing or hiding Meitu.
       await settleMeituWindow().catch((stackingError: unknown) =>
-        console.warn(
-          "[Apricot][scenario] не удалось переместить Meitu под Apricot:",
-          stackingError
-        )
+        console.warn("[Apricot][scenario] не удалось переместить Meitu под Apricot:", stackingError)
       );
       startupPercentRef.current = 100;
       setStartupProgress({ percent: 100, stage: "Готово" });
@@ -607,8 +616,7 @@ export const MeituMacroPanel: React.FC = () => {
           liveCapture.sessionId.current
         );
         setReplayCompletedIds((ids) => [...(ids ?? []), actionIds[index]]);
-        if (index === 0)
-          console.info("[Apricot][scenario] первое действие выполнено:", Date.now());
+        if (index === 0) console.info("[Apricot][scenario] первое действие выполнено:", Date.now());
       }
     } catch (e) {
       console.error("[Apricot][scenario] макрос не выполнился:", e);
@@ -651,12 +659,23 @@ export const MeituMacroPanel: React.FC = () => {
   };
   return (
     <div
+      style={view === "detail" ? studioAccentStyle(editorAppearance.color) : undefined}
       className={
         view === "detail"
-          ? "flex h-full min-h-0 min-w-0 flex-col gap-3 overflow-hidden"
+          ? "meitu-scenario-editor flex h-full min-h-0 min-w-0 flex-col gap-3 overflow-hidden"
           : "flex min-w-0 flex-col gap-3"
       }
     >
+      {appearanceDraft && selected && (
+        <MacroAppearanceDialog
+          key={selected.id}
+          name={selected.name}
+          appearance={appearanceDraft}
+          onChange={setAppearanceDraft}
+          onCancel={() => setAppearanceDraft(null)}
+          onSave={saveAppearance}
+        />
+      )}
       {timelineWarning && (
         <p role="alert" className="shrink-0 break-words text-xs text-amber-400">
           {timelineWarning}
@@ -688,17 +707,21 @@ export const MeituMacroPanel: React.FC = () => {
             emptyText="Здесь появятся ваши сценарии"
             empty={macros.length === 0}
           >
-            {macros.map((item) => (
-              <StudioGalleryItem
-                key={item.id}
-                label={item.name}
-                meta={macroMeta(item)}
-                icon={MousePointerClick}
-                disabled={busy}
-                onDelete={() => setDeletingMacro(item)}
-                onOpen={() => openScenario(item.id)}
-              />
-            ))}
+            {macros.map((item) => {
+              const appearance = resolveMacroAppearance(item.appearance);
+              return (
+                <StudioGalleryItem
+                  key={item.id}
+                  label={item.name}
+                  meta={macroMeta(item)}
+                  icon={MACRO_ICONS[appearance.icon].icon}
+                  accent={appearance.color}
+                  disabled={busy}
+                  onDelete={() => setDeletingMacro(item)}
+                  onOpen={() => openScenario(item.id)}
+                />
+              );
+            })}
           </StudioGalleryPage>
         ) : (
           <>
@@ -708,12 +731,15 @@ export const MeituMacroPanel: React.FC = () => {
                   icon={ArrowLeft}
                   label="К сценариям"
                   variant="secondary"
+                  accent={editorAppearance.color}
                   fullHeight
                   disabled={started || busy}
                   onClick={() => setView("list")}
                 />
               </div>
-              <div className="w-px shrink-0 self-stretch bg-white/[0.08]" />
+              <span className="meitu-scenario-icon flex h-8 w-8 shrink-0 items-center justify-center rounded-lg">
+                <ScenarioIcon aria-hidden size={16} strokeWidth={1.5} />
+              </span>
               <div className="min-w-0 flex-1">
                 {editingScenarioName && selected ? (
                   <div
@@ -782,11 +808,24 @@ export const MeituMacroPanel: React.FC = () => {
                     </div>
                     {selected && (
                       <div className="flex shrink-0 items-center gap-2">
+                        <div className="shrink-0">
+                          <StudioButton
+                            icon={Palette}
+                            label="Оформление"
+                            variant="secondary"
+                            accent={editorAppearance.color}
+                            disabled={started || busy}
+                            onClick={() =>
+                              setAppearanceDraft(resolveMacroAppearance(selected.appearance))
+                            }
+                          />
+                        </div>
                         <div className="w-40 shrink-0">
                           <StudioButton
                             icon={Pencil}
                             label="Переименовать"
                             variant="secondary"
+                            accent={editorAppearance.color}
                             disabled={busy}
                             onClick={() => startRenameScenario(selected.name)}
                           />
@@ -794,6 +833,7 @@ export const MeituMacroPanel: React.FC = () => {
                         <StudioIconButton
                           icon={X}
                           label={`Удалить сценарий ${selected.name}`}
+                          accent={editorAppearance.color}
                           disabled={busy}
                           onClick={() => setDeletingMacro(selected)}
                         />
@@ -805,7 +845,7 @@ export const MeituMacroPanel: React.FC = () => {
             </div>
             <div className="meitu-workspace min-h-0 min-w-0 flex-1">
               <div className="meitu-macro-grid meitu-macro-grid--detail min-h-0 min-w-0">
-                <section className="flex min-h-0 min-w-0 flex-col gap-3 overflow-hidden rounded-xl border border-white/[0.08] p-3">
+                <section className="meitu-scenario-panel flex min-h-0 min-w-0 flex-col gap-3 overflow-hidden rounded-xl border p-3">
                   <div className="macro-scroll min-h-0 flex-1 overflow-y-auto pr-3">
                     <div className="flex w-full flex-col gap-3">
                       {macro.steps.map((step) => (
@@ -987,7 +1027,7 @@ export const MeituMacroPanel: React.FC = () => {
                     }
                   />
                 </section>
-                <section className="flex min-h-0 min-w-0 flex-col gap-3 overflow-hidden rounded-xl border border-white/[0.08] p-3">
+                <section className="meitu-scenario-panel flex min-h-0 min-w-0 flex-col gap-3 overflow-hidden rounded-xl border p-3">
                   <div className="macro-mode-buttons flex shrink-0 items-center">
                     <div
                       className={`macro-mode-buttons__item ${replaying || openingMode === "preview" ? "macro-mode-buttons__item--hidden" : ""}`}

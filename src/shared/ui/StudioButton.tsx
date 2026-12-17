@@ -1,13 +1,14 @@
+import { type StudioAccent, studioAccentStyle } from "@shared/tokens/studioAccent";
 import type { LucideIcon } from "lucide-react";
 import React from "react";
 
 interface StudioButtonProps {
   label: string;
   icon?: LucideIcon;
+  accent?: StudioAccent;
   tile?: boolean;
   fullHeight?: boolean;
   active?: boolean;
-  expanded?: boolean;
   alignLeft?: boolean;
   variant?: "primary" | "secondary" | "destructive";
   disabled?: boolean;
@@ -17,10 +18,10 @@ interface StudioButtonProps {
 export const StudioButton: React.FC<StudioButtonProps> = ({
   label,
   icon: Icon,
+  accent,
   tile = false,
   fullHeight = false,
   active = false,
-  expanded,
   alignLeft = false,
   variant = "primary",
   disabled = false,
@@ -41,21 +42,32 @@ export const StudioButton: React.FC<StudioButtonProps> = ({
           : "bg-[#2C2C2E]/90 text-white/90 ring-1 ring-inset ring-white/[0.08] hover:bg-[#3A3A3C] hover:text-white";
 
   const layoutClass = tile
-    ? "aspect-square w-full flex-col gap-1.5 px-1.5 py-2 text-[11px]"
+    ? "aspect-square min-w-0 w-full flex-col gap-2 p-2 text-xs leading-4"
     : `w-full gap-2 px-3 text-[12px] ${fullHeight ? "h-full" : "h-8"}`;
+  const accentClass =
+    accent && (tile || variant === "secondary")
+      ? "bg-[color-mix(in_srgb,var(--studio-accent)_9%,#2C2C2E)] enabled:hover:bg-[color-mix(in_srgb,var(--studio-accent)_18%,#2C2C2E)] ring-[color-mix(in_srgb,var(--studio-accent)_28%,transparent)] disabled:opacity-50"
+      : "";
 
   return (
     <button
       type="button"
       disabled={disabled}
-      aria-expanded={expanded}
+      style={accent ? studioAccentStyle(accent) : undefined}
+      title={tile ? label : undefined}
       onClick={onClick}
-      className={`flex cursor-pointer items-center rounded-[8px] font-medium backdrop-blur-md transition-all duration-150 active:scale-[0.98] disabled:cursor-not-allowed disabled:active:scale-100 ${alignLeft ? "justify-start" : "justify-center"} ${layoutClass} ${variantClass}`}
+      className={`flex cursor-pointer items-center rounded-[8px] font-medium backdrop-blur-md transition-all duration-150 motion-reduce:transition-none active:scale-[0.98] disabled:cursor-not-allowed disabled:active:scale-100 ${alignLeft ? "justify-start" : "justify-center"} ${layoutClass} ${accentClass ? `${accentClass} text-white/90 ring-1 ring-inset` : variantClass}`}
     >
       {Icon && (
-        <Icon size={tile ? 18 : 15} strokeWidth={1.5} className={active ? "text-[#FB9F3A]" : ""} />
+        <Icon
+          size={tile ? 20 : 15}
+          strokeWidth={1.5}
+          className={`shrink-0 ${accent ? "text-[var(--studio-accent)]" : active ? "text-[#FB9F3A]" : ""}`}
+        />
       )}
-      <span className="truncate">{label}</span>
+      <span className={tile ? "line-clamp-2 max-w-full [overflow-wrap:anywhere]" : "truncate"}>
+        {label}
+      </span>
     </button>
   );
 };

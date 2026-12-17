@@ -176,5 +176,14 @@ export const useMeituLiveCapture = (active: boolean, editorReady: boolean) => {
     throw new Error("Не удалось получить свежий кадр редактора Meitu после открытия.");
   };
 
-  return { canvas, ready, available, sessionId, sequence, snapshot, waitForDimensions, waitForFreshFrame };
+  return {
+    canvas,
+    ready,
+    available,
+    sessionId,
+    sequence,
+    snapshot,
+    waitForDimensions,
+    waitForFreshFrame,
+  };
 };

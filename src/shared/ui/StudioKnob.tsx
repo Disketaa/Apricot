@@ -119,7 +119,13 @@ export const StudioKnob: React.FC<Props> = ({
         }
       }}
     >
-      <circle cx="24" cy="24" r="16" fill="#2C2C2E" />
+      <circle
+        cx="24"
+        cy="24"
+        r="16"
+        fill="var(--studio-knob-surface, #2C2C2E)"
+        className="transition-[fill] duration-[240ms] motion-reduce:transition-none"
+      />
       {progress > 0 && (
         <path
           d={arcPath(progress)}

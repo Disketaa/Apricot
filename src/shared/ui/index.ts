@@ -1,5 +1,6 @@
 export { StudioButton } from "./StudioButton";
 export { StudioConfirmDialog } from "./StudioConfirmDialog";
+export { StudioDialog } from "./StudioDialog";
 export { StudioGalleryItem } from "./StudioGalleryItem";
 export { StudioGalleryPage } from "./StudioGalleryPage";
 export { StudioIconButton } from "./StudioIconButton";
