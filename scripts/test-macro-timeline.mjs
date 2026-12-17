@@ -3,12 +3,28 @@ import assert from "node:assert/strict";
 import { projectMacroTimeline } from "../src/features/meitu/macroTimelineProjection.ts";
 
 const tap = (id, delayMs, enabled = true) => ({
-  id, delayMs, enabled, type: "tap", name: id, x: 0, y: 0,
+  id,
+  delayMs,
+  enabled,
+  type: "tap",
+  name: id,
+  x: 0,
+  y: 0,
 });
 const swipe = { ...tap("swipe", 1000), type: "swipe", x2: 1, y2: 1, durationMs: 500 };
 const manual = { id: "manual", scenarioId: "s", kind: "manual", timelineMs: 9000, capturedAt: 123 };
-const after = { id: "after", scenarioId: "s", kind: "afterAction", actionId: "swipe", timelineMs: 0, capturedAt: 456 };
-const result = projectMacroTimeline([tap("off", 5000, false), swipe, tap("end", 250)], [manual, after]);
+const after = {
+  id: "after",
+  scenarioId: "s",
+  kind: "afterAction",
+  actionId: "swipe",
+  timelineMs: 0,
+  capturedAt: 456,
+};
+const result = projectMacroTimeline(
+  [tap("off", 5000, false), swipe, tap("end", 250)],
+  [manual, after]
+);
 assert.equal(result.actions[1].timelineMs, 1000);
 assert.equal(result.actions[2].timelineMs, 1750);
 assert.equal(result.duration, 1750);

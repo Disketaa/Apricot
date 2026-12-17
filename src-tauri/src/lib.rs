@@ -59,6 +59,7 @@ pub fn run() {
                             let app_handle = app.clone();
                             let exit_code = code.unwrap_or(0);
                             tauri::async_runtime::spawn_blocking(move || {
+                                commands::bridge::stop_meitu_on_exit();
                                 let result = commands::adb_connection::shutdown_wsa();
                                 commands::adb_connection::complete_app_shutdown();
                                 match result {
@@ -78,6 +79,7 @@ pub fn run() {
                         #[cfg(debug_assertions)]
                         {
                             let _ = (api, code, app);
+                            commands::bridge::stop_meitu_on_exit();
                             let _ = commands::adb_connection::shutdown_wsa();
                             commands::adb_connection::complete_app_shutdown();
                         }

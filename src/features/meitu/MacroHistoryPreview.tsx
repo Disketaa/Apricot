@@ -1,4 +1,4 @@
-import { type StudioImagePoint,StudioImageSurface } from "@shared/ui";
+import { type StudioImagePoint, StudioImageSurface } from "@shared/ui";
 import React, { useEffect, useState } from "react";
 
 import { getMacroFrame, type MacroFrameMetadata } from "./macroTimeline";

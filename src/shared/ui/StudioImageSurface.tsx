@@ -27,6 +27,7 @@ export const StudioImageSurface: React.FC<{
   disabled?: boolean;
   loading?: boolean;
   playing?: boolean;
+  preserveBrightnessWhenDisabled?: boolean;
   liveCanvasRef?: React.Ref<HTMLCanvasElement>;
   onPoint: (x: number, y: number) => void;
   onSwipe?: (x: number, y: number, x2: number, y2: number, durationMs: number) => void;
@@ -37,6 +38,7 @@ export const StudioImageSurface: React.FC<{
   disabled,
   loading,
   playing,
+  preserveBrightnessWhenDisabled,
   liveCanvasRef,
   onPoint,
   onSwipe,
@@ -141,7 +143,7 @@ export const StudioImageSurface: React.FC<{
         if (point.x < 0 || point.x > 1 || point.y < 0 || point.y > 1) return;
         onPoint(point.x, point.y);
       }}
-      className={`relative block h-full w-full touch-none overflow-hidden rounded-lg bg-black ${playing ? "" : "disabled:opacity-60"}`}
+      className={`relative block h-full w-full touch-none overflow-hidden rounded-lg bg-black ${playing || preserveBrightnessWhenDisabled ? "" : "disabled:opacity-60"}`}
     >
       {src && (
         <img

@@ -399,7 +399,12 @@ export const MeituMacroPanel: React.FC = () => {
       // any preview refresh: an unchanged screenshot is not proof that the
       // action failed, and a later capture failure must not lose the action.
       const action = {
-        ...createTapAction(macro.steps.length + 1, x, y, DEFAULT_STEP_DELAY_MS),
+        ...createTapAction(
+          macro.steps.length + 1,
+          x,
+          y,
+          macro.steps.length ? DEFAULT_STEP_DELAY_MS : 0
+        ),
         ...sessionTime(scenarioId),
       };
       setMacro((m) => ({
@@ -447,7 +452,7 @@ export const MeituMacroPanel: React.FC = () => {
           x2,
           y2,
           durationMs,
-          DEFAULT_STEP_DELAY_MS
+          macro.steps.length ? DEFAULT_STEP_DELAY_MS : 0
         ),
         ...sessionTime(scenarioId),
       };
@@ -934,13 +939,13 @@ export const MeituMacroPanel: React.FC = () => {
                             replayStepId ?? (replayCompletedIds ? null : hoveredStepId)
                           }
                           playing={sessionMode === "preview"}
+                          preserveBrightnessWhenDisabled
                           liveCanvasRef={liveCapture.canvas}
                           disabled={busy || sessionMode !== "recording" || !liveCapture.available}
                           loading={
+                            openingMode !== null ||
                             !liveCapture.available ||
-                            (openingMode === null &&
-                              ((replaying && replayCompletedIds?.length === 0) ||
-                                (busy && replayStepId === null)))
+                            (openingMode === null && replaying && replayCompletedIds?.length === 0)
                           }
                           onPoint={(x, y) => void click(x, y)}
                           onSwipe={(x, y, x2, y2, durationMs) =>

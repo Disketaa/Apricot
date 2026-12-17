@@ -86,6 +86,7 @@ mod win32_window {
         fn GetWindowTextW(hWnd: Hwnd, lpString: *mut u16, nMaxCount: i32) -> i32;
         fn GetWindowRect(hWnd: Hwnd, lpRect: *mut Rect) -> Bool;
         fn GetSystemMetrics(nIndex: i32) -> i32;
+        fn SetForegroundWindow(hWnd: Hwnd) -> Bool;
     }
 
     unsafe extern "system" fn enum_cb(hwnd: Hwnd, lparam: isize) -> Bool {
@@ -106,6 +107,14 @@ mod win32_window {
                 return 0;
             }
             1
+        }
+    }
+
+    pub fn focus_meitu() -> bool {
+        unsafe {
+            let mut target: Option<Hwnd> = None;
+            EnumWindows(enum_cb, (&mut target as *mut Option<Hwnd>) as isize);
+            target.is_some_and(|hwnd| SetForegroundWindow(hwnd) != 0)
         }
     }
 
@@ -197,6 +206,23 @@ pub async fn stop_meitu() -> Result<(), String> {
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+pub(crate) fn stop_meitu_on_exit() {
+    let result = adb_path().and_then(|adb| {
+        let mut command = adb_cmd(&adb);
+        command.args(["shell", "am", "force-stop", "com.mt.mtxx.mtxx"]);
+        let result = run_command(&mut command, std::time::Duration::from_secs(5));
+        if result.success {
+            Ok(())
+        } else {
+            Err(describe_result(&result))
+        }
+    });
+    match result {
+        Ok(()) => diag("Meitu stopped on Apricot exit"),
+        Err(error) => diag(&format!("Meitu stop on exit failed: {error}")),
+    }
 }
 
 fn ensure_meitu_running(adb: &Path, small: bool) -> Result<bool, String> {
@@ -611,14 +637,30 @@ fn classify_macro_editor_ui(xml: &str) -> MacroEditorUi {
 }
 
 fn inspect_macro_editor_ui(adb: &Path, timeout: std::time::Duration) -> MacroEditorUi {
-    let mut cmd = adb_cmd(adb);
-    cmd.args(["shell", "rm -f /data/local/tmp/apricot-meitu-ready.xml; uiautomator dump /data/local/tmp/apricot-meitu-ready.xml && cat /data/local/tmp/apricot-meitu-ready.xml; rm -f /data/local/tmp/apricot-meitu-ready.xml"]);
-    let result = run_command(&mut cmd, timeout);
-    if result.success {
-        classify_macro_editor_ui(&result.stdout)
-    } else {
-        MacroEditorUi::Loading
+    let started = std::time::Instant::now();
+    let inspect = |budget| {
+        let mut cmd = adb_cmd(adb);
+        cmd.args(["shell", "rm -f /data/local/tmp/apricot-meitu-ready.xml; uiautomator dump /data/local/tmp/apricot-meitu-ready.xml && cat /data/local/tmp/apricot-meitu-ready.xml; rm -f /data/local/tmp/apricot-meitu-ready.xml"]);
+        let result = run_command(&mut cmd, budget);
+        if result.success {
+            classify_macro_editor_ui(&result.stdout)
+        } else {
+            MacroEditorUi::Loading
+        }
+    };
+    let state = inspect(timeout);
+    if state != MacroEditorUi::Loading {
+        return state;
     }
+    #[cfg(target_os = "windows")]
+    {
+        let remaining = timeout.saturating_sub(started.elapsed());
+        if !remaining.is_zero() && win32_window::focus_meitu() {
+            return inspect(remaining);
+        }
+    }
+    let _ = started;
+    state
 }
 
 fn macro_photo_patch_is_ready(patch: &[u8]) -> bool {
@@ -759,17 +801,7 @@ fn adb_tap_rel(adb: &Path, frame: [i32; 4], rx: f32, ry: f32) -> Result<(i32, i3
 }
 
 fn adb_macro_tap_rel(adb: &Path, frame: [i32; 4], rx: f32, ry: f32) -> Result<(i32, i32), String> {
-    let (x, y) = rel_pt(frame, rx, ry);
-    // Meitu's bottom toolbar ignores same-point swipe gestures even when
-    // ADB reports success. Use a genuine tap for recording and replay.
-    let status = adb_cmd(adb)
-        .args(["shell", "input", "tap", &x.to_string(), &y.to_string()])
-        .status()
-        .map_err(|e| format!("ADB macro tap: {e}"))?;
-    if !status.success() {
-        return Err("ADB macro tap failed".into());
-    }
-    Ok((x, y))
+    adb_tap_rel(adb, frame, rx, ry)
 }
 
 fn adb_swipe_xy(
@@ -1122,6 +1154,8 @@ pub async fn open_photo_in_meitu(
                             let remaining = deadline.saturating_duration_since(std::time::Instant::now())
                                 .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
                             if remaining.is_zero() { break; }
+                            #[cfg(target_os = "windows")]
+                            win32_window::focus_meitu();
                             let ui = inspect_macro_editor_ui(&adb, remaining);
                             if ui == MacroEditorUi::RestoreDialog
                                 && last_back.is_none_or(|sent| sent.elapsed() >= std::time::Duration::from_secs(2)) {
@@ -1616,6 +1650,28 @@ mod meitu_window_tests {
     use super::*;
 
     const ACTIVITY: &str = "com.mt.mtxx.mtxx/com.meitu.mtxx.img.IMGMainActivity";
+
+    #[test]
+    #[ignore = "requires Meitu's unsaved-images dialog"]
+    fn live_restore_dialog_can_be_identified_and_dismissed() {
+        let adb = adb_path().expect("ADB path");
+        assert_eq!(
+            inspect_macro_editor_ui(&adb, std::time::Duration::from_secs(8)),
+            MacroEditorUi::RestoreDialog
+        );
+        let mut back = adb_cmd(&adb);
+        back.args(["shell", "input", "keyevent", "4"]);
+        assert!(run_command(&mut back, std::time::Duration::from_secs(5)).success);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
+        let mut ui = MacroEditorUi::Loading;
+        while std::time::Instant::now() < deadline {
+            ui = inspect_macro_editor_ui(&adb, std::time::Duration::from_secs(5));
+            if ui == MacroEditorUi::Ready {
+                break;
+            }
+        }
+        assert_eq!(ui, MacroEditorUi::Ready);
+    }
 
     #[test]
     fn macro_editor_requires_visible_main_controls() {
