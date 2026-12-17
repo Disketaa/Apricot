@@ -209,7 +209,7 @@ export const Viewport: React.FC = () => {
       onPointerCancel={handlePointerCancel}
       onWheel={handleWheel}
       onDoubleClick={handleDoubleClick}
-      className={`relative flex flex-1 items-center justify-center overflow-hidden bg-[#111113] pt-11 pr-[280px] pb-24 pl-12 ${
+      className={`relative flex flex-1 items-center justify-center overflow-hidden bg-[#111113] pt-11 pr-[280px] pb-24 ${
         isDragging ? "cursor-move" : "cursor-default"
       }`}
     >

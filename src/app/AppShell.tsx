@@ -6,13 +6,8 @@ import { uploadPhoto } from "@features/projects/uploadPhoto";
 import { Viewport } from "@features/viewport/Viewport";
 import { onMeituProgress } from "@shared/lib/tauri";
 import type { ViewMode } from "@shared/types";
-import {
-  type SegmentedOption,
-  StudioButton,
-  StudioIconButton,
-  StudioSegmentedControl,
-} from "@shared/ui";
-import { Plus, Sparkles } from "lucide-react";
+import { type SegmentedOption, StudioButton, StudioSegmentedControl } from "@shared/ui";
+import { Plus } from "lucide-react";
 import React, { useEffect, useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
@@ -55,13 +50,10 @@ export const AppShell: React.FC = () => {
   const isUpdatingPhotos = useEditorStore((state) => state.isUpdatingPhotos);
   const photos = useEditorStore((state) => state.photos);
   const activePhotoId = useEditorStore((state) => state.activePhotoId);
-  const activeToolId = useEditorStore((state) => state.activeToolId);
   const viewMode = useEditorStore((state) => state.viewMode);
-  const setActiveToolId = useEditorStore((state) => state.setActiveToolId);
   const setViewMode = useEditorStore((state) => state.setViewMode);
   const selectNextPhoto = useEditorStore((state) => state.selectNextPhoto);
   const selectPrevPhoto = useEditorStore((state) => state.selectPrevPhoto);
-  const addLog = useEditorStore((state) => state.addLog);
   const setProgress = useEditorStore((state) => state.setProgress);
   const inProjectPicker = showProjects || !project;
   const toolbarDisabled = isProcessing || isUpdatingPhotos || isLeavingScreen;
@@ -101,7 +93,7 @@ export const AppShell: React.FC = () => {
     return () => {
       void unlistenPromise.then((unlisten) => unlisten());
     };
-  }, [addLog, setProgress]);
+  }, [setProgress]);
 
   const activeIndex = photos.findIndex((p) => p.id === activePhotoId);
   if (inProjectPicker)
@@ -164,17 +156,7 @@ export const AppShell: React.FC = () => {
       </header>
 
       {/* Middle Workspace */}
-      <div className="pointer-events-none relative z-10 flex min-h-0 flex-1 justify-between">
-        {/* Left Tool Dock (48px) */}
-        <nav className="pointer-events-auto flex w-12 shrink-0 flex-col items-center gap-2 border-r border-white/[0.12] bg-[#1C1C1E]/45 py-2 backdrop-blur-2xl backdrop-saturate-180">
-          <StudioIconButton
-            icon={Sparkles}
-            label="Meitu"
-            active={activeToolId === "meitu"}
-            onClick={() => setActiveToolId("meitu")}
-          />
-        </nav>
-
+      <div className="pointer-events-none relative z-10 flex min-h-0 flex-1 justify-end">
         {/* Right Inspector (280px) */}
         <div className="pointer-events-auto flex h-full">
           <Inspector />

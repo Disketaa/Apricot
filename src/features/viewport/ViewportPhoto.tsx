@@ -2,7 +2,7 @@ import type { PhotoItem, ViewMode } from "@shared/types";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { type PointerEvent, useState } from "react";
 
-const FIT_IMAGE = "max-h-[calc(100vh-172px)] max-w-[calc(100vw-360px)] object-contain";
+const FIT_IMAGE = "max-h-[calc(100vh-172px)] max-w-[calc(100vw-312px)] object-contain";
 const HIDDEN_IMAGE = "pointer-events-none absolute inset-0 h-full w-full object-contain opacity-0";
 
 interface Props {
@@ -18,7 +18,7 @@ interface Thumbnail {
 }
 
 function thumbnailWidth(ratio: number) {
-  return `min(calc(100vw - 360px), calc(${100 * ratio}vh - ${172 * ratio}px))`;
+  return `min(calc(100vw - 312px), calc(${100 * ratio}vh - ${172 * ratio}px))`;
 }
 
 export function ViewportPhoto({ photo, ...props }: Props) {

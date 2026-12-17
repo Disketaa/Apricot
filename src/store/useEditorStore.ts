@@ -24,7 +24,6 @@ interface EditorState {
   selectionAnchorId: string | null;
   isUpdatingPhotos: boolean;
   recipes: Record<string, AdjustmentRecipe>;
-  activeToolId: string;
   viewMode: ViewMode;
   logs: string[];
   selectedPresetId: string | null;
@@ -48,7 +47,6 @@ interface EditorState {
   selectNextPhoto: () => void;
   selectPrevPhoto: () => void;
   setProcessedPath: (photoId: string, processedPath: string) => void;
-  setActiveToolId: (id: string) => void;
   setViewMode: (mode: ViewMode) => void;
   addLog: (message: string) => void;
   setSelectedPresetId: (id: string | null) => void;
@@ -108,7 +106,6 @@ export const useEditorStore = create<EditorState>((set, get) => {
     selectionAnchorId: null,
     isUpdatingPhotos: false,
     recipes: {},
-    activeToolId: "meitu",
     viewMode: "after",
     logs: [],
     selectedPresetId: "standard",
@@ -238,7 +235,6 @@ export const useEditorStore = create<EditorState>((set, get) => {
           photo.id === photoId ? { ...photo, processedPath } : photo
         ),
       })),
-    setActiveToolId: (activeToolId) => set({ activeToolId }),
     setViewMode: (viewMode) => set({ viewMode }),
     addLog: (message) =>
       set((state) => {
