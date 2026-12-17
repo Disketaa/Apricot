@@ -1,5 +1,5 @@
 import { type StudioImagePoint, StudioImageSurface } from "@shared/ui";
-import React, { useEffect, useState } from "react";
+import React, { useEffect, useRef, useState } from "react";
 
 import { getMacroFrame, type MacroFrameMetadata } from "./macroTimeline";
 
@@ -18,6 +18,8 @@ export const MacroHistoryPreview: React.FC<Props> = ({
 }) => {
   const [id, setId] = useState<string | null>(null);
   const [src, setSrc] = useState("");
+  const displayedUrl = useRef("");
+  useEffect(() => () => URL.revokeObjectURL(displayedUrl.current), []);
   useEffect(() => {
     setId(frames[0]?.id ?? null);
     const select = (event: Event) => setId((event as CustomEvent<string | null>).detail);
@@ -26,22 +28,37 @@ export const MacroHistoryPreview: React.FC<Props> = ({
   }, [events, frames]);
   useEffect(() => {
     let cancelled = false;
-    let url = "";
-    setSrc("");
+    if (!id) {
+      setSrc("");
+      URL.revokeObjectURL(displayedUrl.current);
+      displayedUrl.current = "";
+    }
     if (id)
       void getMacroFrame(id)
-        .then((frame) => {
+        .then(async (frame) => {
           if (!cancelled && frame) {
-            url = URL.createObjectURL(frame.image);
+            const url = URL.createObjectURL(frame.image);
+            const image = new Image();
+            image.src = url;
+            try {
+              await image.decode();
+            } catch {
+              URL.revokeObjectURL(url);
+              return;
+            }
+            if (cancelled) {
+              URL.revokeObjectURL(url);
+              return;
+            }
+            const previousUrl = displayedUrl.current;
+            displayedUrl.current = url;
             setSrc(url);
+            if (previousUrl) URL.revokeObjectURL(previousUrl);
           }
         })
-        .catch(() => {
-          if (!cancelled) setSrc("");
-        });
+        .catch(() => {});
     return () => {
       cancelled = true;
-      if (url) URL.revokeObjectURL(url);
     };
   }, [id]);
   return (
@@ -52,6 +69,7 @@ export const MacroHistoryPreview: React.FC<Props> = ({
           points={points}
           highlightedId={highlightedId}
           disabled
+          preserveBrightnessWhenDisabled
           onPoint={() => {}}
         />
       )}

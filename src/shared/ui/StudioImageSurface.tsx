@@ -81,6 +81,9 @@ export const StudioImageSurface: React.FC<{
   });
   const isHighlighted = (point: StudioImagePoint) =>
     highlightedId !== null && highlightedId !== undefined && point.id === highlightedId;
+  const highlightedIndex = points.findIndex(isHighlighted);
+  const isVisiblePoint = (index: number) =>
+    highlightedIndex >= 0 && Math.abs(index - highlightedIndex) <= 1;
   return (
     <button
       ref={buttonRef}
@@ -181,60 +184,87 @@ export const StudioImageSurface: React.FC<{
         aria-hidden="true"
       >
         {points.map((point, index) => {
+          if (!isVisiblePoint(index)) return null;
           if (point.x2 === undefined || point.y2 === undefined) return null;
           const highlighted = isHighlighted(point);
+          const x1 = imageRect.left + point.x * imageRect.width;
+          const y1 = imageRect.top + point.y * imageRect.height;
+          const x2 = imageRect.left + point.x2 * imageRect.width;
+          const y2 = imageRect.top + point.y2 * imageRect.height;
           return (
             <line
               key={point.id ?? index}
               className="studio-gesture-line"
+              data-neighbor={!highlighted || undefined}
               data-playback-state={point.playbackState}
-              pathLength={1}
-              style={{
-                animationDelay: `${point.playbackState === "active" ? (point.delayMs ?? 0) : 0}ms`,
-                animationDuration: `${point.durationMs ?? 300}ms`,
-              }}
-              x1={imageRect.left + point.x * imageRect.width}
-              y1={imageRect.top + point.y * imageRect.height}
-              x2={imageRect.left + point.x2 * imageRect.width}
-              y2={imageRect.top + point.y2 * imageRect.height}
-              stroke={highlighted ? "#FFFFFF" : "#FB9F3A"}
-              strokeWidth={highlighted ? 3 : 2}
+              x1={x1}
+              y1={y1}
+              x2={x2}
+              y2={y2}
+              stroke="#FB9F3A"
+              strokeWidth={highlighted ? 2 : 1.5}
               strokeLinecap="round"
               vectorEffect="non-scaling-stroke"
-              opacity={point.disabled ? 0.4 : 0.9}
+              opacity={point.disabled || !highlighted ? 0.35 : 0.95}
+            />
+          );
+        })}
+        {points.map((point, index) => {
+          const next = points[index + 1];
+          if (!next || !isVisiblePoint(index) || !isVisiblePoint(index + 1)) return null;
+          const x1 = imageRect.left + point.x * imageRect.width;
+          const y1 = imageRect.top + point.y * imageRect.height;
+          const x2 = imageRect.left + next.x * imageRect.width;
+          const y2 = imageRect.top + next.y * imageRect.height;
+          if (x1 === x2 && y1 === y2) return null;
+          return (
+            <path
+              key={point.id ?? index}
+              className="studio-action-connector"
+              d={`M ${x1} ${y1} L ${x2} ${y2}`}
+              fill="none"
+              stroke="#FB9F3A"
+              strokeWidth="1.25"
+              strokeLinecap="round"
+              strokeLinejoin="round"
+              vectorEffect="non-scaling-stroke"
+              opacity={0.75}
             />
           );
         })}
       </svg>
       {points.map((point, index) => {
+        if (!isVisiblePoint(index)) return null;
         const highlighted = isHighlighted(point);
         return (
           <React.Fragment key={point.id ?? index}>
             <span
               data-playback-state={point.playbackState}
+              data-neighbor={!highlighted || undefined}
               style={{
                 left: `${imageRect.left + point.x * imageRect.width}%`,
                 top: `${imageRect.top + point.y * imageRect.height}%`,
                 animationDelay: `${point.playbackState === "active" ? (point.delayMs ?? 0) : 0}ms`,
               }}
-              className={`studio-gesture-point pointer-events-none absolute flex h-5 w-5 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full text-[10px] ring-1 tabular-nums ${
+              className={`studio-gesture-point pointer-events-none absolute flex h-6 w-6 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full text-[10px] font-semibold shadow-lg ring-2 tabular-nums ${
                 highlighted
-                  ? "z-10 bg-white text-[#FB9F3A] ring-2 ring-[#FB9F3A] shadow-lg"
-                  : "bg-[#FB9F3A] text-white ring-white"
-              } ${point.disabled ? "opacity-40" : ""}`}
+                  ? "z-10 bg-[#FB9F3A] text-[#321b05] ring-[#ffd4a2]"
+                  : "bg-[#FB9F3A] text-[#321b05] ring-[#FB9F3A]/70"
+              } ${point.disabled || !highlighted ? "opacity-40" : ""}`}
             >
               {index + 1}
             </span>
             {point.x2 !== undefined && point.y2 !== undefined && (
               <span
                 data-playback-state={point.playbackState}
+                data-neighbor={!highlighted || undefined}
                 style={{
                   left: `${imageRect.left + point.x2 * imageRect.width}%`,
                   top: `${imageRect.top + point.y2 * imageRect.height}%`,
                   animationDelay: `${point.playbackState === "active" ? (point.delayMs ?? 0) + (point.durationMs ?? 0) : 0}ms`,
                 }}
-                className={`studio-gesture-point pointer-events-none absolute h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full ring-1 ring-white ${
-                  highlighted ? "bg-white" : "bg-[#FB9F3A]"
+                className={`studio-gesture-point pointer-events-none absolute h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full ring-1 ring-[#FB9F3A] ${
+                  highlighted ? "bg-[#FB9F3A]" : "bg-[#FB9F3A]"
                 } ${point.disabled ? "opacity-40" : ""}`}
               />
             )}

@@ -5,10 +5,11 @@ export const StudioTextInput: React.FC<{
   onChange: (value: string) => void;
   placeholder?: string;
   plain?: boolean;
+  compact?: boolean;
   onEnter?: () => void;
   onEscape?: () => void;
   onBlur?: () => void;
-}> = ({ value, onChange, placeholder, plain, onEnter, onEscape, onBlur }) => {
+}> = ({ value, onChange, placeholder, plain, compact, onEnter, onEscape, onBlur }) => {
   const inputRef = useRef<HTMLInputElement>(null);
   const mirrorRef = useRef<HTMLSpanElement>(null);
   const caretRef = useRef<HTMLSpanElement>(null);
@@ -64,7 +65,7 @@ export const StudioTextInput: React.FC<{
       placeholder={placeholder}
       className={
         plain
-          ? "block w-full bg-transparent text-sm font-medium text-white caret-transparent outline-none"
+          ? `block w-full bg-transparent ${compact ? "text-xs font-normal" : "text-sm font-medium"} text-white caret-transparent outline-none`
           : "h-8 w-full rounded-lg bg-[#111113] px-3 text-sm text-white outline-none ring-1 ring-white/15 focus:ring-[#FB9F3A]"
       }
     />
@@ -78,7 +79,7 @@ export const StudioTextInput: React.FC<{
       <span
         ref={mirrorRef}
         aria-hidden
-        className="invisible absolute left-0 top-0 whitespace-pre text-sm font-medium"
+        className={`invisible absolute left-0 top-0 whitespace-pre ${compact ? "text-xs font-normal" : "text-sm font-medium"}`}
       />
       {focused && (
         <span

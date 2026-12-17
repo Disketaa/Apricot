@@ -147,13 +147,11 @@ export const MeituMacroPanel: React.FC = () => {
     setName("");
     setSelectedId(item.id);
     setView("detail");
-    cancelRenameStep();
     cancelRenameScenario();
   };
   const openScenario = (id: string) => {
     setSelectedId(id);
     setView("detail");
-    cancelRenameStep();
     cancelRenameScenario();
   };
   const confirmDeleteMacro = () => {
@@ -166,7 +164,6 @@ export const MeituMacroPanel: React.FC = () => {
       setSelectedId(null);
       setView("list");
       setName("");
-      cancelRenameStep();
     }
     setDeletingMacro(null);
   };
@@ -234,6 +231,7 @@ export const MeituMacroPanel: React.FC = () => {
   const [editingStepId, setEditingStepId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState("");
   const [hoveredStepId, setHoveredStepId] = useState<string | null>(null);
+  const [timelineStepId, setTimelineStepId] = useState<string | null>(null);
   const recordingRef = useRef(false);
   const actionGeneration = useRef(0);
   const pendingSnapshots = useRef(new Set<Promise<void>>());
@@ -726,11 +724,23 @@ export const MeituMacroPanel: React.FC = () => {
                           key={step.id}
                           ref={replayStepId === step.id ? activeReplayRow : undefined}
                           data-playback-state={playbackState(step.id)}
-                          className={`macro-step-row ui-hover relative flex min-w-0 items-center gap-3 overflow-hidden rounded-lg bg-white/[0.03] p-3 ${
+                          data-timeline-current={
+                            (timelineStepId === step.id && !hoveredStepId) || undefined
+                          }
+                          className={`macro-step-row cursor-pointer relative flex min-w-0 items-center gap-3 overflow-hidden rounded-lg bg-white/[0.03] p-3 ${
                             step.enabled ? "" : "opacity-60"
                           }`}
                           onMouseEnter={() => setHoveredStepId(step.id)}
                           onMouseLeave={() => setHoveredStepId(null)}
+                          onClick={(event) => {
+                            if (
+                              busy ||
+                              editingStepId ||
+                              (event.target as Element).closest('button, input, [role="slider"]')
+                            )
+                              return;
+                            setFocusedStepId(step.id);
+                          }}
                         >
                           <StudioKnob
                             value={step.delayMs}
@@ -759,6 +769,8 @@ export const MeituMacroPanel: React.FC = () => {
                               >
                                 <div className="min-w-32 flex-1">
                                   <StudioTextInput
+                                    plain
+                                    compact
                                     value={editingName}
                                     onChange={(value) => setEditingName(value.slice(0, 80))}
                                     onEnter={commitRenameStep}
@@ -773,17 +785,18 @@ export const MeituMacroPanel: React.FC = () => {
                                     placeholder="Название действия"
                                   />
                                 </div>
-                                <div className="w-24 shrink-0">
+                                <div className="w-32 shrink-0">
                                   <StudioButton
+                                    icon={Check}
                                     label="Сохранить"
                                     disabled={busy || !editingName.trim()}
                                     onClick={commitRenameStep}
                                   />
                                 </div>
-                                <div className="w-24 shrink-0">
-                                  <StudioButton
-                                    label="Отмена"
-                                    variant="secondary"
+                                <div className="w-8 shrink-0">
+                                  <StudioIconButton
+                                    icon={X}
+                                    label="Отменить переименование"
                                     disabled={busy}
                                     onClick={cancelRenameStep}
                                   />
@@ -861,6 +874,10 @@ export const MeituMacroPanel: React.FC = () => {
                     </div>
                   </div>
                   <MacroTimeline
+                    onCurrentAction={(id) => {
+                      setTimelineStepId(id);
+                      setFocusedStepId(null);
+                    }}
                     scenarioId={selectedId}
                     actions={macro.steps}
                     frames={timelineFrames}
@@ -869,6 +886,7 @@ export const MeituMacroPanel: React.FC = () => {
                     imageHeight={macro.height}
                     focusActionId={replayStepId ?? focusedStepId}
                     playbackStepId={replayStepId}
+                    highlightedActionId={hoveredStepId ?? timelineStepId}
                     completedStepIds={replayCompletedIds}
                     onFrame={(id) =>
                       timelineEvents.current.dispatchEvent(new CustomEvent("frame", { detail: id }))
@@ -936,7 +954,8 @@ export const MeituMacroPanel: React.FC = () => {
                               : {}),
                           }))}
                           highlightedId={
-                            replayStepId ?? (replayCompletedIds ? null : hoveredStepId)
+                            replayStepId ??
+                            (replayCompletedIds ? null : (hoveredStepId ?? timelineStepId))
                           }
                           playing={sessionMode === "preview"}
                           preserveBrightnessWhenDisabled
@@ -964,7 +983,7 @@ export const MeituMacroPanel: React.FC = () => {
                           ...(step.type === "swipe" ? { x2: step.x2, y2: step.y2 } : {}),
                           disabled: !step.enabled,
                         }))}
-                        highlightedId={hoveredStepId}
+                        highlightedId={hoveredStepId ?? timelineStepId}
                       />
                     ) : (
                       <div className="meitu-preview-box relative flex items-center justify-center rounded-lg bg-black/30 text-center text-xs text-white/40">
