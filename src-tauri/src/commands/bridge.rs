@@ -60,6 +60,8 @@ mod win32_window {
 
     const SW_MAXIMIZE: i32 = 3;
     const HWND_TOPMOST: Hwnd = -1isize as Hwnd;
+    const HWND_NOTOPMOST: Hwnd = -2isize as Hwnd;
+    const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
     const SM_CXSCREEN: i32 = 0;
@@ -127,17 +129,17 @@ mod win32_window {
                     ShowWindowAsync(hwnd, 9);
                     std::thread::sleep(std::time::Duration::from_millis(300));
                 }
-                // Center on the primary screen and bring to the front.
+                // Center the capture window without keeping it above Apricot.
                 let x = ((GetSystemMetrics(SM_CXSCREEN) - MEITU_WINDOW_WIDTH) / 2).max(0);
                 let y = ((GetSystemMetrics(SM_CYSCREEN) - MEITU_WINDOW_HEIGHT) / 2).max(0);
                 let ok = SetWindowPos(
                     hwnd,
-                    HWND_TOPMOST,
+                    HWND_NOTOPMOST,
                     x,
                     y,
                     MEITU_WINDOW_WIDTH,
                     MEITU_WINDOW_HEIGHT,
-                    0,
+                    SWP_NOACTIVATE,
                 );
                 if ok == 0 {
                     super::diag(&format!(
@@ -189,37 +191,25 @@ mod win32_window {
 
 #[tauri::command]
 pub async fn stop_meitu() -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let adb = adb_path()?;
-        if !is_adb_device_ready(&adb) {
-            return Ok(());
-        }
-        let status = adb_cmd(&adb)
-            .args(["shell", "am", "force-stop", "com.mt.mtxx.mtxx"])
-            .status()
-            .map_err(|e| e.to_string())?;
-        if status.success() {
-            Ok(())
-        } else {
-            Err("Не удалось закрыть Meitu".into())
-        }
-    })
-    .await
-    .map_err(|e| e.to_string())?
+    tauri::async_runtime::spawn_blocking(force_stop_meitu)
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn force_stop_meitu() -> Result<(), String> {
+    let adb = adb_path()?;
+    let mut command = adb_cmd(&adb);
+    command.args(["shell", "am", "force-stop", "com.mt.mtxx.mtxx"]);
+    let result = run_command(&mut command, std::time::Duration::from_secs(5));
+    if result.success {
+        Ok(())
+    } else {
+        Err(describe_result(&result))
+    }
 }
 
 pub(crate) fn stop_meitu_on_exit() {
-    let result = adb_path().and_then(|adb| {
-        let mut command = adb_cmd(&adb);
-        command.args(["shell", "am", "force-stop", "com.mt.mtxx.mtxx"]);
-        let result = run_command(&mut command, std::time::Duration::from_secs(5));
-        if result.success {
-            Ok(())
-        } else {
-            Err(describe_result(&result))
-        }
-    });
-    match result {
+    match force_stop_meitu() {
         Ok(()) => diag("Meitu stopped on Apricot exit"),
         Err(error) => diag(&format!("Meitu stop on exit failed: {error}")),
     }
@@ -981,12 +971,13 @@ fn save_meitu_photo_internal(
 #[tauri::command]
 pub async fn open_photo_in_meitu(
     app: tauri::AppHandle,
+    window: tauri::WebviewWindow,
     path: String,
     params: AutoValues,
     calibration: Option<bool>,
     capture_session_id: Option<String>,
 ) -> Result<MeituProcessResult, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let mut logs = Vec::new();
         let adb = adb_path()?;
         let small = calibration.unwrap_or(false);
@@ -1389,7 +1380,11 @@ pub async fn open_photo_in_meitu(
         })
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string());
+    if calibration == Some(true) && let Err(error) = window.set_focus() {
+        diag(&format!("Could not restore Apricot focus: {error}"));
+    }
+    result?
 }
 
 #[tauri::command]

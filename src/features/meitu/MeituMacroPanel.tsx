@@ -286,6 +286,9 @@ export const MeituMacroPanel: React.FC = () => {
     } catch (e) {
       console.error("[Apricot][scenario] открытие Meitu не удалось:", e);
       setError(String(e));
+      await stopMeitu().catch((closeError: unknown) =>
+        setError((message) => `${message}\nНе удалось закрыть Meitu: ${String(closeError)}`)
+      );
       setProcessing(false);
       return false;
     } finally {
@@ -534,7 +537,9 @@ export const MeituMacroPanel: React.FC = () => {
         setSessionMode(null);
         setProcessing(false);
       } catch (e) {
-        setError(`Не удалось закрыть Meitu: ${String(e)}`);
+        setError((message) =>
+          [message, `Не удалось закрыть Meitu: ${String(e)}`].filter(Boolean).join("\n")
+        );
       }
       setReplayCompletedIds(null);
       setReplaying(false);

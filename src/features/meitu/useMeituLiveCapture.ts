@@ -128,10 +128,16 @@ export const useMeituLiveCapture = (active: boolean, editorReady: boolean) => {
   };
 
   const waitForDimensions = async (width: number, height: number) => {
-    const deadline = performance.now() + 3000;
+    const deadline = performance.now() + 8000;
+    const id = sessionId.current;
+    let nextRefresh = 0;
     while (performance.now() < deadline) {
       if (ready.current && canvas.current?.width === width && canvas.current.height === height)
         return;
+      if (ready.current && performance.now() >= nextRefresh) {
+        await refreshMeituCaptureGeometry(id).catch(() => undefined);
+        nextRefresh = performance.now() + 500;
+      }
       await new Promise((resolve) => window.setTimeout(resolve, 25));
     }
     throw new Error("Не удалось получить кадр редактора Meitu нужного размера.");

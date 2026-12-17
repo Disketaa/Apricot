@@ -276,7 +276,8 @@ export const MacroTimeline: React.FC<Props> = ({
                   const sameTime = displayedActions.filter(
                     (item) => item.timelineMs === action.timelineMs
                   );
-                  const showCount = sameTime.length > 1 && sameTime[sameTime.length - 1]?.id === action.id;
+                  const showCount =
+                    sameTime.length > 1 && sameTime[sameTime.length - 1]?.id === action.id;
                   const groupHighlighted = sameTime.some(
                     (item) => item.id === (playbackStepId ?? highlightedActionId)
                   );
