@@ -60,6 +60,34 @@ const actionCountLabel = (count: number) => {
   return `${count} действий`;
 };
 
+// Waits for the blur removal transition on the live preview to finish, so the
+// first macro action never runs while the loader is still visually active.
+// Falls back after a bounded delay; skipped for prefers-reduced-motion.
+const waitPreviewSettled = (surface: HTMLCanvasElement | null) =>
+  new Promise<void>((resolve) => {
+    if (
+      !surface ||
+      !surface.classList.contains("blur-sm") ||
+      window.matchMedia("(prefers-reduced-motion: reduce)").matches
+    ) {
+      resolve();
+      return;
+    }
+    let settled = false;
+    const finish = () => {
+      if (settled) return;
+      settled = true;
+      window.clearTimeout(fallback);
+      surface.removeEventListener("transitionend", onEnd);
+      resolve();
+    };
+    const onEnd = (event: TransitionEvent) => {
+      if (event.target === surface && event.propertyName === "filter") finish();
+    };
+    const fallback = window.setTimeout(finish, 450);
+    surface.addEventListener("transitionend", onEnd);
+  });
+
 const MacroClockIcon = () => (
   <Clock size={12} strokeWidth={1.5} className="shrink-0 text-white/30" />
 );
@@ -257,7 +285,14 @@ export const MeituMacroPanel: React.FC = () => {
         true,
         liveCapture.sessionId.current
       );
+      const readySequence = liveCapture.sequence.current;
       await liveCapture.waitForDimensions(MEITU_EDITOR_WIDTH, MEITU_EDITOR_HEIGHT);
+      await liveCapture.waitForFreshFrame(
+        readySequence,
+        MEITU_EDITOR_WIDTH,
+        MEITU_EDITOR_HEIGHT
+      );
+      console.info("[Apricot][scenario] свежий кадр готов:", Date.now());
       const p = { width: MEITU_EDITOR_WIDTH, height: MEITU_EDITOR_HEIGHT };
       const startedAt = performance.now();
       const existing = await listMacroFrames(scenarioId).catch((e: unknown) => {
@@ -499,6 +534,10 @@ export const MeituMacroPanel: React.FC = () => {
     setError("");
     try {
       console.log("[Apricot][scenario] запуск макроса:", steps.length, "шагов");
+      if (!cancelReplay.current) {
+        await waitPreviewSettled(liveCapture.canvas.current);
+        console.info("[Apricot][scenario] загрузчик скрыт:", Date.now());
+      }
       for (const [index, step] of steps.entries()) {
         if (cancelReplay.current) break;
         setReplayStepId(actionIds[index]);
@@ -518,6 +557,8 @@ export const MeituMacroPanel: React.FC = () => {
         if (!surface || surface.width !== macro.width || surface.height !== macro.height) {
           throw new Error("Размер захвата Meitu изменился. Воспроизведение остановлено.");
         }
+        if (index === 0)
+          console.info("[Apricot][scenario] первое действие отправлено:", Date.now());
         await replayMeituMacro(
           [{ ...step, delayMs: 0 }],
           macro.width,
@@ -525,6 +566,8 @@ export const MeituMacroPanel: React.FC = () => {
           liveCapture.sessionId.current
         );
         setReplayCompletedIds((ids) => [...(ids ?? []), actionIds[index]]);
+        if (index === 0)
+          console.info("[Apricot][scenario] первое действие выполнено:", Date.now());
       }
     } catch (e) {
       console.error("[Apricot][scenario] макрос не выполнился:", e);
@@ -966,11 +1009,7 @@ export const MeituMacroPanel: React.FC = () => {
                           preserveBrightnessWhenDisabled
                           liveCanvasRef={liveCapture.canvas}
                           disabled={busy || sessionMode !== "recording" || !liveCapture.available}
-                          loading={
-                            openingMode !== null ||
-                            !liveCapture.available ||
-                            (openingMode === null && replaying && replayCompletedIds?.length === 0)
-                          }
+                          loading={openingMode !== null || !liveCapture.available}
                           onPoint={(x, y) => void click(x, y)}
                           onSwipe={(x, y, x2, y2, durationMs) =>
                             void swipe(x, y, x2, y2, durationMs)

@@ -168,7 +168,7 @@ export const StudioImageSurface: React.FC<{
         <canvas
           ref={liveCanvasRef}
           aria-hidden="true"
-          className={`pointer-events-none absolute invisible ${loading ? "blur-sm brightness-75" : ""}`}
+          className={`pointer-events-none absolute invisible transition-[filter] duration-300 ${loading ? "blur-sm brightness-75" : ""}`}
           style={{
             left: `${imageRect.left}%`,
             top: `${imageRect.top}%`,

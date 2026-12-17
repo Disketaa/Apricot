@@ -143,5 +143,23 @@ export const useMeituLiveCapture = (active: boolean, editorReady: boolean) => {
     throw new Error("Не удалось получить кадр редактора Meitu нужного размера.");
   };
 
-  return { canvas, ready, available, sessionId, sequence, snapshot, waitForDimensions };
+  // Guarantees the drawn frame was produced after `minSequence`, i.e. after
+  // the editor finished opening — stale frames from the opening state are
+  // never accepted as the playback baseline.
+  const waitForFreshFrame = async (minSequence: number, width: number, height: number) => {
+    const deadline = performance.now() + 8000;
+    while (performance.now() < deadline) {
+      if (
+        ready.current &&
+        canvas.current?.width === width &&
+        canvas.current.height === height &&
+        sequence.current > minSequence
+      )
+        return;
+      await new Promise((resolve) => window.setTimeout(resolve, 25));
+    }
+    throw new Error("Не удалось получить свежий кадр редактора Meitu после открытия.");
+  };
+
+  return { canvas, ready, available, sessionId, sequence, snapshot, waitForDimensions, waitForFreshFrame };
 };
