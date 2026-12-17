@@ -13,7 +13,8 @@ use crate::commands::adb_connection::{
 pub struct MeituProgress {
     pub stage: String,
     pub percent: u8,
-    pub eta_seconds: u8,
+    pub eta_seconds: u64,
+    pub determinate: bool,
 }
 
 #[derive(Clone, Serialize)]
@@ -29,7 +30,8 @@ fn emit_progress(app: &tauri::AppHandle, stage: &str, percent: u8, eta_seconds: 
         MeituProgress {
             stage: stage.to_string(),
             percent,
-            eta_seconds,
+            eta_seconds: u64::from(eta_seconds),
+            determinate: false,
         },
     );
 }
@@ -733,17 +735,6 @@ fn inspect_macro_editor_ui(adb: &Path, timeout: std::time::Duration) -> MacroEdi
     state
 }
 
-fn wait_for_project_editor(adb: &Path) -> Result<String, String> {
-    for _ in 0..2 {
-        if let Some(xml) = read_macro_editor_ui(adb, Duration::from_secs(COMMAND_TIMEOUT_SECS))
-            && classify_macro_editor_ui(&xml) == MacroEditorUi::Ready
-        {
-            return Ok(xml);
-        }
-    }
-    Err("Сценарий должен начаться и завершиться в основном редакторе Meitu.".into())
-}
-
 fn meitu_control_point(xml: &str, labels: &[&str], frame: [i32; 4]) -> Option<(i32, i32)> {
     xml.split("<node ").find_map(|node| {
         let attrs = node.split('>').next()?;
@@ -775,6 +766,42 @@ fn meitu_control_point(xml: &str, labels: &[&str], frame: [i32; 4]) -> Option<(i
     })
 }
 
+fn project_save_point(xml: &str, frame: [i32; 4]) -> Option<(i32, i32)> {
+    let toolbar = [
+        frame[0] + (frame[2] - frame[0]) / 2,
+        frame[1],
+        frame[2],
+        frame[1] + (frame[3] - frame[1]) / 4,
+    ];
+    meitu_control_point(xml, &["Сохранить", "Save"], toolbar)
+}
+
+fn wait_for_project_save(adb: &Path) -> Result<([i32; 4], (i32, i32)), String> {
+    let deadline = Instant::now() + Duration::from_secs(12);
+    let mut focus_requested = false;
+    while Instant::now() < deadline {
+        if let Ok(frame) = get_macro_input_frame(adb) {
+            let timeout = deadline
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_secs(COMMAND_TIMEOUT_SECS));
+            if timeout.is_zero() {
+                break;
+            }
+            if let Some(xml) = read_macro_editor_ui(adb, timeout) {
+                if let Some(point) = project_save_point(&xml, frame) {
+                    return Ok((frame, point));
+                }
+            } else if !focus_requested {
+                focus_requested = true;
+                #[cfg(target_os = "windows")]
+                win32_window::focus_meitu();
+            }
+        }
+        std::thread::sleep(Duration::from_millis(250));
+    }
+    Err("После последнего действия не появилась кнопка «Сохранить» в Meitu.".into())
+}
+
 fn recent_meitu_exports(adb: &Path) -> Result<Vec<String>, String> {
     let mut command = adb_cmd(adb);
     command.args([
@@ -792,16 +819,14 @@ fn recent_meitu_exports(adb: &Path) -> Result<Vec<String>, String> {
 }
 
 fn save_project_scenario_photo(adb: &Path, logs: &mut Vec<String>) -> Result<String, String> {
-    let xml = wait_for_project_editor(adb)?;
-    let frame = get_macro_input_frame(adb)?;
+    let (frame, save) = wait_for_project_save(adb)?;
     let labels = ["Сохранить", "Save"];
-    let save = meitu_control_point(&xml, &labels, frame)
-        .ok_or("Кнопка «Сохранить» не найдена в редакторе Meitu")?;
     let before = recent_meitu_exports(adb)?;
     adb_tap_xy(adb, save.0, save.1)?;
 
     let started = Instant::now();
-    let mut confirmation_checked = false;
+    let mut next_confirmation_check = started + Duration::from_secs(2);
+    let mut confirmed = false;
     let mut previous = None;
     while started.elapsed() < Duration::from_secs(14) {
         std::thread::sleep(Duration::from_millis(450));
@@ -848,9 +873,8 @@ fn save_project_scenario_photo(adb: &Path, logs: &mut Vec<String>) -> Result<Str
                 return Err("Не удалось получить сохранённое фото из Meitu".into());
             }
         }
-        if current.is_none() && !confirmation_checked && started.elapsed() >= Duration::from_secs(2)
-        {
-            confirmation_checked = true;
+        if current.is_none() && !confirmed && Instant::now() >= next_confirmation_check {
+            next_confirmation_check = Instant::now() + Duration::from_secs(2);
             if let Some(xml) = read_macro_editor_ui(adb, Duration::from_secs(COMMAND_TIMEOUT_SECS))
             {
                 let quick_save = [
@@ -869,12 +893,13 @@ fn save_project_scenario_photo(adb: &Path, logs: &mut Vec<String>) -> Result<Str
                     && (x, y) != save
                 {
                     adb_tap_xy(adb, x, y)?;
+                    confirmed = true;
                 }
             }
         }
         previous = current;
     }
-    Err("Meitu не создала файл результата. Проверьте, где заканчивается сценарий.".into())
+    Err("Meitu не создала новый файл после нажатия «Сохранить».".into())
 }
 
 fn macro_photo_patch_is_ready(patch: &[u8]) -> bool {
@@ -1830,22 +1855,64 @@ pub struct MeituMacroStep {
     duration_ms: Option<u64>,
 }
 
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ProjectReplayProgress {
+    stage: String,
+    start_percent: u8,
+    end_percent: u8,
+    remaining_ms: u64,
+}
+
+impl MeituMacroStep {
+    fn planned_ms(&self) -> u64 {
+        let input_ms = if self.step_type.as_deref() == Some("swipe") {
+            self.duration_ms.unwrap_or(300).min(500)
+        } else {
+            100
+        };
+        self.delay_ms.min(30000) + input_ms + 250
+    }
+}
+
+impl ProjectReplayProgress {
+    fn emit(&self, app: &tauri::AppHandle, step: usize, count: usize, elapsed: u64, budget: u64) {
+        let start = u64::from(self.start_percent.min(99));
+        let span = u64::from(self.end_percent.min(99)).saturating_sub(start);
+        let percent = start + span * elapsed.min(budget) / budget;
+        let remaining = budget
+            .saturating_sub(elapsed)
+            .saturating_add(self.remaining_ms);
+        let _ = app.emit(
+            "meitu://progress",
+            MeituProgress {
+                stage: format!("{} · {step}/{count}", self.stage),
+                percent: percent as u8,
+                eta_seconds: remaining.div_ceil(1000),
+                determinate: true,
+            },
+        );
+    }
+}
+
 #[tauri::command]
 pub async fn replay_meitu_macro(
+    app: tauri::AppHandle,
     steps: Vec<MeituMacroStep>,
     width: i32,
     height: i32,
     capture_session_id: Option<String>,
+    project_progress: Option<ProjectReplayProgress>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         if steps.is_empty() || steps.len() > 200 {
             return Err("Макрос должен содержать от 1 до 200 шагов".into());
         }
         let adb = adb_path()?;
-        if capture_session_id.is_none() {
-            wait_for_project_editor(&adb)?;
-        }
-        for step in steps {
+        let count = steps.len();
+        let budget = steps.iter().map(MeituMacroStep::planned_ms).sum();
+        let mut completed = 0;
+        for (index, step) in steps.into_iter().enumerate() {
             if !step.x.is_finite()
                 || !step.y.is_finite()
                 || !(0.0..=1.0).contains(&step.x)
@@ -1854,7 +1921,21 @@ pub async fn replay_meitu_macro(
             {
                 return Err("Некорректный шаг макроса".into());
             }
-            std::thread::sleep(std::time::Duration::from_millis(step.delay_ms));
+            let delay = Duration::from_millis(step.delay_ms);
+            if let Some(progress) = &project_progress {
+                let started = Instant::now();
+                loop {
+                    let waited = started.elapsed().min(delay);
+                    progress.emit(&app, index + 1, count, completed + waited.as_millis() as u64, budget);
+                    let remaining = delay - waited;
+                    if remaining.is_zero() {
+                        break;
+                    }
+                    std::thread::sleep(remaining.min(Duration::from_millis(250)));
+                }
+            } else {
+                std::thread::sleep(delay);
+            }
             let frame = get_macro_input_frame(&adb)?;
             if frame[2] - frame[0] != width || frame[3] - frame[1] != height {
                 return Err("Размер окна Meitu изменился: повторите настройку макроса".into());
@@ -1890,6 +1971,10 @@ pub async fn replay_meitu_macro(
                 }
                 Some(_) => return Err("Некорректный тип шага макроса".into()),
             }
+            completed += step.planned_ms();
+            if let Some(progress) = &project_progress {
+                progress.emit(&app, index + 1, count, completed, budget);
+            }
         }
         Ok(())
     })
@@ -1902,6 +1987,28 @@ mod meitu_window_tests {
     use super::*;
 
     const ACTIVITY: &str = "com.mt.mtxx.mtxx/com.meitu.mtxx.img.IMGMainActivity";
+
+    #[test]
+    fn project_save_uses_visible_top_button_without_other_toolbar_labels() {
+        let frame = [1093, 329, 1467, 1134];
+        let xml = r#"<hierarchy>
+            <node package="com.mt.mtxx.mtxx" enabled="true" resource-id="com.mt.mtxx.mtxx:id/Qg" bounds="[1427,902][1467,946]"/>
+            <node package="com.mt.mtxx.mtxx" enabled="true" text="Сохранить" bounds="[1339,359][1419,391]"/>
+        </hierarchy>"#;
+        assert_eq!(classify_macro_editor_ui(xml), MacroEditorUi::Loading);
+        assert_eq!(project_save_point(xml, frame), Some((1379, 375)));
+        assert_eq!(
+            project_save_point(&xml.replace("Сохранить", "Готово"), frame),
+            None
+        );
+        assert_eq!(
+            project_save_point(
+                &xml.replace("[1339,359][1419,391]", "[1339,900][1419,932]"),
+                frame
+            ),
+            None
+        );
+    }
 
     #[test]
     #[ignore = "requires Meitu's unsaved-images dialog"]

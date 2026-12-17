@@ -6,6 +6,7 @@ export interface MeituProgress {
   stage: string;
   percent: number;
   etaSeconds: number;
+  determinate?: boolean;
 }
 
 export interface MeituProcessResult {
@@ -104,6 +105,12 @@ export interface MeituMacroStep {
   y2?: number;
   durationMs?: number;
 }
+export interface ProjectReplayProgress {
+  stage: string;
+  startPercent: number;
+  endPercent: number;
+  remainingMs: number;
+}
 export const tapMeituPreview = (x: number, y: number, captureSessionId: string) =>
   loggedInvoke<number | null>("meitu_preview_tap", { x, y, captureSessionId });
 export const startMeituLiveCapture = (id: string) =>
@@ -132,8 +139,16 @@ export const replayMeituMacro = (
   steps: MeituMacroStep[],
   width: number,
   height: number,
-  captureSessionId?: string
-) => loggedInvoke<void>("replay_meitu_macro", { steps, width, height, captureSessionId });
+  captureSessionId?: string,
+  projectProgress?: ProjectReplayProgress
+) =>
+  loggedInvoke<void>("replay_meitu_macro", {
+    steps,
+    width,
+    height,
+    captureSessionId,
+    projectProgress,
+  });
 
 export const getMacroReferencePhoto = () => loggedInvoke<string>("macro_reference_photo");
 export const checkBridgeStatus = () => loggedInvoke<BridgeStatus>("check_bridge_status");

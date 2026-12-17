@@ -53,6 +53,7 @@ export const Viewport: React.FC = () => {
     !isActivePhotoProcessing &&
     (queuedPhotoIds?.includes(activePhoto.id) ?? !activePhoto.processedPath);
   const isActivePhotoLocked = isActivePhotoProcessing || isActivePhotoQueued;
+  const isProjectRun = queuedPhotoIds !== null;
 
   useLayoutEffect(() => {
     etaInitializedRef.current = false;
@@ -64,7 +65,7 @@ export const Viewport: React.FC = () => {
     if (!isActivePhotoProcessing) return;
     if (progress) {
       setSmoothPercent((prev) => Math.max(prev, progress.percent));
-      if (!etaInitializedRef.current && progress.etaSeconds > 0) {
+      if (progress.determinate || (!etaInitializedRef.current && progress.etaSeconds > 0)) {
         etaInitializedRef.current = true;
         setEtaLeft(progress.etaSeconds);
       }
@@ -76,6 +77,7 @@ export const Viewport: React.FC = () => {
     const tickPercent = setInterval(() => {
       setSmoothPercent((prev) => {
         const floor = progressRef.current?.percent ?? 5;
+        if (isProjectRun || progressRef.current?.determinate) return Math.max(prev, floor);
         const ceiling = Math.min(96, floor + 10);
         if (prev < floor) return floor;
         if (prev < ceiling) return +(prev + 0.6).toFixed(1);
@@ -89,7 +91,7 @@ export const Viewport: React.FC = () => {
       clearInterval(tickPercent);
       clearInterval(tickEta);
     };
-  }, [isActivePhotoProcessing, processingPhotoId]);
+  }, [isActivePhotoProcessing, isProjectRun, processingPhotoId]);
 
   const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!activePhoto || isActivePhotoLocked) return;

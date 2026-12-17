@@ -41,10 +41,15 @@ export async function runProjectScenarios(sourcePhotoId: string): Promise<Projec
     throw new Error("Сейчас нельзя запустить обработку проекта.");
   }
   const targets = photos.filter((photo) => selectedPhotoIds.includes(photo.id));
-  const scenarios = (recipes[sourcePhotoId]?.macroChain ?? []).map((scenario) => ({
-    ...scenario,
-    steps: enabledSteps(scenario),
-  }));
+  const scenarios = (recipes[sourcePhotoId]?.macroChain ?? []).map((scenario) => {
+    const steps = enabledSteps(scenario);
+    // Include input and ADB overhead in addition to the recorded delay.
+    const plannedMs = steps.reduce((sum, step) => {
+      const inputMs = step.type === "swipe" ? Math.min(step.durationMs ?? 300, 500) : 100;
+      return sum + step.delayMs + inputMs + 250;
+    }, 0);
+    return { ...scenario, steps, plannedMs };
+  });
   if (!targets.length || !scenarios.length) {
     throw new Error("Выберите фотографии и сценарии.");
   }
@@ -61,6 +66,7 @@ export async function runProjectScenarios(sourcePhotoId: string): Promise<Projec
   }
 
   const total = targets.length;
+  const plannedMs = scenarios.reduce((sum, scenario) => sum + scenario.plannedMs, 0);
   const targetIds = targets.map((photo) => photo.id);
   const failures: string[] = [];
   let saved = 0;
@@ -82,16 +88,31 @@ export async function runProjectScenarios(sourcePhotoId: string): Promise<Projec
           addLog(`Не удалось вернуть фокус Apricot: ${errorMessage(error)}`)
         );
 
-        for (const [scenarioIndex, scenario] of scenarios.entries()) {
+        let completedMs = 0;
+        for (const scenario of scenarios) {
+          const startPercent = 48 + Math.floor((44 * completedMs) / plannedMs);
+          completedMs += scenario.plannedMs;
+          const endPercent = 48 + Math.floor((44 * completedMs) / plannedMs);
           setProgress({
             stage: scenario.name,
-            percent: 48 + Math.floor((44 * scenarioIndex) / scenarios.length),
-            etaSeconds: 0,
+            percent: startPercent,
+            etaSeconds: Math.ceil((plannedMs - completedMs + scenario.plannedMs) / 1000),
+            determinate: true,
           });
-          await replayMeituMacro(scenario.steps, scenario.width, scenario.height);
+          await replayMeituMacro(scenario.steps, scenario.width, scenario.height, undefined, {
+            stage: scenario.name,
+            startPercent,
+            endPercent,
+            remainingMs: plannedMs - completedMs,
+          });
         }
 
-        setProgress({ stage: "Сохранение результата…", percent: 94, etaSeconds: 0 });
+        setProgress({
+          stage: "Сохранение результата…",
+          percent: 94,
+          etaSeconds: 0,
+          determinate: true,
+        });
         const exported = await saveMeituPhoto(true);
         exported.logs.forEach(addLog);
         if (!exported.processedPath) throw new Error("Meitu не вернула сохранённое фото.");
