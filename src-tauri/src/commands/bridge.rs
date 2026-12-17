@@ -208,6 +208,28 @@ fn force_stop_meitu() -> Result<(), String> {
     }
 }
 
+// Meitu keeps temporary per-session working data (pic_temp/tool/video_edit in
+// its external files dir). Leftovers from an interrupted session make the next
+// editor launch show the modal "unsaved images" restore dialog, which blocks
+// all macro input. Removing these three directories before relaunching the
+// editor prevents the dialog (verified: stage2/REPORT_RESTORE.md, 10/10 runs).
+// App settings, resources, models and photos are not stored there.
+fn clear_meitu_session_temp(adb: &Path) -> Result<(), String> {
+    let mut command = adb_cmd(adb);
+    command.args([
+        "shell",
+        "rm -rf /sdcard/Android/data/com.mt.mtxx.mtxx/files/pic_temp/* \
+         /sdcard/Android/data/com.mt.mtxx.mtxx/files/tool/* \
+         /sdcard/Android/data/com.mt.mtxx.mtxx/files/video_edit/*",
+    ]);
+    let result = run_command(&mut command, std::time::Duration::from_secs(5));
+    if result.success {
+        Ok(())
+    } else {
+        Err(describe_result(&result))
+    }
+}
+
 pub(crate) fn stop_meitu_on_exit() {
     match force_stop_meitu() {
         Ok(()) => diag("Meitu stopped on Apricot exit"),
@@ -991,6 +1013,16 @@ pub async fn open_photo_in_meitu(
         emit_progress(&app, "Подключение к WSA и Meitu...", 10, 15);
         ensure_adb_connected(&adb)?;
         diag("этап: ADB подключён");
+        if small {
+            force_stop_meitu().map_err(|e| format!("Не удалось остановить Meitu перед очисткой: {e}"))?;
+            let started = std::time::Instant::now();
+            clear_meitu_session_temp(&adb)
+                .map_err(|e| format!("Не удалось очистить временные файлы сессии Meitu: {e}"))?;
+            diag(&format!(
+                "этап: временные файлы сессии Meitu очищены ({:?})",
+                started.elapsed()
+            ));
+        }
         emit_progress(&app, "Проверка процесса Meitu...", 18, 12);
         if ensure_meitu_running(&adb, small)? {
             logs.push("Meitu был закрыт — выполнен автозапуск".to_string());
