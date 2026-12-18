@@ -13,7 +13,7 @@ import { convertFileSrc } from "@tauri-apps/api/core";
 import { Images, RotateCcw, Trash2 } from "lucide-react";
 import React, { useEffect, useMemo, useRef, useState } from "react";
 
-import { useEditorStore } from "@/store/useEditorStore";
+import { isPhotoLocked, useEditorStore } from "@/store/useEditorStore";
 
 import { FilmstripThumbnail } from "./FilmstripThumbnail";
 import {
@@ -51,11 +51,13 @@ export const Filmstrip: React.FC = () => {
   const { footerRef, scrollRef, rowRef, previewSelection } = usePhotoSelectionGallery();
   const selected = previewSelection ?? new Set(selectedIds);
   const activePhoto = photos.find((photo) => photo.id === activePhotoId);
-  const deletablePhoto = isProcessing || isUpdatingPhotos ? undefined : activePhoto;
-  const deletablePhotos =
-    isProcessing || isUpdatingPhotos
-      ? []
-      : photos.filter((photo) => selectedIds.includes(photo.id));
+  const canEdit = (photo: PhotoItem) =>
+    !isUpdatingPhotos &&
+    !isPhotoLocked({ isProcessing, processingPhotoId, queuedPhotoIds }, photo.id);
+  const deletablePhoto = activePhoto && canEdit(activePhoto) ? activePhoto : undefined;
+  const deletablePhotos = photos.filter(
+    (photo) => selectedIds.includes(photo.id) && canEdit(photo)
+  );
   const activeIndex = photos.findIndex((photo) => photo.id === activePhotoId);
   const itemCount = photos.length + pendingImportCount;
 
@@ -111,12 +113,13 @@ export const Filmstrip: React.FC = () => {
 
   const confirmDelete = async () => {
     const { beginPhotoUpdate, finishPhotoUpdate, syncProjectPhotos } = useEditorStore.getState();
-    if (!project || !deleting || deleteBusy || !beginPhotoUpdate()) return;
+    if (!project || !deleting || deleteBusy || !beginPhotoUpdate(deleting.map(({ id }) => id)))
+      return;
     setDeleteBusy(true);
     setDeleteError("");
     try {
       for (const photo of deleting) {
-        syncProjectPhotos(await deleteProjectPhoto(project.id, photo.id));
+        syncProjectPhotos(await deleteProjectPhoto(project.id, photo.id), false, [photo.id]);
         setDeleting((remaining) => remaining?.filter((item) => item.id !== photo.id) ?? null);
       }
       setDeleting(null);
@@ -130,11 +133,11 @@ export const Filmstrip: React.FC = () => {
 
   const confirmRestore = async () => {
     const { beginPhotoUpdate, finishPhotoUpdate, syncProjectPhotos } = useEditorStore.getState();
-    if (!project || !restoring || deleteBusy || !beginPhotoUpdate()) return;
+    if (!project || !restoring || deleteBusy || !beginPhotoUpdate([restoring.id])) return;
     setDeleteBusy(true);
     setDeleteError("");
     try {
-      syncProjectPhotos(await restoreProjectPhoto(project.id, restoring.id));
+      syncProjectPhotos(await restoreProjectPhoto(project.id, restoring.id), false, [restoring.id]);
       setRestoring(null);
     } catch (error) {
       setDeleteError(String(error));

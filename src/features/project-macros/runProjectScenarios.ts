@@ -11,7 +11,11 @@ import {
 
 import { useEditorStore } from "@/store/useEditorStore";
 
-import { appliedChainSignature, instantiateMacro } from "./projectMacroModel";
+import {
+  appliedChainSignature,
+  canApplyProjectMacroChain,
+  instantiateMacro,
+} from "./projectMacroModel";
 
 interface ProjectRunResult {
   total: number;
@@ -54,10 +58,7 @@ export async function runProjectScenarios(
     return saved ? instantiateMacro(saved, entry.sourceMacroId, entry.id) : entry;
   });
   const signature = appliedChainSignature(snapshot);
-  const targets = selectedPhotos.filter(
-    (photo) =>
-      !photo.processedPath || (photo.appliedSignature && photo.appliedSignature !== signature)
-  );
+  const targets = selectedPhotos.filter((photo) => canApplyProjectMacroChain(photo, signature));
   const scenarios = snapshot.map((scenario) => {
     const steps = enabledSteps(scenario);
     // Include input and ADB overhead in addition to the recorded delay.
@@ -153,10 +154,16 @@ export async function runProjectScenarios(
           exported.processedPath,
           signature
         );
-        syncProjectPhotos(updatedProject);
+        syncProjectPhotos(updatedProject, false, [photo.id]);
         saved++;
         await confirmMeituProjectExport();
-        setProgress({ stage: "Результат сохранён", percent: 100, etaSeconds: 0 });
+        setProcessing(
+          true,
+          { stage: "Результат сохранён", percent: 100, etaSeconds: 0 },
+          null,
+          { current: index + 1, total, estimatedEndAt },
+          targetIds.slice(index + 1)
+        );
       } catch (error) {
         const failure = `${photo.name}: ${errorMessage(error)}`;
         failures.push(failure);

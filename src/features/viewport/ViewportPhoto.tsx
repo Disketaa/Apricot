@@ -24,9 +24,11 @@ function thumbnailWidth(ratio: number) {
 
 export function ViewportPhoto({ photo, ...props }: Props) {
   const [lastThumbnail, setLastThumbnail] = useState<Thumbnail | null>(null);
+  // Favorites move the same result to another folder. Each new export has its own filename.
+  const resultName = photo.processedPath?.split(/[\\/]/).pop();
   return (
     <PhotoLayers
-      key={JSON.stringify([photo.id, photo.path, photo.processedPath, photo.thumbnailPath])}
+      key={JSON.stringify([photo.id, photo.path, resultName, photo.thumbnailPath])}
       photo={photo}
       lastThumbnail={lastThumbnail}
       rememberThumbnail={setLastThumbnail}

@@ -3,7 +3,11 @@ import { useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
 
-import { appliedChainSignature, EMPTY_MACRO_CHAIN } from "./projectMacroModel";
+import {
+  appliedChainSignature,
+  canApplyProjectMacroChain,
+  EMPTY_MACRO_CHAIN,
+} from "./projectMacroModel";
 import { runProjectScenarios } from "./runProjectScenarios";
 
 export function ProjectApplyAction() {
@@ -20,9 +24,7 @@ export function ProjectApplyAction() {
   );
   const signature = chain.length ? appliedChainSignature(chain) : "";
   const hasEligiblePhoto = photos.some(
-    (photo) =>
-      selectedIds.includes(photo.id) &&
-      (!photo.processedPath || (photo.appliedSignature && photo.appliedSignature !== signature))
+    (photo) => selectedIds.includes(photo.id) && canApplyProjectMacroChain(photo, signature)
   );
   const canApply =
     activePhotoId !== null &&

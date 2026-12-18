@@ -595,6 +595,7 @@ fn ensure_meitu_network_isolation(adb: &Path, deadline: Option<Instant>) -> Resu
 }
 
 fn connected(adb: &Path, attempt: u32, start: Instant, deadline: Instant) -> Result<(), String> {
+    wait_for_android_services(adb, deadline)?;
     ensure_meitu_network_isolation(adb, Some(deadline))?;
     log_connection(
         "ADB",
@@ -604,6 +605,38 @@ fn connected(adb: &Path, attempt: u32, start: Instant, deadline: Instant) -> Res
         ),
     );
     Ok(())
+}
+
+fn wait_for_android_services(adb: &Path, deadline: Instant) -> Result<(), String> {
+    let mut last_error = String::new();
+    loop {
+        let remaining = command_budget(budget_remaining(deadline));
+        if remaining.is_zero() || app_shutting_down() {
+            return Err(format!(
+                "Службы Android package и activity не готовы: {last_error}"
+            ));
+        }
+        let mut command = adb_cmd(adb);
+        command.args(["shell", "service check package; service check activity"]);
+        let result = run_command(&mut command, remaining);
+        if result.success && android_services_ready(&result.stdout) {
+            return Ok(());
+        }
+        last_error = describe_result(&result);
+        log_connection(
+            "ADB",
+            &format!("Waiting for Android services: {last_error}"),
+        );
+        std::thread::sleep(
+            budget_remaining(deadline).min(Duration::from_millis(RETRY_INTERVAL_MS)),
+        );
+    }
+}
+
+fn android_services_ready(output: &str) -> bool {
+    ["Service package: found", "Service activity: found"]
+        .iter()
+        .all(|service| output.lines().any(|line| line.trim() == *service))
 }
 
 pub(crate) fn format_connection_error(
@@ -781,6 +814,19 @@ pub fn ensure_adb_connected(adb: &Path) -> Result<(), String> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn android_services_must_both_be_registered() {
+        assert!(super::android_services_ready(
+            "Service package: found\r\nService activity: found\r\n"
+        ));
+        assert!(!super::android_services_ready(
+            "Service package: found\nService activity: not found\n"
+        ));
+        assert!(!super::android_services_ready(
+            "Service package: not found\nService activity: found\n"
+        ));
+    }
+
     use super::*;
 
     fn result(

@@ -5,7 +5,7 @@ import {
   loadMacros,
   type NamedMacro,
 } from "@features/meitu/macroModel";
-import type { AdjustmentRecipe, ToolModule } from "@shared/types";
+import type { AdjustmentRecipe, PhotoItem, ToolModule } from "@shared/types";
 
 export interface ProjectMacro extends NamedMacro {
   sourceMacroId: string;
@@ -93,7 +93,7 @@ export function saveMacroRecipes(projectId: string, recipes: Record<string, Adju
 
 export function appliedChainSignature(chain: ProjectMacroChain): string {
   const saved = new Map(loadMacros().map((macro) => [macro.id, macro]));
-  return JSON.stringify(
+  return canonicalSignature(
     chain.map((entry) => {
       const macro = saved.get(entry.sourceMacroId) ?? entry;
       return {
@@ -104,4 +104,30 @@ export function appliedChainSignature(chain: ProjectMacroChain): string {
       };
     })
   );
+}
+
+function canonicalSignature(entries: { sourceMacroId: string }[]) {
+  return JSON.stringify(
+    [...entries].sort((a, b) =>
+      a.sourceMacroId < b.sourceMacroId ? -1 : Number(a.sourceMacroId > b.sourceMacroId)
+    )
+  );
+}
+
+export function canApplyProjectMacroChain(photo: PhotoItem, signature: string) {
+  if (!photo.processedPath) return true;
+  if (!photo.appliedSignature || photo.appliedSignature === signature) return false;
+  try {
+    // Older results stored the signatures in replay order.
+    const entries = JSON.parse(photo.appliedSignature);
+    if (
+      Array.isArray(entries) &&
+      entries.every((entry) => typeof entry?.sourceMacroId === "string")
+    ) {
+      return canonicalSignature(entries) !== signature;
+    }
+  } catch {
+    // Preserve eligibility for results with older, incompatible signatures.
+  }
+  return true;
 }

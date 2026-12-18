@@ -4,8 +4,9 @@ import type { PhotoItem } from "@shared/types";
 import { StudioIconButton } from "@shared/ui";
 import { Folder, FolderHeart, Heart } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { useShallow } from "zustand/react/shallow";
 
-import { useEditorStore } from "@/store/useEditorStore";
+import { isPhotoLocked, useEditorStore } from "@/store/useEditorStore";
 
 function favoriteTargets(photos: PhotoItem[], activeId: string | null, selectedIds: string[]) {
   const ids = new Set(selectedIds.length > 1 ? selectedIds : activeId ? [activeId] : selectedIds);
@@ -55,28 +56,49 @@ export function GalleryFolders() {
 export function PhotoFavoriteAction() {
   const control = useRef<HTMLDivElement>(null);
   const [error, setError] = useState("");
-  const photos = useEditorStore((state) => state.photos);
-  const activeId = useEditorStore((state) => state.activePhotoId);
-  const selectedIds = useEditorStore((state) => state.selectedPhotoIds);
+  const {
+    photos,
+    activePhotoId,
+    selectedPhotoIds,
+    isProcessing,
+    processingPhotoId,
+    queuedPhotoIds,
+    isUpdatingPhotos,
+  } = useEditorStore(
+    useShallow((state) => ({
+      photos: state.photos,
+      activePhotoId: state.activePhotoId,
+      selectedPhotoIds: state.selectedPhotoIds,
+      isProcessing: state.isProcessing,
+      processingPhotoId: state.processingPhotoId,
+      queuedPhotoIds: state.queuedPhotoIds,
+      isUpdatingPhotos: state.isUpdatingPhotos,
+    }))
+  );
   const targets = useMemo(
-    () => favoriteTargets(photos, activeId, selectedIds),
-    [photos, activeId, selectedIds]
+    () =>
+      favoriteTargets(photos, activePhotoId, selectedPhotoIds).filter(
+        (photo) => !isPhotoLocked({ isProcessing, processingPhotoId, queuedPhotoIds }, photo.id)
+      ),
+    [photos, activePhotoId, selectedPhotoIds, isProcessing, processingPhotoId, queuedPhotoIds]
   );
   const liked = targets.length > 0 && targets.every((photo) => photo.liked);
-  const disabled = useEditorStore((state) => state.isProcessing || state.isUpdatingPhotos);
   const toggle = useCallback(async () => {
     const state = useEditorStore.getState();
-    const targetPhotos = favoriteTargets(state.photos, state.activePhotoId, state.selectedPhotoIds);
-    if (!state.project || !targetPhotos.length || !state.beginPhotoUpdate()) return;
+    const targetPhotos = favoriteTargets(
+      state.photos,
+      state.activePhotoId,
+      state.selectedPhotoIds
+    ).filter((photo) => !isPhotoLocked(state, photo.id));
+    const nextLiked = !targetPhotos.every((photo) => photo.liked);
+    const ids = targetPhotos
+      .filter((photo) => Boolean(photo.liked) !== nextLiked)
+      .map((photo) => photo.id);
+    if (!state.project || !ids.length || !state.beginPhotoUpdate(ids)) return;
     setError("");
     try {
-      const nextLiked = !targetPhotos.every((photo) => photo.liked);
-      const result = await setProjectPhotosLiked(
-        state.project.id,
-        targetPhotos.filter((photo) => Boolean(photo.liked) !== nextLiked).map((photo) => photo.id),
-        nextLiked
-      );
-      state.syncProjectPhotos(result.project);
+      const result = await setProjectPhotosLiked(state.project.id, ids, nextLiked);
+      state.syncProjectPhotos(result.project, false, ids);
       if (result.failures.length) setError(result.failures.join("\n"));
     } catch (failure) {
       setError(String(failure));
@@ -123,7 +145,7 @@ export function PhotoFavoriteAction() {
         pressed={liked}
         accent={liked ? "rose" : undefined}
         iconFilled={liked}
-        disabled={!targets.length || disabled}
+        disabled={!targets.length || isUpdatingPhotos}
         onClick={() => void toggle()}
       />
       {error && (

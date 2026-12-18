@@ -1026,7 +1026,7 @@ export const MeituMacroPanel: React.FC = () => {
                   <div className="flex min-h-0 flex-1 items-center justify-center">
                     {(started && sessionRef.current?.scenarioId === selectedId) || openingMode ? (
                       <div
-                        className={`meitu-preview-box ${openingMode ? "meitu-preview-box--loading" : sessionMode === "preview" ? "meitu-preview-box--playing" : "meitu-preview-box--recording"}`}
+                        className={`meitu-preview-box ${(openingMode ?? sessionMode) === "preview" ? "meitu-preview-box--playing" : openingMode ? "meitu-preview-box--loading" : "meitu-preview-box--recording"}`}
                       >
                         <StudioImageSurface
                           src=""

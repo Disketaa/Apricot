@@ -5,7 +5,12 @@ mod models;
 pub fn run() {
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .setup(|_app| {
+        .setup(|app| {
+            use tauri::Manager;
+
+            if let Some(window) = app.get_webview_window("main") {
+                window.set_title(&format!("Apricot {}", app.package_info().version))?;
+            }
             tauri::async_runtime::spawn_blocking(|| {
                 use commands::adb_connection::{adb_path, ensure_adb_connected};
 

@@ -46,10 +46,14 @@ interface EditorState {
   selectPhoto: (id: string, mode: "single" | "toggle" | "range") => void;
   selectAllPhotos: () => void;
   selectPhotoArea: (ids: string[], additive: boolean) => void;
-  beginPhotoUpdate: () => boolean;
+  beginPhotoUpdate: (photoIds?: string[]) => boolean;
   setPendingImportCount: (count: number) => void;
   finishPhotoUpdate: () => void;
-  syncProjectPhotos: (project: Project, selectImported?: boolean) => number;
+  syncProjectPhotos: (
+    project: Project,
+    selectImported?: boolean,
+    updatedPhotoIds?: string[]
+  ) => number;
   updateMacroChain: (
     photoId: string,
     update: (chain: ProjectMacroChain) => ProjectMacroChain
@@ -75,6 +79,18 @@ interface EditorState {
     key: string,
     value: number | boolean | string
   ) => void;
+}
+
+export function isPhotoLocked(
+  state: Pick<EditorState, "isProcessing" | "processingPhotoId" | "queuedPhotoIds">,
+  photoId: string
+) {
+  return (
+    state.isProcessing &&
+    (state.queuedPhotoIds === null ||
+      state.processingPhotoId === photoId ||
+      state.queuedPhotoIds.includes(photoId))
+  );
 }
 
 export const useEditorStore = create<EditorState>((set, get) => {
@@ -208,17 +224,37 @@ export const useEditorStore = create<EditorState>((set, get) => {
             .map((photo) => photo.id),
         };
       }),
-    beginPhotoUpdate: () => {
+    beginPhotoUpdate: (photoIds) => {
       const state = get();
-      if (!state.project || state.isUpdatingPhotos || state.isProcessing) return false;
+      if (!state.project || state.isUpdatingPhotos) return false;
+      if (
+        photoIds?.some(
+          (id) => !state.photos.some((photo) => photo.id === id) || isPhotoLocked(state, id)
+        )
+      )
+        return false;
+      if (!photoIds && state.isProcessing) return false;
       set({ isUpdatingPhotos: true });
       return true;
     },
     setPendingImportCount: (pendingImportCount) => set({ pendingImportCount }),
     finishPhotoUpdate: () => set({ isUpdatingPhotos: false, pendingImportCount: 0 }),
-    syncProjectPhotos: (project, selectImported = false) => {
+    syncProjectPhotos: (project, selectImported = false, updatedPhotoIds) => {
       const state = get();
       if (state.project?.id !== project.id) return 0;
+      if (updatedPhotoIds) {
+        // Batch export and gallery edits can return their project snapshots out of order.
+        const updates = new Map(project.photos.map((photo) => [photo.id, photo]));
+        const changed = new Set(updatedPhotoIds);
+        project = {
+          ...state.project,
+          photos: state.photos.flatMap((photo) => {
+            if (!changed.has(photo.id)) return [photo];
+            const updated = updates.get(photo.id);
+            return updated ? [updated] : [];
+          }),
+        };
+      }
       const previousIds = new Set(state.photos.map((photo) => photo.id));
       const ids = new Set(project.photos.map((photo) => photo.id));
       const imported = project.photos.filter((photo) => !previousIds.has(photo.id));

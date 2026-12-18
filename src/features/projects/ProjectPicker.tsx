@@ -8,6 +8,7 @@ import {
   StudioGalleryPage,
   StudioScreenTransition,
 } from "@shared/ui";
+import { getVersion } from "@tauri-apps/api/app";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { ArrowLeft, Clock, FolderOpen, MousePointerClick } from "lucide-react";
 import React, { useEffect, useState } from "react";
@@ -26,9 +27,11 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
   const [error, setError] = useState("");
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
+  const [version, setVersion] = useState("");
   const setProject = useEditorStore((state) => state.setProject);
   const current = useEditorStore((state) => state.project);
   useEffect(() => {
+    void getVersion().then(setVersion).catch(console.error);
     void listProjects()
       .then(setProjects)
       .catch((e) => setError(String(e)))
@@ -87,7 +90,10 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
       <aside className="flex w-60 shrink-0 flex-col border-r border-white/[0.08] bg-[#171719] p-6">
         <div className="flex items-center gap-3 text-base font-semibold">
           <img src={apricotLogo} alt="" className="h-9 w-9 object-contain" />
-          Apricot
+          <div className="flex flex-col">
+            <span>Apricot</span>
+            <span className="text-xs font-normal text-white/60 tabular-nums">{version}</span>
+          </div>
         </div>
         <div className="mt-12 text-xs font-medium text-white/40">РАБОЧЕЕ ПРОСТРАНСТВО</div>
         <div className="mt-4 flex flex-col gap-2">
