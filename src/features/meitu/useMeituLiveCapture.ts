@@ -27,29 +27,47 @@ const hasFrameContent = (pixels: Uint8ClampedArray) => {
   return false;
 };
 
-export const useMeituLiveCapture = (active: boolean, editorReady: boolean) => {
+export const useMeituLiveCapture = (
+  active: boolean,
+  editorReady: boolean,
+  onError: (message: string) => void
+) => {
   const canvas = useRef<HTMLCanvasElement>(null);
   const ready = useRef(false);
   const [available, setAvailable] = useState(false);
   const sessionId = useRef(crypto.randomUUID());
+  const registration = useRef<Promise<void> | null>(null);
+  const captureError = useRef<string | null>(null);
   const sequence = useRef(0);
   const editorReadyRef = useRef(editorReady);
   editorReadyRef.current = editorReady;
+  const id = sessionId.current;
+
+  const begin = () => {
+    const nextId = crypto.randomUUID();
+    sessionId.current = nextId;
+    captureError.current = null;
+    sequence.current = 0;
+    ready.current = false;
+    setAvailable(false);
+    if (canvas.current) canvas.current.style.visibility = "hidden";
+    registration.current = queueLifecycle(() => startMeituLiveCapture(nextId));
+    return registration.current.then(() => nextId);
+  };
 
   useEffect(() => {
     const surface = canvas.current;
     const context = surface?.getContext("2d", { alpha: false });
     if (!active || !surface || !context) return;
 
-    const id = sessionId.current;
     let disposed = false;
+    const isCurrent = () => !disposed && sessionId.current === id;
     let animation = 0;
     const captureStartTime = performance.now();
-    let retryTimer = 0;
     const draw = async () => {
       try {
         const frame = await getMeituLiveFrame(id);
-        if (disposed) return;
+        if (!isCurrent()) return;
         if (frame.byteLength >= 16) {
           const header = new DataView(frame);
           const width = header.getUint32(0, true);
@@ -60,12 +78,12 @@ export const useMeituLiveCapture = (active: boolean, editorReady: boolean) => {
               // Skip the frame entirely: keep the last painted canvas state
               // and do not advance the sequence, so freshness checks wait
               // for the first frame with real content.
-              if (!disposed) animation = requestAnimationFrame(() => void draw());
+              if (isCurrent()) animation = requestAnimationFrame(() => void draw());
               return;
             }
             if (editorReadyRef.current && (width !== 374 || height !== 805)) {
               await refreshMeituCaptureGeometry(id);
-              if (!disposed) animation = requestAnimationFrame(() => void draw());
+              if (isCurrent()) animation = requestAnimationFrame(() => void draw());
               return;
             }
             if (surface.width !== width) surface.width = width;
@@ -86,44 +104,32 @@ export const useMeituLiveCapture = (active: boolean, editorReady: boolean) => {
           }
         }
         animation = requestAnimationFrame(() => void draw());
-      } catch {
-        if (!disposed) {
+      } catch (error) {
+        if (isCurrent()) {
+          captureError.current = String(error);
           ready.current = false;
           setAvailable(false);
-          void queueLifecycle(() => stopMeituLiveCapture(id))
-            .catch(() => undefined)
-            .finally(() => {
-              if (!disposed) retryTimer = window.setTimeout(start, 500);
-            });
+          surface.style.visibility = "hidden";
+          onError(captureError.current);
         }
       }
     };
-    const start = () => {
-      void queueLifecycle(async () => {
-        if (disposed) return false;
-        await startMeituLiveCapture(id);
-        return true;
-      }).then(
-        (started) => {
-          if (started && !disposed) animation = requestAnimationFrame(() => void draw());
-        },
-        () => {
-          if (!disposed) retryTimer = window.setTimeout(start, 500);
-        }
-      );
-    };
-    start();
+    void registration.current?.then(
+      () => {
+        if (isCurrent()) animation = requestAnimationFrame(() => void draw());
+      },
+      () => undefined
+    );
 
     return () => {
       disposed = true;
-      window.clearTimeout(retryTimer);
       cancelAnimationFrame(animation);
       ready.current = false;
       setAvailable(false);
       surface.style.visibility = "hidden";
       void queueLifecycle(() => stopMeituLiveCapture(id)).catch(() => undefined);
     };
-  }, [active]);
+  }, [active, id, onError]);
 
   const snapshot = async (afterSequence: number) => {
     const deadline = performance.now() + 1500;
@@ -147,6 +153,7 @@ export const useMeituLiveCapture = (active: boolean, editorReady: boolean) => {
     const id = sessionId.current;
     let nextRefresh = 0;
     while (performance.now() < deadline) {
+      if (captureError.current) throw new Error(captureError.current);
       if (ready.current && canvas.current?.width === width && canvas.current.height === height)
         return;
       if (ready.current && performance.now() >= nextRefresh) {
@@ -160,6 +167,7 @@ export const useMeituLiveCapture = (active: boolean, editorReady: boolean) => {
 
   return {
     canvas,
+    begin,
     ready,
     available,
     sessionId,

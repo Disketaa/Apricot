@@ -263,7 +263,8 @@ export const MeituMacroPanel: React.FC = () => {
   }, [openingMode]);
   const liveCapture = useMeituLiveCapture(
     sessionMode !== null || openingMode !== null,
-    sessionMode !== null
+    sessionMode !== null,
+    setError
   );
   const started = sessionMode !== null;
   const [timelineFrames, setTimelineFrames] = useState<MacroFrameMetadata[]>([]);
@@ -306,7 +307,6 @@ export const MeituMacroPanel: React.FC = () => {
     console.log("[Apricot][scenario] открытие Meitu", { busy, started });
     if (busy || recordingRef.current || !selectedId) return false;
     const scenarioId = selectedId;
-    liveCapture.sessionId.current = crypto.randomUUID();
     setOpeningMode(replay ? "preview" : "recording");
     if (!replay) setReplayCompletedIds(null);
     recordingRef.current = true;
@@ -320,13 +320,14 @@ export const MeituMacroPanel: React.FC = () => {
     });
     const openingStarted = performance.now();
     try {
+      const captureId = await liveCapture.begin();
       const referencePath = await getMacroReferencePhoto();
       console.log("[Apricot][scenario] эталонное фото:", referencePath);
       await openPhotoInMeitu(
         referencePath,
         { face: 100, looks: 50, concealer: 100, texture: 100, filter: 50 },
         true,
-        liveCapture.sessionId.current
+        captureId
       );
       await liveCapture.waitForDimensions(MEITU_EDITOR_WIDTH, MEITU_EDITOR_HEIGHT);
       console.info("[Apricot][scenario] свежий кадр готов:", Date.now());

@@ -7,10 +7,96 @@ use super::meitu_video::{HEIGHT, WIDTH};
 static DISPLAY: Mutex<Option<AndroidDisplay>> = Mutex::new(None);
 static PREVIEW: Mutex<Option<Preview>> = Mutex::new(None);
 
+pub(super) const EDITOR_FRAME: [i32; 4] = [0, 0, WIDTH as i32, HEIGHT as i32 - 1];
+
+enum PreviewState {
+    Starting,
+    Ready,
+    Failed(String),
+}
+
 struct Preview {
     id: String,
     crop: [usize; 4],
     delivered: u64,
+    state: PreviewState,
+}
+
+impl Preview {
+    fn new(id: String) -> Self {
+        Self {
+            id,
+            crop: EDITOR_FRAME.map(|value| value as usize),
+            delivered: 0,
+            state: PreviewState::Starting,
+        }
+    }
+
+    fn publish_after(&mut self, checkpoint: u64, sequence: u64) -> Result<(), String> {
+        match &self.state {
+            PreviewState::Starting if sequence > checkpoint => {
+                self.delivered = checkpoint;
+                self.state = PreviewState::Ready;
+                Ok(())
+            }
+            PreviewState::Failed(error) => Err(error.clone()),
+            _ => Err("Не получен свежий кадр редактора Meitu".into()),
+        }
+    }
+
+    fn frame_pending(&self, sequence: u64) -> Result<bool, String> {
+        match &self.state {
+            PreviewState::Starting => Ok(false),
+            PreviewState::Ready => Ok(sequence > self.delivered),
+            PreviewState::Failed(error) => Err(error.clone()),
+        }
+    }
+}
+
+pub(super) fn reset_preview(id: &str) -> Result<(), String> {
+    let mut slot = PREVIEW.lock().map_err(|e| e.to_string())?;
+    let preview = slot
+        .as_mut()
+        .filter(|preview| preview.id == id)
+        .ok_or("Preview closed")?;
+    *preview = Preview::new(id.to_owned());
+    Ok(())
+}
+
+pub(super) fn publish_preview(id: &str, checkpoint: u64, sequence: u64) -> Result<(), String> {
+    PREVIEW
+        .lock()
+        .map_err(|e| e.to_string())?
+        .as_mut()
+        .filter(|preview| preview.id == id)
+        .ok_or("Preview closed")?
+        .publish_after(checkpoint, sequence)
+}
+
+pub(super) fn fail_preview(id: &str, error: &str) {
+    if let Ok(mut slot) = PREVIEW.lock()
+        && let Some(preview) = slot.as_mut().filter(|preview| preview.id == id)
+    {
+        preview.state = PreviewState::Failed(error.to_owned());
+    }
+}
+
+pub(super) fn preview_sequence(id: &str) -> Result<u64, String> {
+    let preview = PREVIEW.lock().map_err(|e| e.to_string())?;
+    let preview = preview
+        .as_ref()
+        .filter(|preview| preview.id == id)
+        .ok_or("Preview closed")?;
+    if let PreviewState::Failed(error) = &preview.state {
+        return Err(error.clone());
+    }
+    let slot = DISPLAY.lock().map_err(|e| e.to_string())?;
+    let display = slot.as_ref().ok_or("No active Meitu virtual display")?;
+    let latest = display.latest.lock().map_err(|e| e.to_string())?;
+    if let Some(error) = &latest.error {
+        return Err(format!("display={} video: {error}", display.id));
+    }
+    Ok(latest.sequence)
 }
 
 pub(super) fn ensure_display(adb: &std::path::Path) -> Result<(u32, bool), String> {
@@ -84,12 +170,20 @@ pub(crate) fn macro_capture_sequence(id: &str) -> Option<u64> {
     Some(frame.sequence)
 }
 
-pub(crate) fn macro_capture_center_patch(id: &str, not_before: Instant) -> Option<Vec<u8>> {
+pub(super) fn macro_capture_center_patch(
+    id: &str,
+    not_before: Instant,
+    checkpoint: u64,
+) -> Option<(u64, Vec<u8>)> {
     let preview = PREVIEW.lock().ok()?;
     let [left, top, right, bottom] = preview.as_ref().filter(|p| p.id == id)?.crop;
     let slot = DISPLAY.lock().ok()?;
     let frame = slot.as_ref()?.latest.lock().ok()?;
-    if frame.received? < not_before || right - left < 60 || bottom - top < 60 {
+    if frame.sequence <= checkpoint
+        || frame.received? < not_before
+        || right - left < 60
+        || bottom - top < 60
+    {
         return None;
     }
     let cx = (left + right) / 2;
@@ -100,16 +194,12 @@ pub(crate) fn macro_capture_center_patch(id: &str, not_before: Instant) -> Optio
             patch.push(*frame.rgba.get((y * WIDTH as usize + x) * 4)?);
         }
     }
-    Some(patch)
+    Some((frame.sequence, patch))
 }
 
 #[tauri::command]
 pub async fn start_meitu_live_capture(id: String) -> Result<(), String> {
-    *PREVIEW.lock().map_err(|e| e.to_string())? = Some(Preview {
-        id,
-        crop: [0, 0, WIDTH as usize, HEIGHT as usize],
-        delivered: 0,
-    });
+    *PREVIEW.lock().map_err(|e| e.to_string())? = Some(Preview::new(id));
     Ok(())
 }
 
@@ -120,16 +210,23 @@ pub fn meitu_live_frame(id: String) -> Result<tauri::ipc::Response, String> {
         .as_mut()
         .filter(|p| p.id == id)
         .ok_or("Preview closed")?;
+    match &preview.state {
+        PreviewState::Starting => return Ok(tauri::ipc::Response::new(Vec::<u8>::new())),
+        PreviewState::Failed(error) => return Err(error.clone()),
+        PreviewState::Ready => {}
+    }
     let slot = DISPLAY.lock().map_err(|e| e.to_string())?;
     let Some(display) = slot.as_ref() else {
         return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
     };
     let frame = display.latest.lock().map_err(|e| e.to_string())?;
     if let Some(error) = &frame.error {
-        return Err(format!("display={} video: {error}", display.id));
+        let error = format!("display={} video: {error}", display.id);
+        preview.state = PreviewState::Failed(error.clone());
+        return Err(error);
     }
     let mut bytes = Vec::new();
-    if frame.sequence != preview.delivered {
+    if preview.frame_pending(frame.sequence)? {
         let [left, top, right, bottom] = preview.crop;
         bytes.reserve(16 + (right - left) * (bottom - top) * 4);
         bytes.extend_from_slice(&((right - left) as u32).to_le_bytes());
@@ -151,4 +248,41 @@ pub async fn stop_meitu_live_capture(id: String) -> Result<(), String> {
         *preview = None;
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn preview_waits_for_a_frame_after_geometry_confirmation() {
+        let mut preview = Preview::new("first".into());
+        assert!(!preview.frame_pending(42).unwrap());
+        assert!(preview.publish_after(42, 41).is_err());
+        assert!(preview.publish_after(42, 42).is_err());
+        assert!(!preview.frame_pending(42).unwrap());
+
+        preview.publish_after(42, 43).unwrap();
+        assert!(!preview.frame_pending(42).unwrap());
+        assert!(preview.frame_pending(43).unwrap());
+        preview.delivered = 43;
+        assert!(!preview.frame_pending(43).unwrap());
+        assert!(preview.frame_pending(44).unwrap());
+        assert_eq!(preview.crop, [0, 0, 374, 805]);
+    }
+
+    #[test]
+    fn failure_hides_frames_and_new_session_starts_closed() {
+        let mut preview = Preview::new("first".into());
+        preview.publish_after(41, 42).unwrap();
+        preview.state = PreviewState::Failed("video disconnected".into());
+        assert_eq!(preview.frame_pending(43).unwrap_err(), "video disconnected");
+        assert!(preview.publish_after(42, 43).is_err());
+
+        let mut next = Preview::new("next".into());
+        assert!(!next.frame_pending(43).unwrap());
+        assert!(next.publish_after(43, 43).is_err());
+        next.publish_after(43, 44).unwrap();
+        assert!(next.frame_pending(44).unwrap());
+    }
 }

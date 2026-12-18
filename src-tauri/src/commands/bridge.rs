@@ -59,7 +59,7 @@ fn diag(message: &str) {
 static MEITU_OPERATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
 use super::meitu_live_capture::{
-    display_id, ensure_display, hierarchy_target, pixels, stop_display,
+    self, EDITOR_FRAME, display_id, ensure_display, hierarchy_target, pixels, stop_display,
 };
 #[tauri::command]
 pub async fn stop_meitu() -> Result<(), String> {
@@ -1273,13 +1273,20 @@ pub async fn open_photo_in_meitu(
 ) -> Result<MeituProcessResult, String> {
     let project_scenario = project_scenario.unwrap_or(false);
     let small = calibration.unwrap_or(false) || project_scenario;
+    let preview_id = if small && !project_scenario {
+        capture_session_id.clone()
+    } else {
+        None
+    };
     let result = tauri::async_runtime::spawn_blocking(move || {
         let _operation = MEITU_OPERATION.try_lock().map_err(|_| "Meitu operation already in progress")?;
+        if small && !project_scenario {
+            meitu_live_capture::reset_preview(capture_session_id.as_deref().ok_or(
+                "Для сценария требуется активная сессия захвата Meitu",
+            )?)?;
+        }
         let mut logs = Vec::new();
         let adb = adb_path()?;
-        if small && !project_scenario && capture_session_id.is_none() {
-            return Err("Для сценария требуется активная сессия захвата Meitu".into());
-        }
         diag(&format!(
             "▶ open_photo_in_meitu: path={path:?} calibration={small} adb={adb:?}"
         ));
@@ -1436,14 +1443,17 @@ pub async fn open_photo_in_meitu(
             // rendered reference photo, in addition to the exact geometry.
             let deadline =
                 std::time::Instant::now() + std::time::Duration::from_secs(30);
-            let mut previous: Option<([i32; 4], Vec<u8>)> = None;
+            let mut previous: Option<([i32; 4], u64, Vec<u8>)> = None;
             let mut last_back: Option<std::time::Instant> = None;
             let mut stable_frame = None;
+            let mut preview_checkpoint = None;
             let mut last_actual: Option<(i32, i32)> = None;
             let mut last_mismatch: Option<String> = None;
             let mut resized_tasks: std::collections::HashSet<u32> =
                 std::collections::HashSet::new();
             while std::time::Instant::now() < deadline {
+                // Discard the checkpoint if the exact geometry or editor readiness is lost.
+                let checkpoint = preview_checkpoint.take();
                 std::thread::sleep(std::time::Duration::from_millis(250));
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
                 if remaining.is_zero() {
@@ -1484,9 +1494,17 @@ pub async fn open_photo_in_meitu(
                         match state.editor_frame {
                             Some(f)
                                 if state.editor_surface
-                                    && f[2] - f[0] == 374
-                                    && f[3] - f[1] == 805 =>
+                                    && (f == EDITOR_FRAME
+                                        || (project_scenario
+                                            && f[2] - f[0] == 374
+                                            && f[3] - f[1] == 805)) =>
                             {
+                                let checkpoint = if let Some(id) = capture_session_id.as_deref().filter(|_| !project_scenario) {
+                                    let sequence = meitu_live_capture::preview_sequence(id)?;
+                                    Some(checkpoint.unwrap_or(sequence))
+                                } else {
+                                    None
+                                };
                                 last_actual = Some((
                                     374,
                                     805,
@@ -1520,24 +1538,28 @@ pub async fn open_photo_in_meitu(
                                 let remaining = deadline.saturating_duration_since(std::time::Instant::now())
                                     .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
                                 if remaining.is_zero() { break; }
-                                let patch = if project_scenario {
+                                preview_checkpoint = checkpoint;
+                                let sample = if project_scenario {
                                     // Projects need the same editor-ready barrier without a live canvas.
-                                    sample_center_patch_timeout(&adb, f, remaining)
+                                    sample_center_patch_timeout(&adb, f, remaining).map(|patch| (0, patch))
                                 } else {
-                                    capture_session_id.as_deref().and_then(|id| {
-                                        crate::commands::meitu_live_capture::macro_capture_set_editor_frame(id, f)
-                                            .and_then(|_| crate::commands::meitu_live_capture::macro_capture_center_patch(id, intent_started))
+                                    capture_session_id.as_deref().zip(checkpoint).and_then(|(id, sequence)| {
+                                        meitu_live_capture::macro_capture_center_patch(id, intent_started, sequence)
                                     })
                                 };
-                                let Some(patch) = patch.filter(|p| project_scenario || macro_photo_patch_is_ready(p)) else {
+                                let Some((sequence, patch)) = sample.filter(|(_, patch)| project_scenario || macro_photo_patch_is_ready(patch)) else {
                                     previous = None;
                                     continue;
                                 };
-                                if previous.as_ref().is_some_and(|(old_frame, old_patch)| *old_frame == f && !patches_differ(old_patch, &patch, 30)) {
-                                    stable_frame = Some(f);
+                                if previous.as_ref().is_some_and(|(old_frame, old_sequence, old_patch)| {
+                                    *old_frame == f
+                                        && (project_scenario || sequence > *old_sequence)
+                                        && !patches_differ(old_patch, &patch, 30)
+                                }) {
+                                    stable_frame = Some((f, sequence));
                                     break;
                                 }
-                                previous = Some((f, patch));
+                                previous = Some((f, sequence, patch));
                             }
                             Some(f) => {
                                 last_actual = Some((f[2] - f[0], f[3] - f[1]));
@@ -1592,7 +1614,7 @@ pub async fn open_photo_in_meitu(
                     }
                 }
             }
-            let frame = stable_frame.ok_or_else(|| {
+            let (frame, sequence) = stable_frame.ok_or_else(|| {
                 let actual = match last_actual {
                     Some((w, h)) => format!("{w}x{h}"),
                     None => "неизвестен".to_string(),
@@ -1610,6 +1632,9 @@ pub async fn open_photo_in_meitu(
             })?;
             emit_open_stage(if project_scenario { "Редактор готов" } else { "Синхронизация превью..." }, 92, 2);
             eprintln!("[android] editor.ready display={} frame={frame:?}", display_id()?);
+            if let Some((id, checkpoint)) = capture_session_id.as_deref().zip(preview_checkpoint) {
+                meitu_live_capture::publish_preview(id, checkpoint, sequence)?;
+            }
             if project_scenario {
                 // CLEAR_TASK replaced the old editor and the new one has rendered its photo.
                 let mut batch = PROJECT_BATCH.lock().map_err(|e| e.to_string())?;
@@ -1728,9 +1753,15 @@ pub async fn open_photo_in_meitu(
         })
     })
     .await
-    .map_err(|e| e.to_string());
+    .map_err(|e| e.to_string())
+    .and_then(|result| result);
 
-    result?
+    if let Some(id) = preview_id
+        && let Err(error) = &result
+    {
+        meitu_live_capture::fail_preview(&id, error);
+    }
+    result
 }
 
 #[tauri::command]
