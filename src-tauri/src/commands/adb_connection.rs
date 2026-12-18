@@ -15,10 +15,6 @@ pub const RETRY_INTERVAL_MS: u64 = 1000;
 pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const POLL_INTERVAL_MS: u64 = 25;
-#[cfg(not(debug_assertions))]
-const WSA_SHUTDOWN_TIMEOUT_SECS: u64 = 30;
-#[cfg(not(debug_assertions))]
-const WSA_SHUTDOWN_POLL_MS: u64 = 500;
 const LOG_FILE_NAME: &str = "adb_connection.log";
 const MAX_LOG_FRAGMENT: usize = 300;
 static ADB_INIT_LOCK: Mutex<()> = Mutex::new(());
@@ -156,42 +152,6 @@ fn capture_paths() -> Result<(PathBuf, PathBuf), String> {
 }
 
 /// Capture binary stdout without converting it to text, with a bounded child lifetime.
-pub(crate) fn run_binary_command(cmd: &mut Command, timeout: Duration) -> Option<Vec<u8>> {
-    let (out_path, err_path) = capture_paths().ok()?;
-    let result = (|| {
-        let out = std::fs::File::create(&out_path).ok()?;
-        let err = std::fs::File::create(&err_path).ok()?;
-        let mut child = cmd
-            .stdout(Stdio::from(out))
-            .stderr(Stdio::from(err))
-            .spawn()
-            .ok()?;
-        let start = Instant::now();
-        loop {
-            match child.try_wait() {
-                Ok(Some(status)) => {
-                    return status
-                        .success()
-                        .then(|| std::fs::read(&out_path).ok())
-                        .flatten();
-                }
-                Ok(None) if start.elapsed() < timeout => std::thread::sleep(
-                    Duration::from_millis(POLL_INTERVAL_MS)
-                        .min(timeout.saturating_sub(start.elapsed())),
-                ),
-                _ => {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    return None;
-                }
-            }
-        }
-    })();
-    let _ = std::fs::remove_file(out_path);
-    let _ = std::fs::remove_file(err_path);
-    result
-}
-
 /// Runs a command with a real deadline; the child is killed and reaped on timeout.
 pub(crate) fn run_command(cmd: &mut Command, timeout: Duration) -> AdbCommandResult {
     let start = Instant::now();
@@ -512,42 +472,13 @@ pub fn complete_app_shutdown() {
     APP_SHUTDOWN_STATE.store(AppShutdownState::ShutdownComplete as u8, Ordering::Release);
 }
 
-pub fn log_shutdown(message: &str) {
-    log_connection("SHUTDOWN", message);
-}
-
 fn app_shutting_down() -> bool {
     app_shutdown_state() != AppShutdownState::Running
 }
 
-#[cfg(not(debug_assertions))]
-fn process_running(image: &str, deadline: Instant) -> bool {
-    let timeout = command_budget(budget_remaining(deadline));
-    if timeout.is_zero() {
-        return true; // unknown past the deadline: assume still running
-    }
-    use std::os::windows::process::CommandExt;
-    let mut cmd = Command::new("tasklist");
-    cmd.args(["/FI", &format!("IMAGENAME eq {image}"), "/NH"])
-        .creation_flags(CREATE_NO_WINDOW);
-    let result = run_command(&mut cmd, timeout);
-    if result.timed_out || result.exit_code != Some(0) {
-        return true; // unknown: never claim released on a failed probe
-    }
-    result.stdout.to_lowercase().contains(&image.to_lowercase())
-}
-
-#[cfg(not(debug_assertions))]
-fn remaining_wsa_processes(deadline: Instant) -> Vec<&'static str> {
-    ["WsaClient.exe", "vmmemWSA"]
-        .into_iter()
-        .filter(|image| process_running(image, deadline))
-        .collect()
-}
-
 /// Directly spawning the package exe bypasses WSA package activation and dies
 /// with STATUS_DLL_NOT_FOUND; the WindowsApps execution alias activates the
-/// package properly. Shared by WSA launch and shutdown: prefer the alias,
+/// package properly. Prefer the alias,
 /// fall back to the extracted exe.
 fn resolve_wsa_client(alias: Option<PathBuf>, direct: Option<PathBuf>) -> Option<PathBuf> {
     match alias {
@@ -595,104 +526,6 @@ fn launch_wsa_once() {
     match cmd.spawn() {
         Ok(child) => log_connection("WSA", &format!("launch spawned pid={}", child.id())),
         Err(e) => log_connection("WSA", &format!("launch failed: {e}")),
-    }
-}
-
-pub fn shutdown_wsa() -> Result<u128, String> {
-    // Idempotent: moves Running -> ShuttingDown, no-op while already shutting down.
-    let _ = begin_exit_request();
-
-    #[cfg(debug_assertions)]
-    {
-        log_shutdown("dev build: WSA left running, no /shutdown sent");
-        Ok(0)
-    }
-
-    #[cfg(not(debug_assertions))]
-    {
-        let started = Instant::now();
-        let deadline = started + Duration::from_secs(WSA_SHUTDOWN_TIMEOUT_SECS);
-
-        let Some(client) = wsa_client_path() else {
-            let message = "WSA shutdown failed: no usable WsaClient.exe (WindowsApps alias or project wsa/WsaClient)".to_string();
-            log_shutdown(&message);
-            return Err(message);
-        };
-        log_shutdown(&format!(
-            "WsaClient path={:?} exists={}",
-            client,
-            client.is_file()
-        ));
-        if !client.is_file() {
-            let message = format!(
-                "WSA shutdown failed: WsaClient.exe not found at {}",
-                client.display()
-            );
-            log_shutdown(&message);
-            return Err(message);
-        }
-
-        let guard = match WSA_COMMAND_LOCK.lock() {
-            Ok(guard) => guard,
-            Err(_) => {
-                let message = "WSA shutdown failed: WSA command lock poisoned".to_string();
-                log_shutdown(&message);
-                return Err(message);
-            }
-        };
-        use std::os::windows::process::CommandExt;
-        let mut cmd = Command::new(&client);
-        cmd.creation_flags(CREATE_NO_WINDOW).arg("/shutdown");
-        // /shutdown itself waits for the VM to stop (measured ~11.4 s), so it
-        // gets the whole remaining budget, not the 5 s ADB command cap.
-        let shutdown_budget = budget_remaining(deadline).saturating_sub(Duration::from_millis(100));
-        let result = run_command(&mut cmd, shutdown_budget);
-        log_connection(
-            "WSA",
-            &format!(
-                "shutdown command exit_code={:?} duration_ms={} stdout={:?} stderr={:?}",
-                result.exit_code,
-                result.duration_ms,
-                truncate(&result.stdout),
-                truncate(&result.stderr)
-            ),
-        );
-        drop(guard);
-
-        if !result.success {
-            let remaining = remaining_wsa_processes(deadline);
-            let message = format!(
-                "WSA /shutdown failed exit_code={:?} timed_out={} detail={}: remaining={remaining:?}",
-                result.exit_code,
-                result.timed_out,
-                describe_result(&result)
-            );
-            log_shutdown(&message);
-            return Err(message);
-        }
-
-        loop {
-            let remaining = remaining_wsa_processes(deadline);
-            let elapsed_ms = started.elapsed().as_millis();
-            log_shutdown(&format!(
-                "poll elapsed_ms={elapsed_ms} remaining={remaining:?}"
-            ));
-            if remaining.is_empty() {
-                log_shutdown(&format!("WSA resources released elapsed_ms={elapsed_ms}"));
-                return Ok(elapsed_ms);
-            }
-            if Instant::now() >= deadline {
-                let message = format!(
-                    "WSA shutdown budget exceeded ({} ms): remaining={remaining:?}; reason=WsaClient/vmmemWSA still running after /shutdown",
-                    WSA_SHUTDOWN_TIMEOUT_SECS * 1000
-                );
-                log_shutdown(&message);
-                return Err(message);
-            }
-            sleep_bounded(
-                Duration::from_millis(WSA_SHUTDOWN_POLL_MS).min(budget_remaining(deadline)),
-            );
-        }
     }
 }
 

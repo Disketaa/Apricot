@@ -1,0 +1,180 @@
+use std::{
+    io::{BufRead, BufReader, Read},
+    net::{Shutdown, TcpStream},
+    path::{Path, PathBuf},
+    process::{Child, Stdio},
+    sync::{Arc, Mutex, mpsc},
+    thread::{self, JoinHandle},
+    time::{Duration, Instant},
+};
+
+use super::{
+    adb_connection::{adb_cmd, describe_result, run_command},
+    meitu_video::{self, LatestFrame},
+};
+
+pub(super) const HIERARCHY_CLASS: &str = "ApricotHierarchy";
+
+pub(super) struct AndroidDisplay {
+    pub id: u32,
+    pub latest: Arc<Mutex<LatestFrame>>,
+    adb: PathBuf,
+    remote: String,
+    port: Option<u16>,
+    server: Option<Child>,
+    socket: Option<TcpStream>,
+    threads: Vec<JoinHandle<()>>,
+}
+
+impl AndroidDisplay {
+    pub fn start(adb: &Path) -> Result<Self, String> {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .subsec_nanos()
+            & 0x7fff_ffff;
+        let scid = format!("{nonce:08x}");
+        let mut display = Self {
+            id: 0,
+            latest: Arc::default(),
+            adb: adb.to_owned(),
+            remote: format!("/data/local/tmp/apricot-scrcpy-{scid}.jar"),
+            port: None,
+            server: None,
+            socket: None,
+            threads: Vec::new(),
+        };
+        let resource = std::env::temp_dir().join(format!("apricot-scrcpy-{scid}.jar"));
+        std::fs::write(
+            &resource,
+            include_bytes!("../../resources/scrcpy/scrcpy-server"),
+        )
+        .map_err(|error| error.to_string())?;
+        let pushed = display.command(&["push", &resource.to_string_lossy(), &display.remote]);
+        let _ = std::fs::remove_file(&resource);
+        pushed?;
+        let hierarchy = resource.with_extension("ui.jar");
+        std::fs::write(
+            &hierarchy,
+            include_bytes!("../../resources/scrcpy/apricot-ui.jar"),
+        )
+        .map_err(|error| error.to_string())?;
+        let pushed = display.command(&[
+            "push",
+            &hierarchy.to_string_lossy(),
+            &display.hierarchy_path(),
+        ]);
+        let _ = std::fs::remove_file(hierarchy);
+        pushed?;
+
+        let port = display
+            .command(&["forward", "tcp:0", &format!("localabstract:scrcpy_{scid}")])?
+            .trim()
+            .parse::<u16>()
+            .map_err(|error| format!("ADB forward port: {error}"))?;
+        display.port = Some(port);
+        let mut server = adb_cmd(adb)
+            .args([
+                "shell",
+                &format!("CLASSPATH={}", display.remote),
+                "app_process",
+                "/",
+                "com.genymobile.scrcpy.Server",
+                "5.1",
+                &format!("scid={scid}"),
+                "tunnel_forward=true",
+                "new_display=374x806/160",
+                "audio=false",
+                "control=false",
+                "video_codec=h264",
+                "send_device_meta=false",
+                "send_dummy_byte=true",
+                "max_fps=30",
+            ])
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .spawn()
+            .map_err(|error| format!("Starting scrcpy: {error}"))?;
+        let stdout = server.stdout.take().expect("piped scrcpy stdout");
+        display.server = Some(server);
+        let (send, receive) = mpsc::channel();
+        display.threads.push(thread::spawn(move || {
+            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                eprintln!("[android] {line}");
+                if let Some(id) = line
+                    .split_once("(id=")
+                    .and_then(|(_, tail)| tail.strip_suffix(')'))
+                    .and_then(|id| id.parse::<u32>().ok())
+                    .filter(|id| *id != 0)
+                {
+                    let _ = send.send(id);
+                }
+            }
+        }));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let socket = loop {
+            let socket = TcpStream::connect_timeout(
+                &([127, 0, 0, 1], port).into(),
+                Duration::from_millis(300),
+            );
+            if let Ok(mut socket) = socket {
+                // ADB accepts before the Android endpoint exists. Wait for the scrcpy handshake.
+                socket
+                    .set_read_timeout(Some(Duration::from_millis(500)))
+                    .map_err(|e| e.to_string())?;
+                let mut dummy = [255];
+                if socket.read_exact(&mut dummy).is_ok() && dummy == [0] {
+                    socket.set_read_timeout(None).map_err(|e| e.to_string())?;
+                    break socket;
+                }
+            }
+            if Instant::now() >= deadline {
+                return Err("Timed out connecting to scrcpy video".into());
+            }
+            thread::sleep(Duration::from_millis(50));
+        };
+        display.socket = Some(socket.try_clone().map_err(|error| error.to_string())?);
+        display.id = receive
+            .recv_timeout(Duration::from_secs(5))
+            .map_err(|error| format!("scrcpy virtual display ID: {error}"))?;
+        let latest = display.latest.clone();
+        display
+            .threads
+            .push(thread::spawn(move || meitu_video::receive(socket, latest)));
+        Ok(display)
+    }
+
+    pub fn hierarchy_path(&self) -> String {
+        format!("{}.ui", self.remote)
+    }
+
+    fn command(&self, args: &[&str]) -> Result<String, String> {
+        let mut command = adb_cmd(&self.adb);
+        command.args(args);
+        let result = run_command(&mut command, Duration::from_secs(8));
+        if result.success {
+            Ok(result.stdout)
+        } else {
+            Err(format!("ADB {args:?}: {}", describe_result(&result)))
+        }
+    }
+}
+
+impl Drop for AndroidDisplay {
+    fn drop(&mut self) {
+        if let Some(socket) = self.socket.take() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
+        if let Some(mut server) = self.server.take() {
+            let _ = server.kill();
+            let _ = server.wait();
+        }
+        if let Some(port) = self.port.take() {
+            let _ = self.command(&["forward", "--remove", &format!("tcp:{port}")]);
+        }
+        let _ = self.command(&["shell", "rm", "-f", &self.remote, &self.hierarchy_path()]);
+        for worker in self.threads.drain(..) {
+            let _ = worker.join();
+        }
+    }
+}

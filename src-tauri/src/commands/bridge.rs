@@ -5,7 +5,7 @@ use tauri::Emitter;
 
 use crate::commands::adb_connection::{
     ADB_TARGET, COMMAND_TIMEOUT_SECS, adb_cmd, adb_connect_probe, adb_path, describe_result,
-    ensure_adb_connected, is_adb_device_ready, run_binary_command, run_command, wsa_running,
+    ensure_adb_connected, is_adb_device_ready, run_command, wsa_running,
 };
 
 #[derive(Clone, Serialize)]
@@ -56,265 +56,38 @@ fn diag(message: &str) {
     eprintln!("[Apricot][bridge] {message}");
 }
 
-#[cfg(target_os = "windows")]
-mod win32_window {
-    use std::ffi::c_void;
+static MEITU_OPERATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    type Hwnd = *mut c_void;
-    type Bool = i32;
-
-    pub const MEITU_WINDOW_WIDTH: i32 = 390;
-    pub const MEITU_WINDOW_HEIGHT: i32 = 844;
-    pub const MEITU_EDITOR_WIDTH: i32 = 374;
-    pub const MEITU_EDITOR_HEIGHT: i32 = 805;
-
-    #[repr(C)]
-    struct Rect {
-        left: i32,
-        top: i32,
-        right: i32,
-        bottom: i32,
-    }
-
-    const SW_MAXIMIZE: i32 = 3;
-    const SW_SHOWNOACTIVATE: i32 = 4;
-    const HWND_TOPMOST: Hwnd = -1isize as Hwnd;
-    const HWND_NOTOPMOST: Hwnd = -2isize as Hwnd;
-    const SWP_NOACTIVATE: u32 = 0x0010;
-    const SWP_NOSIZE: u32 = 0x0001;
-    const SWP_NOMOVE: u32 = 0x0002;
-    const SWP_FRAMECHANGED: u32 = 0x0020;
-    const GWL_STYLE: i32 = -16;
-    const GWL_EXSTYLE: i32 = -20;
-    const WS_THICKFRAME: isize = 0x0004_0000;
-    const WS_MAXIMIZEBOX: isize = 0x0001_0000;
-    const WS_MINIMIZEBOX: isize = 0x0002_0000;
-    const SWP_NOZORDER: u32 = 0x0004;
-    static GUARD_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    const SM_CXSCREEN: i32 = 0;
-    const SM_CYSCREEN: i32 = 1;
-
-    #[link(name = "user32")]
-    unsafe extern "system" {
-        fn EnumWindows(
-            lpEnumFunc: unsafe extern "system" fn(Hwnd, isize) -> Bool,
-            lParam: isize,
-        ) -> Bool;
-        fn IsWindowVisible(hWnd: Hwnd) -> Bool;
-        fn IsZoomed(hWnd: Hwnd) -> Bool;
-        fn IsIconic(hWnd: Hwnd) -> Bool;
-        fn ShowWindowAsync(hWnd: Hwnd, nCmdShow: i32) -> Bool;
-        fn SetWindowPos(
-            hWnd: Hwnd,
-            hWndInsertAfter: Hwnd,
-            x: i32,
-            y: i32,
-            cx: i32,
-            cy: i32,
-            uFlags: u32,
-        ) -> Bool;
-        fn GetWindowTextW(hWnd: Hwnd, lpString: *mut u16, nMaxCount: i32) -> i32;
-        fn GetWindowRect(hWnd: Hwnd, lpRect: *mut Rect) -> Bool;
-        fn GetWindowLongPtrW(hWnd: Hwnd, index: i32) -> isize;
-        fn SetWindowLongPtrW(hWnd: Hwnd, index: i32, value: isize) -> isize;
-        fn AdjustWindowRectEx(rect: *mut Rect, style: u32, menu: Bool, ex_style: u32) -> Bool;
-        fn GetSystemMetrics(nIndex: i32) -> i32;
-        fn SetForegroundWindow(hWnd: Hwnd) -> Bool;
-    }
-
-    unsafe extern "system" fn enum_cb(hwnd: Hwnd, lparam: isize) -> Bool {
-        unsafe {
-            if IsWindowVisible(hwnd) == 0 {
-                return 1;
-            }
-            let mut buf = [0u16; 256];
-            let len = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
-            if len <= 0 {
-                return 1;
-            }
-            let title = String::from_utf16_lossy(&buf[..len as usize]);
-            let lower = title.to_lowercase();
-            if lower.contains("meitu") || title.contains("美图秀秀") {
-                let out = &mut *(lparam as *mut Option<Hwnd>);
-                *out = Some(hwnd);
-                return 0;
-            }
-            1
-        }
-    }
-
-    pub fn focus_meitu() -> bool {
-        unsafe {
-            let mut target: Option<Hwnd> = None;
-            EnumWindows(enum_cb, (&mut target as *mut Option<Hwnd>) as isize);
-            target.is_some_and(|hwnd| SetForegroundWindow(hwnd) != 0)
-        }
-    }
-
-    unsafe fn lock_editor_size(hwnd: Hwnd) -> Option<(i32, i32)> {
-        unsafe {
-            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-            if style == 0 {
-                return None;
-            }
-            let locked = style & !(WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX);
-            let mut bounds = Rect {
-                left: 0,
-                top: 0,
-                right: MEITU_EDITOR_WIDTH,
-                bottom: MEITU_EDITOR_HEIGHT,
-            };
-            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            if AdjustWindowRectEx(&mut bounds, locked as u32, 0, ex_style) == 0 {
-                super::diag("Could not calculate fixed Meitu window geometry");
-                return None;
-            }
-            if style != locked && SetWindowLongPtrW(hwnd, GWL_STYLE, locked) == 0 {
-                super::diag(&format!(
-                    "Could not lock Meitu window size: {}",
-                    std::io::Error::last_os_error()
-                ));
-                return None;
-            }
-            Some((bounds.right - bounds.left, bounds.bottom - bounds.top))
-        }
-    }
-
-    pub fn stop_window_guard() {
-        GUARD_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-    }
-
-    pub fn start_window_guard(small: bool) {
-        use std::sync::atomic::Ordering;
-        let generation = GUARD_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
-        std::thread::spawn(move || {
-            let mut last_window = 0isize;
-            while GUARD_GENERATION.load(Ordering::SeqCst) == generation {
-                unsafe {
-                    let mut target: Option<Hwnd> = None;
-                    EnumWindows(enum_cb, (&mut target as *mut Option<Hwnd>) as isize);
-                    if let Some(hwnd) = target {
-                        if IsIconic(hwnd) != 0 {
-                            ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
-                        }
-                        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
-                        let needs_lock =
-                            style & (WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX) != 0;
-                        if (hwnd as isize != last_window || needs_lock)
-                            && let Some((width, height)) = lock_editor_size(hwnd)
-                        {
-                            let flags =
-                                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
-                            let flags = if small { flags } else { flags | SWP_NOSIZE };
-                            SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, width, height, flags);
-                        }
-                        last_window = hwnd as isize;
-                    }
-                }
-                std::thread::sleep(std::time::Duration::from_millis(150));
-            }
-        });
-    }
-
-    pub fn ensure_meitu_small() {
-        unsafe {
-            let mut target: Option<Hwnd> = None;
-            EnumWindows(enum_cb, (&mut target as *mut Option<Hwnd>) as isize);
-            if let Some(hwnd) = target {
-                if IsZoomed(hwnd) != 0 {
-                    ShowWindowAsync(hwnd, 9);
-                    std::thread::sleep(std::time::Duration::from_millis(300));
-                }
-                let (width, height) =
-                    lock_editor_size(hwnd).unwrap_or((MEITU_WINDOW_WIDTH, MEITU_WINDOW_HEIGHT));
-                // Center the capture window without keeping it above Apricot.
-                let x = ((GetSystemMetrics(SM_CXSCREEN) - width) / 2).max(0);
-                let y = ((GetSystemMetrics(SM_CYSCREEN) - height) / 2).max(0);
-                let ok = SetWindowPos(
-                    hwnd,
-                    HWND_NOTOPMOST,
-                    x,
-                    y,
-                    width,
-                    height,
-                    SWP_NOACTIVATE | SWP_FRAMECHANGED,
-                );
-                if ok == 0 {
-                    super::diag(&format!(
-                        "meitu window resize failed: {}",
-                        std::io::Error::last_os_error()
-                    ));
-                }
-                let mut rect = Rect {
-                    left: 0,
-                    top: 0,
-                    right: 0,
-                    bottom: 0,
-                };
-                if GetWindowRect(hwnd, &mut rect) != 0 {
-                    super::diag(&format!(
-                        "meitu window geometry: requested={}x{}, actual={}x{} rect=[{},{},{},{}]",
-                        MEITU_WINDOW_WIDTH,
-                        MEITU_WINDOW_HEIGHT,
-                        rect.right - rect.left,
-                        rect.bottom - rect.top,
-                        rect.left,
-                        rect.top,
-                        rect.right,
-                        rect.bottom
-                    ));
-                } else {
-                    super::diag(&format!(
-                        "meitu window GetWindowRect failed: {}",
-                        std::io::Error::last_os_error()
-                    ));
-                }
-            }
-        }
-    }
-
-    pub fn ensure_meitu_maximized() {
-        unsafe {
-            let mut target: Option<Hwnd> = None;
-            EnumWindows(enum_cb, (&mut target as *mut Option<Hwnd>) as isize);
-            if let Some(hwnd) = target {
-                let _ = lock_editor_size(hwnd);
-                if IsZoomed(hwnd) == 0 {
-                    ShowWindowAsync(hwnd, SW_MAXIMIZE);
-                }
-                SetWindowPos(
-                    hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
-                );
-            }
-        }
-    }
-}
-
+use super::meitu_live_capture::{
+    display_id, ensure_display, hierarchy_target, pixels, stop_display,
+};
 #[tauri::command]
 pub async fn stop_meitu() -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(force_stop_meitu)
-        .await
-        .map_err(|e| e.to_string())?
+    let _ = cancel_meitu_replay();
+    tauri::async_runtime::spawn_blocking(|| {
+        let _operation = MEITU_OPERATION.lock().map_err(|error| error.to_string())?;
+        force_stop_meitu()
+    })
+    .await
+    .map_err(|e| e.to_string())?
 }
 
 fn force_stop_meitu() -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    win32_window::stop_window_guard();
+    stop_display();
+
     let adb = adb_path()?;
     let mut command = adb_cmd(&adb);
     command.args(["shell", "am", "force-stop", "com.mt.mtxx.mtxx"]);
     let result = run_command(&mut command, std::time::Duration::from_secs(5));
-    if result.success {
-        Ok(())
-    } else {
-        Err(describe_result(&result))
+    if !result.success {
+        return Err(describe_result(&result));
     }
+    let mut batch = PROJECT_BATCH.lock().map_err(|error| error.to_string())?;
+    while let Some(path) = batch.inputs.last() {
+        remove_android_file(&adb, path)?;
+        batch.inputs.pop();
+    }
+    Ok(())
 }
 
 const PROJECT_INPUT_DIR: &str = "/storage/emulated/0/Pictures/Apricot";
@@ -357,17 +130,14 @@ fn batch_storage(adb: &Path) -> String {
 #[tauri::command]
 pub async fn start_meitu_project_batch() -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(|| {
+        let _operation = MEITU_OPERATION
+            .try_lock()
+            .map_err(|_| "Meitu operation already in progress")?;
         let adb = adb_path()?;
         ensure_adb_connected(&adb)?;
         let before = batch_storage(&adb);
-        let mut command = adb_cmd(&adb);
-        command.args(["shell", "pidof", "com.mt.mtxx.mtxx"]);
-        let running = run_command(&mut command, Duration::from_secs(COMMAND_TIMEOUT_SECS));
-        if running.success || running.exit_code != Some(1) {
-            force_stop_meitu()?;
-        }
-        let mut batch = PROJECT_BATCH.lock().map_err(|e| e.to_string())?;
-        *batch = ProjectBatch::default();
+        force_stop_meitu()?;
+        PROJECT_BATCH.lock().map_err(|e| e.to_string())?.export = None;
         clear_meitu_session_temp(&adb)?;
         ensure_meitu_running(&adb, true)?;
         Ok(before)
@@ -379,6 +149,9 @@ pub async fn start_meitu_project_batch() -> Result<String, String> {
 #[tauri::command]
 pub async fn confirm_meitu_project_export() -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(|| {
+        let _operation = MEITU_OPERATION
+            .try_lock()
+            .map_err(|_| "Meitu operation already in progress")?;
         let adb = adb_path()?;
         let mut batch = PROJECT_BATCH.lock().map_err(|e| e.to_string())?;
         let path = batch
@@ -396,14 +169,13 @@ pub async fn confirm_meitu_project_export() -> Result<(), String> {
 #[tauri::command]
 pub async fn finish_meitu_project_batch() -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(|| {
+        let _operation = MEITU_OPERATION
+            .try_lock()
+            .map_err(|_| "Meitu operation already in progress")?;
         force_stop_meitu()?;
         let adb = adb_path()?;
-        let mut batch = PROJECT_BATCH.lock().map_err(|e| e.to_string())?;
-        for path in batch.inputs.drain(..) {
-            remove_android_file(&adb, &path)?;
-        }
-        // An unconfirmed Android export is preserved for recovery.
-        batch.export = None;
+        // Preserve any unconfirmed Android export for recovery.
+        PROJECT_BATCH.lock().map_err(|e| e.to_string())?.export = None;
         Ok(batch_storage(&adb))
     })
     .await
@@ -412,10 +184,15 @@ pub async fn finish_meitu_project_batch() -> Result<String, String> {
 
 fn capture_export_failure(adb: &Path, directory: &Path, error: &str) -> Result<(), String> {
     std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
-    let mut command = adb_cmd(adb);
-    command.args(["exec-out", "screencap", "-p"]);
-    if let Some(png) = run_binary_command(&mut command, Duration::from_secs(COMMAND_TIMEOUT_SECS)) {
-        std::fs::write(directory.join("android.png"), png).map_err(|e| e.to_string())?;
+    if let Some((width, height, rgba)) = pixels() {
+        image::save_buffer(
+            directory.join("android.png"),
+            &rgba,
+            width as u32,
+            height as u32,
+            image::ColorType::Rgba8,
+        )
+        .map_err(|error| error.to_string())?;
     }
     let mut command = adb_cmd(adb);
     command.args(["shell", "dumpsys", "window", "windows"]);
@@ -453,82 +230,61 @@ fn clear_meitu_session_temp(adb: &Path) -> Result<(), String> {
 }
 
 pub(crate) fn stop_meitu_on_exit() {
+    let _ = cancel_meitu_replay();
+    let Ok(_operation) = MEITU_OPERATION.lock() else {
+        return;
+    };
+    if display_id().is_err() {
+        return;
+    }
     match force_stop_meitu() {
         Ok(()) => diag("Meitu stopped on Apricot exit"),
         Err(error) => diag(&format!("Meitu stop on exit failed: {error}")),
     }
 }
 
-fn ensure_meitu_running(adb: &Path, small: bool) -> Result<bool, String> {
+fn ensure_meitu_running(adb: &Path, _small: bool) -> Result<bool, String> {
     ensure_adb_connected(adb)?;
-    #[cfg(target_os = "windows")]
-    win32_window::start_window_guard(small);
-
-    let pid = adb_cmd(adb)
-        .args(["shell", "pidof", "com.mt.mtxx.mtxx"])
-        .output();
-    let is_running = pid
-        .as_ref()
-        .is_ok_and(|o| o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty());
-    diag(&format!(
-        "pidof com.mt.mtxx.mtxx: running={is_running} out={:?}",
-        pid.as_ref()
-            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-    ));
-    if is_running {
-        return Ok(false);
-    }
-
-    let start = adb_cmd(adb)
-        .args([
+    let (id, started) = ensure_display(adb)?;
+    if started {
+        let mut command = adb_cmd(adb);
+        command.args([
             "shell",
             "am",
             "start",
+            "--display",
+            &id.to_string(),
             "-n",
             "com.mt.mtxx.mtxx/.alias.MainActivity",
-        ])
-        .status();
-    diag(&format!(
-        "am start MainActivity: {:?}",
-        start.as_ref().map(|s| s.to_string())
-    ));
-
-    for _ in 0..16 {
-        std::thread::sleep(std::time::Duration::from_millis(250));
-        #[cfg(target_os = "windows")]
-        if small {
-            win32_window::ensure_meitu_small();
-        } else {
-            win32_window::ensure_meitu_maximized();
-        }
-        let check = adb_cmd(adb)
-            .args(["shell", "pidof", "com.mt.mtxx.mtxx"])
-            .output();
-        if check.as_ref().is_ok_and(|o| {
-            o.status.success() && !String::from_utf8_lossy(&o.stdout).trim().is_empty()
-        }) {
-            // Legacy presses Back to leave the splash; calibration must keep
-            // the predictable initial editor state untouched.
-            if !small {
-                std::thread::sleep(std::time::Duration::from_millis(800));
-                let _ = adb_cmd(adb)
-                    .args(["shell", "input", "keyevent", "4"])
-                    .status();
-            }
-            return Ok(true);
+        ]);
+        let result = run_command(&mut command, Duration::from_secs(COMMAND_TIMEOUT_SECS));
+        if !result.success || result.stdout.contains("Error:") {
+            stop_display();
+            return Err(format!("display={id}: {}", describe_result(&result)));
         }
     }
-    Err("Не удалось дождаться запуска процесса Meitu".into())
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while pixels().is_none() {
+        if Instant::now() >= deadline {
+            stop_display();
+            return Err(format!(
+                "display={id}: no decoded frame after starting Meitu"
+            ));
+        }
+        std::thread::sleep(Duration::from_millis(40));
+    }
+    Ok(started)
 }
-
 #[tauri::command]
 pub async fn ensure_meitu_launched() -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(|| {
+        let _operation = MEITU_OPERATION
+            .try_lock()
+            .map_err(|_| "Meitu operation already in progress")?;
         let adb = adb_path()?;
         ensure_adb_connected(&adb)?;
         let launched = ensure_meitu_running(&adb, false)?;
-        #[cfg(target_os = "windows")]
-        win32_window::ensure_meitu_maximized();
+
         Ok(launched)
     })
     .await
@@ -592,23 +348,9 @@ pub(crate) fn capture_rgba(adb: &Path) -> Option<(i32, i32, Vec<u8>)> {
     capture_rgba_timeout(adb, std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS))
 }
 
-fn capture_rgba_timeout(adb: &Path, timeout: std::time::Duration) -> Option<(i32, i32, Vec<u8>)> {
-    let mut command = adb_cmd(adb);
-    command.args(["exec-out", "screencap", "-p"]);
-    let out = run_binary_command(&mut command, timeout)?;
-    if !out.starts_with(b"\x89PNG\r\n\x1a\n") {
-        return None;
-    }
-    let decoder = png::Decoder::new(std::io::Cursor::new(&out));
-    let mut reader = decoder.read_info().ok()?;
-    let mut buf = vec![0; reader.output_buffer_size()?];
-    let info = reader.next_frame(&mut buf).ok()?;
-    if info.color_type != png::ColorType::Rgba {
-        return None;
-    }
-    Some((info.width as i32, info.height as i32, buf))
+fn capture_rgba_timeout(_adb: &Path, _timeout: Duration) -> Option<(i32, i32, Vec<u8>)> {
+    pixels()
 }
-
 fn find_retouch_button_center(adb: &Path, frame: [i32; 4]) -> Option<(i32, i32)> {
     let (w, h, buf) = capture_rgba(adb)?;
     let x_start = (frame[0] + ((frame[2] - frame[0]) as f32 * 0.96) as i32).max(0);
@@ -774,6 +516,24 @@ fn parse_window_frame(section: &str) -> Option<[i32; 4]> {
     }
 }
 
+fn windows_on_display(dump: &str, id: u32) -> String {
+    dump.split("Window #")
+        .skip(1)
+        .filter(|section| {
+            section.split_whitespace().any(|token| {
+                token
+                    .strip_prefix("mDisplayId=")
+                    .and_then(|value| value.parse::<u32>().ok())
+                    == Some(id)
+            })
+        })
+        .fold(String::new(), |mut dump, section| {
+            dump.push_str("Window #");
+            dump.push_str(section);
+            dump
+        })
+}
+
 fn inspect_meitu_windows(adb: &Path) -> Result<([i32; 4], Option<[i32; 4]>), String> {
     let mut command = adb_cmd(adb);
     command.args(["shell", "dumpsys", "window", "windows"]);
@@ -787,7 +547,7 @@ fn inspect_meitu_windows(adb: &Path) -> Result<([i32; 4], Option<[i32; 4]>), Str
             describe_result(&windows)
         ));
     }
-    parse_meitu_windows(&windows.stdout)
+    parse_meitu_windows(&windows_on_display(&windows.stdout, display_id()?))
 }
 
 // One bounded dumpsys snapshot for calibration: editor visibility/surface,
@@ -813,7 +573,8 @@ fn inspect_calibration_window(
         ));
     }
     // Same live-window rules as parse_meitu_windows, via the shared classifier.
-    let editor = largest_editor_window(&result.stdout);
+    let display_windows = windows_on_display(&result.stdout, display_id()?);
+    let editor = largest_editor_window(&display_windows);
     let editor_window = editor.and_then(|(selected, _)| {
         result
             .stdout
@@ -827,7 +588,7 @@ fn inspect_calibration_window(
             })
     });
     let mut unknown_dialog: Option<String> = None;
-    for section in result.stdout.split("Window #") {
+    for section in display_windows.split("Window #") {
         if let Some(MeituWindow::Dialog { title, .. }) = classify_meitu_window(section) {
             unknown_dialog = Some(title);
             break;
@@ -888,32 +649,33 @@ fn classify_macro_editor_ui(xml: &str) -> MacroEditorUi {
 
 fn read_macro_editor_ui(adb: &Path, timeout: std::time::Duration) -> Option<String> {
     let mut cmd = adb_cmd(adb);
-    cmd.args(["shell", "rm -f /data/local/tmp/apricot-meitu-ready.xml; uiautomator dump /data/local/tmp/apricot-meitu-ready.xml && cat /data/local/tmp/apricot-meitu-ready.xml; rm -f /data/local/tmp/apricot-meitu-ready.xml"]);
+    let (id, path) = hierarchy_target()?;
+    cmd.args([
+        "shell",
+        &format!("CLASSPATH={path}"),
+        "app_process",
+        "/",
+        super::meitu_display::HIERARCHY_CLASS,
+        &id.to_string(),
+    ]);
     let result = run_command(&mut cmd, timeout);
-    (result.success && result.stdout.contains("</hierarchy>")).then_some(result.stdout)
+    if !result.success {
+        diag(&format!(
+            "display={id} hierarchy: {}",
+            describe_result(&result)
+        ));
+        return None;
+    }
+    result
+        .stdout
+        .contains("</hierarchy>")
+        .then_some(result.stdout)
 }
 
-fn inspect_macro_editor_ui(adb: &Path, timeout: std::time::Duration) -> MacroEditorUi {
-    let started = std::time::Instant::now();
-    let inspect = |budget| {
-        read_macro_editor_ui(adb, budget)
-            .map_or(MacroEditorUi::Loading, |xml| classify_macro_editor_ui(&xml))
-    };
-    let state = inspect(timeout);
-    if state != MacroEditorUi::Loading {
-        return state;
-    }
-    #[cfg(target_os = "windows")]
-    {
-        let remaining = timeout.saturating_sub(started.elapsed());
-        if !remaining.is_zero() && win32_window::focus_meitu() {
-            return inspect(remaining);
-        }
-    }
-    let _ = started;
-    state
+fn inspect_macro_editor_ui(adb: &Path, timeout: Duration) -> MacroEditorUi {
+    read_macro_editor_ui(adb, timeout)
+        .map_or(MacroEditorUi::Loading, |xml| classify_macro_editor_ui(&xml))
 }
-
 fn meitu_control_point(xml: &str, labels: &[&str], frame: [i32; 4]) -> Option<(i32, i32)> {
     meitu_node_point(xml, frame, |attrs| {
         labels.iter().any(|label| {
@@ -961,7 +723,7 @@ enum ProjectSaveAction {
 }
 
 const QUICK_SAVE_LABELS: &[&str] = &["Быстрое сохранение", "Quick Save", "Quick save"];
-const ANDROID_SCREEN: [i32; 4] = [0, 0, i32::MAX, i32::MAX];
+const ANDROID_SCREEN: [i32; 4] = [0, 0, 374, 806];
 
 fn project_save_action(xml: &str, frame: [i32; 4]) -> Option<ProjectSaveAction> {
     let toolbar = [
@@ -980,102 +742,9 @@ fn project_save_action(xml: &str, frame: [i32; 4]) -> Option<ProjectSaveAction> 
     })
 }
 
-fn meitu_confirmation_at(
-    xml: &str,
-    frame: [i32; 4],
-    point: (i32, i32),
-) -> Option<(&str, [i32; 4])> {
-    if point.0 < frame[0] + (frame[2] - frame[0]) * 3 / 4
-        || project_save_action(xml, frame).is_some()
-    {
-        return None;
-    }
-    let controls = || {
-        xml.split("<node ")
-            .filter_map(|node| node.split('>').next())
-            .filter(|attrs| {
-                attrs.contains("package=\"com.mt.mtxx.mtxx\"")
-                    && attrs.contains("enabled=\"true\"")
-                    && attrs.contains("clickable=\"true\"")
-            })
-    };
-    let cancel_bounds = controls().find_map(|attrs| {
-        let id = attrs.split_once("resource-id=\"")?.1.split('"').next()?;
-        if !["btn_cancel", "iv_cancel"].contains(&id.rsplit('/').next()?) {
-            return None;
-        }
-        let bounds = meitu_node_bounds(attrs)?;
-        (bounds[0] <= frame[0] + (frame[2] - frame[0]) / 4).then_some(bounds)
-    });
-    controls().find_map(|attrs| {
-        let id = attrs.split_once("resource-id=\"")?.1.split('"').next()?;
-        if id.is_empty() {
-            return None;
-        }
-        let [left, top, right, bottom] = meitu_node_bounds(attrs)?;
-        if !(left..right).contains(&point.0)
-            || !(top..bottom).contains(&point.1)
-            || left < frame[0] + (frame[2] - frame[0]) * 3 / 4
-            || right - left > (frame[2] - frame[0]) / 5
-        {
-            return None;
-        }
-        let explicit_confirm = ["Qg", "btn_ok", "btn_confirm", "iv_confirm", "btn_apply"]
-            .contains(&id.rsplit('/').next()?);
-        let paired_with_cancel = cancel_bounds
-            .is_some_and(|cancel| cancel[1].abs_diff(top) <= 8 && cancel[3].abs_diff(bottom) <= 8);
-        (explicit_confirm || paired_with_cancel).then_some((id, [left, top, right, bottom]))
-    })
-}
-
-fn replay_project_final_tap(
-    adb: &Path,
-    frame: [i32; 4],
-    x: f32,
-    y: f32,
-) -> Result<(i32, i32), String> {
-    let point = rel_pt(frame, x, y);
-    if x < 0.75 {
-        return adb_macro_tap_rel(adb, frame, x, y);
-    }
-    let before = read_macro_editor_ui(adb, Duration::from_secs(3));
-    let confirmation = before
-        .as_deref()
-        .and_then(|xml| meitu_confirmation_at(xml, frame, point));
-    let tapped = adb_macro_tap_rel(adb, frame, x, y)?;
-    if let Some(control) = confirmation {
-        std::thread::sleep(Duration::from_millis(450));
-        #[cfg(target_os = "windows")]
-        win32_window::focus_meitu();
-        if let Some(after) = read_macro_editor_ui(adb, Duration::from_secs(3))
-            && meitu_confirmation_at(&after, frame, point) == Some(control)
-            && get_macro_input_frame(adb).is_ok_and(|current| current == frame)
-        {
-            // Retry the recorded touch only if the same confirmation control remains.
-            let mut command = adb_cmd(adb);
-            command.args([
-                "shell",
-                "input",
-                "tap",
-                &point.0.to_string(),
-                &point.1.to_string(),
-            ]);
-            let result = run_command(&mut command, Duration::from_secs(COMMAND_TIMEOUT_SECS));
-            if !result.success {
-                return Err(describe_result(&result));
-            }
-            diag(&format!(
-                "replay: repeated recorded confirmation at {point:?}"
-            ));
-        }
-    }
-    Ok(tapped)
-}
-
 fn wait_for_project_save(adb: &Path) -> Result<ProjectSaveAction, String> {
     let deadline = Instant::now() + Duration::from_secs(12);
-    #[cfg(target_os = "windows")]
-    win32_window::focus_meitu();
+
     while Instant::now() < deadline {
         if let Ok(frame) = get_macro_input_frame(adb) {
             let timeout = deadline
@@ -1149,6 +818,8 @@ fn recent_meitu_exports(adb: &Path) -> Result<Vec<String>, String> {
 fn save_project_scenario_photo(adb: &Path, logs: &mut Vec<String>) -> Result<String, String> {
     let labels = ["Сохранить", "Save"];
     let before = recent_meitu_exports(adb)?;
+    let export_started = Instant::now();
+    eprintln!("[export] start display={}", display_id()?);
     let (save, mut confirmed) = start_project_export(adb, logs)?;
 
     let started = Instant::now();
@@ -1186,12 +857,17 @@ fn save_project_scenario_photo(adb: &Path, logs: &mut Vec<String>) -> Result<Str
                 let result = run_command(&mut pull, Duration::from_secs(30));
                 if result.success
                     && std::fs::metadata(&local).is_ok_and(|metadata| metadata.len() == size)
+                    && image::open(&local).is_ok()
                 {
                     let local = local.to_string_lossy().into_owned();
                     diag(&format!("Экспорт сценария получен из Android: {local}"));
                     logs.push(format!("Сохранено: {local}"));
                     PROJECT_BATCH.lock().map_err(|e| e.to_string())?.export =
                         Some(remote.to_owned());
+                    eprintln!(
+                        "[export] complete elapsed_ms={}",
+                        export_started.elapsed().as_millis()
+                    );
                     return Ok(local);
                 }
                 let _ = std::fs::remove_file(local);
@@ -1332,33 +1008,14 @@ fn rel_pt(frame: [i32; 4], rx: f32, ry: f32) -> (i32, i32) {
     let w = (frame[2] - frame[0]) as f32;
     let h = (frame[3] - frame[1]) as f32;
     (
-        frame[0] + (w * rx).round() as i32,
-        frame[1] + (h * ry).round() as i32,
+        frame[0] + ((w * rx.clamp(0.0, 1.0)).round() as i32).min((w as i32 - 1).max(0)),
+        frame[1] + ((h * ry.clamp(0.0, 1.0)).round() as i32).min((h as i32 - 1).max(0)),
     )
 }
 
 fn adb_tap_xy(adb: &Path, x: i32, y: i32) -> Result<(), String> {
-    // `input tap` produces a near-zero-duration touch that Meitu's editor
-    // periodically drops; a short same-point press reads as a real tap.
-    let status = adb_cmd(adb)
-        .args([
-            "shell",
-            "input",
-            "swipe",
-            &x.to_string(),
-            &y.to_string(),
-            &x.to_string(),
-            &y.to_string(),
-            "100",
-        ])
-        .status()
-        .map_err(|e| format!("ADB tap: {e}"))?;
-    if !status.success() {
-        return Err("ADB tap failed".into());
-    }
-    Ok(())
+    adb_swipe_xy(adb, x, y, x, y, 100)
 }
-
 fn adb_tap_rel(adb: &Path, frame: [i32; 4], rx: f32, ry: f32) -> Result<(i32, i32), String> {
     let (x, y) = rel_pt(frame, rx, ry);
     adb_tap_xy(adb, x, y)?;
@@ -1377,25 +1034,32 @@ fn adb_swipe_xy(
     y2: i32,
     duration_ms: u64,
 ) -> Result<(), String> {
-    let status = adb_cmd(adb)
-        .args([
-            "shell",
-            "input",
-            "swipe",
-            &x1.to_string(),
-            &y1.to_string(),
-            &x2.to_string(),
-            &y2.to_string(),
-            &duration_ms.to_string(),
-        ])
-        .status()
-        .map_err(|e| format!("ADB swipe: {e}"))?;
-    if !status.success() {
-        return Err("ADB swipe failed".into());
+    let id = display_id()?;
+    if [x1, x2].iter().any(|x| !(0..374).contains(x))
+        || [y1, y2].iter().any(|y| !(0..806).contains(y))
+    {
+        return Err(format!("display={id}: gesture coordinates outside display"));
     }
-    Ok(())
+    let mut command = adb_cmd(adb);
+    command.args([
+        "shell",
+        "input",
+        "-d",
+        &id.to_string(),
+        "swipe",
+        &x1.to_string(),
+        &y1.to_string(),
+        &x2.to_string(),
+        &y2.to_string(),
+        &duration_ms.to_string(),
+    ]);
+    let result = run_command(&mut command, Duration::from_millis(duration_ms + 3000));
+    if result.success {
+        Ok(())
+    } else {
+        Err(format!("display={id} input: {}", describe_result(&result)))
+    }
 }
-
 fn adb_swipe_rel(
     adb: &Path,
     frame: [i32; 4],
@@ -1407,8 +1071,7 @@ fn adb_swipe_rel(
 ) -> Result<(), String> {
     let (x1, y1) = rel_pt(frame, rx1, ry1);
     let (x2, y2) = rel_pt(frame, rx2, ry2);
-    // Clamp long recorded durations: slow injected drags can snap back in the target app.
-    adb_swipe_xy(adb, x1, y1, x2, y2, duration_ms.min(500))
+    adb_swipe_xy(adb, x1, y1, x2, y2, duration_ms)
 }
 
 fn slider_pt(frame: [i32; 4], value: i32) -> (i32, i32) {
@@ -1468,81 +1131,9 @@ fn apply_auto_values(
     Ok(())
 }
 
-fn save_meitu_photo_internal(
-    adb: &Path,
-    frame: [i32; 4],
-    logs: &mut Vec<String>,
-) -> Result<Option<String>, String> {
-    let find_cmd = "find /sdcard/DCIM /sdcard/Pictures /sdcard/MTXX -maxdepth 3 -type f -not -name '.*' 2>/dev/null | grep -v '/Apricot/' | xargs -r ls -t 2>/dev/null | head -n 1";
-    let before_out = adb_cmd(adb).args(["shell", find_cmd]).output().ok();
-    let before_file = before_out
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default();
-
-    if is_auto_slider_visible(adb, frame) {
-        let (cx, cy) = adb_tap_rel(adb, frame, 0.9922, 0.9759)?;
-        logs.push(format!("Клик: Галочка ✓ ({cx}, {cy})"));
-        std::thread::sleep(std::time::Duration::from_millis(700));
-    }
-
-    let (mx, my) = adb_tap_rel(adb, frame, 0.9893, 0.0343)?;
-    logs.push(format!("Клик: Меню ⋮ ({mx}, {my})"));
-    std::thread::sleep(std::time::Duration::from_millis(450));
-
-    let (sx, sy) = adb_tap_rel(adb, frame, 0.8650, 0.2440)?;
-    logs.push(format!("Клик: Быстрое сохранение ({sx}, {sy})"));
-
-    let mut remote_file = String::new();
-    for _ in 0..8 {
-        std::thread::sleep(std::time::Duration::from_millis(400));
-        let out = adb_cmd(adb)
-            .args(["shell", find_cmd])
-            .output()
-            .map_err(|e| format!("ADB find saved: {e}"))?;
-        let candidate = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        if !candidate.is_empty() && candidate != before_file {
-            remote_file = candidate;
-            break;
-        }
-    }
-
-    if remote_file.is_empty() {
-        logs.push("Новый сохранённый файл не обнаружен в DCIM/Pictures/MTXX".to_string());
-        return Ok(None);
-    }
-
-    let output_dir = crate::commands::projects::root()?.join(".meitu-temp");
-    let _ = std::fs::create_dir_all(&output_dir);
-    let file_name = Path::new(&remote_file)
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("meitu_saved.jpg");
-    let local_path = output_dir.join(file_name);
-
-    let pull = adb_cmd(adb)
-        .args(["pull", &remote_file, &local_path.to_string_lossy()])
-        .output()
-        .map_err(|e| format!("ADB pull: {e}"))?;
-    if pull.status.success() {
-        let local_str = local_path.to_string_lossy().to_string();
-        logs.push(format!("Сохранено: {local_str}"));
-        let _ = adb_cmd(adb)
-            .args(["shell", "input", "keyevent", "4"])
-            .status();
-        Ok(Some(local_str))
-    } else {
-        logs.push(format!(
-            "Ошибка adb pull: {}",
-            String::from_utf8_lossy(&pull.stderr)
-        ));
-        Ok(None)
-    }
-}
-
 #[tauri::command]
 pub async fn open_photo_in_meitu(
     app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
     path: String,
     params: Option<AutoValues>,
     calibration: Option<bool>,
@@ -1552,6 +1143,7 @@ pub async fn open_photo_in_meitu(
     let project_scenario = project_scenario.unwrap_or(false);
     let small = calibration.unwrap_or(false) || project_scenario;
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let _operation = MEITU_OPERATION.try_lock().map_err(|_| "Meitu operation already in progress")?;
         let mut logs = Vec::new();
         let adb = adb_path()?;
         if small && !project_scenario && capture_session_id.is_none() {
@@ -1601,37 +1193,22 @@ pub async fn open_photo_in_meitu(
         );
         let remote_dir = PROJECT_INPUT_DIR;
         let remote_path = format!("{remote_dir}/{file_name}");
-
-        if project_scenario {
-            if !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
-                return Err("Недопустимое расширение входного файла".into());
-            }
-            let mut mkdir = adb_cmd(&adb);
-            mkdir.args(["shell", "mkdir", "-p", remote_dir]);
-            let result = run_command(&mut mkdir, Duration::from_secs(COMMAND_TIMEOUT_SECS));
-            if !result.success { return Err(describe_result(&result)); }
-            PROJECT_BATCH.lock().map_err(|e| e.to_string())?.inputs.push(remote_path.clone());
-        } else {
-            let _ = adb_cmd(&adb)
-                .args(["shell", &format!("rm -rf {remote_dir} && mkdir -p {remote_dir}")])
-                .status();
+        if !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+            return Err("Недопустимое расширение входного файла".into());
         }
-
-        let push = adb_cmd(&adb)
-            .args(["push", &path, &remote_path])
-            .output()
-            .map_err(|e| format!("ADB push: {e}"))?;
-        if !push.status.success() {
-            diag(&format!(
-                "ОШИБКА adb push: {}",
-                String::from_utf8_lossy(&push.stderr).trim()
-            ));
-            return Err(format!(
-                "ADB push failed: {}",
-                String::from_utf8_lossy(&push.stderr)
-            ));
+        let mut mkdir = adb_cmd(&adb);
+        mkdir.args(["shell", "mkdir", "-p", remote_dir]);
+        let result = run_command(&mut mkdir, Duration::from_secs(COMMAND_TIMEOUT_SECS));
+        if !result.success {
+            return Err(describe_result(&result));
         }
-        logs.push(format!("Файл отправлен: {remote_path}"));
+        PROJECT_BATCH.lock().map_err(|e| e.to_string())?.inputs.push(remote_path.clone());
+        let mut push = adb_cmd(&adb);
+        push.args(["push", &path, &remote_path]);
+        let result = run_command(&mut push, Duration::from_secs(30));
+        if !result.success {
+            return Err(format!("ADB push: {}", describe_result(&result)));
+        }        logs.push(format!("Файл отправлен: {remote_path}"));
         diag(&format!("этап: файл отправлен {remote_path}"));
 
         let _ = adb_cmd(&adb)
@@ -1689,7 +1266,7 @@ pub async fn open_photo_in_meitu(
                 "shell",
                 "am",
                 "start",
-                "-a",
+                "--display", &display_id()?.to_string(), "-a",
                 "android.intent.action.EDIT",
                 "-n",
                 "com.mt.mtxx.mtxx/com.meitu.mtxx.img.IMGMainActivity",
@@ -1718,8 +1295,6 @@ pub async fn open_photo_in_meitu(
             String::from_utf8_lossy(&start.stdout).trim()
         ));
 
-        #[cfg(target_os = "windows")]
-        if small { win32_window::ensure_meitu_small(); } else { win32_window::ensure_meitu_maximized(); }
 
         if small {
             emit_open_stage("Ожидание редактора Meitu...", 55, 8);
@@ -1754,14 +1329,13 @@ pub async fn open_photo_in_meitu(
                             let remaining = deadline.saturating_duration_since(std::time::Instant::now())
                                 .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
                             if remaining.is_zero() { break; }
-                            #[cfg(target_os = "windows")]
-                            win32_window::focus_meitu();
+
                             let ui = inspect_macro_editor_ui(&adb, remaining);
                             if ui == MacroEditorUi::RestoreDialog
                                 && last_back.is_none_or(|sent| sent.elapsed() >= std::time::Duration::from_secs(2)) {
                                 diag(&format!("диалог восстановления Meitu, нажимаем Back: {dialog}"));
                                 let mut back = adb_cmd(&adb);
-                                back.args(["shell", "input", "keyevent", "4"]);
+                                back.args(["shell", "input", "-d", &display_id()?.to_string(), "keyevent", "4"]);
                                 let remaining = deadline.saturating_duration_since(std::time::Instant::now())
                                     .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
                                 if remaining.is_zero() { break; }
@@ -1776,12 +1350,12 @@ pub async fn open_photo_in_meitu(
                         match state.editor_frame {
                             Some(f)
                                 if state.editor_surface
-                                    && f[2] - f[0] == win32_window::MEITU_EDITOR_WIDTH
-                                    && f[3] - f[1] == win32_window::MEITU_EDITOR_HEIGHT =>
+                                    && f[2] - f[0] == 374
+                                    && f[3] - f[1] == 805 =>
                             {
                                 last_actual = Some((
-                                    win32_window::MEITU_EDITOR_WIDTH,
-                                    win32_window::MEITU_EDITOR_HEIGHT,
+                                    374,
+                                    805,
                                 ));
                                 emit_open_stage("Проверка готовности редактора...", 65, 6);
                                 let ui_timeout = deadline.saturating_duration_since(std::time::Instant::now())
@@ -1792,7 +1366,7 @@ pub async fn open_photo_in_meitu(
                                         if last_back.is_none_or(|sent| sent.elapsed() >= std::time::Duration::from_secs(2)) {
                                             diag("Meitu restore dialog detected in UI hierarchy; sending Android Back");
                                             let mut back = adb_cmd(&adb);
-                                            back.args(["shell", "input", "keyevent", "4"]);
+                                            back.args(["shell", "input", "-d", &display_id()?.to_string(), "keyevent", "4"]);
                                             let remaining = deadline.saturating_duration_since(std::time::Instant::now())
                                                 .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
                                             if remaining.is_zero() { break; }
@@ -1835,17 +1409,14 @@ pub async fn open_photo_in_meitu(
                                 last_actual = Some((f[2] - f[0], f[3] - f[1]));
                                 diag(&format!(
                                     "ОШИБКА: размер Android-области Meitu: ожидался {}x{}, фактический {}x{}, surface={}, frame={f:?}",
-                                    win32_window::MEITU_EDITOR_WIDTH,
-                                    win32_window::MEITU_EDITOR_HEIGHT,
+                                    374,
+                                    805,
                                     f[2] - f[0],
                                     f[3] - f[1],
                                     state.editor_surface
                                 ));
-                                // WSA may (re)create the editor window at a
-                                // default landscape size; re-apply the target
-                                // size only on geometry mismatch.
-                                #[cfg(target_os = "windows")]
-                                win32_window::ensure_meitu_small();
+
+
                                 previous = None;
                             }
                             None => {
@@ -1867,23 +1438,17 @@ pub async fn open_photo_in_meitu(
                 };
                 diag(&format!(
                     "ОШИБКА: готовность редактора Meitu не подтверждена за 30 с: ожидался {}x{}, последний фактический размер {actual}",
-                    win32_window::MEITU_EDITOR_WIDTH,
-                    win32_window::MEITU_EDITOR_HEIGHT
+                    374,
+                    805
                 ));
                 format!(
                     "Редактор Meitu не готов за 30 с (ожидалось {}x{}, фактический размер: {actual})",
-                    win32_window::MEITU_EDITOR_WIDTH,
-                    win32_window::MEITU_EDITOR_HEIGHT
+                    374,
+                    805
                 )
             })?;
             emit_open_stage(if project_scenario { "Редактор готов" } else { "Синхронизация превью..." }, 92, 2);
-            diag(&format!(
-                "этап (calibration): requested_window='' ''{}x{}, android_frame={frame:?}, android_size={}x{}, готово",
-                win32_window::MEITU_WINDOW_WIDTH,
-                win32_window::MEITU_WINDOW_HEIGHT,
-                frame[2] - frame[0],
-                frame[3] - frame[1]
-            ));
+            eprintln!("[android] editor.ready display={} frame={frame:?}", display_id()?);
             if project_scenario {
                 // CLEAR_TASK replaced the old editor and the new one has rendered its photo.
                 let mut batch = PROJECT_BATCH.lock().map_err(|e| e.to_string())?;
@@ -1973,7 +1538,7 @@ pub async fn open_photo_in_meitu(
                         &mut logs,
                     )?;
                     emit_progress(&app, "Автосохранение результата...", 92, 1);
-                    processed_path = save_meitu_photo_internal(&adb, frame, &mut logs)?;
+                    processed_path = Some(save_project_scenario_photo(&adb, &mut logs)?);
                     if processed_path.is_none() {
                         logs.push("Не удалось получить сохранённое фото из Meitu".to_string());
                         return Err(logs.join("\n"));
@@ -2003,12 +1568,7 @@ pub async fn open_photo_in_meitu(
     })
     .await
     .map_err(|e| e.to_string());
-    if small
-        && !project_scenario
-        && let Err(error) = window.set_focus()
-    {
-        diag(&format!("Could not restore Apricot focus: {error}"));
-    }
+
     result?
 }
 
@@ -2022,6 +1582,9 @@ pub async fn apply_meitu_auto(
     filter: i32,
 ) -> Result<MeituProcessResult, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _operation = MEITU_OPERATION
+            .try_lock()
+            .map_err(|_| "Meitu operation already in progress")?;
         let mut logs = Vec::new();
         let adb = adb_path()?;
         ensure_adb_connected(&adb)?;
@@ -2041,7 +1604,7 @@ pub async fn apply_meitu_auto(
             &mut logs,
         )?;
         emit_progress(&app, "Автосохранение результата...", 85, 2);
-        let processed_path = save_meitu_photo_internal(&adb, frame, &mut logs)?;
+        let processed_path = Some(save_project_scenario_photo(&adb, &mut logs)?);
         emit_progress(&app, "Готово", 100, 0);
         Ok(MeituProcessResult {
             processed_path,
@@ -2055,13 +1618,15 @@ pub async fn apply_meitu_auto(
 #[tauri::command]
 pub async fn save_meitu_photo(
     app: tauri::AppHandle,
-    window: tauri::WebviewWindow,
     project_scenario: Option<bool>,
 ) -> Result<MeituProcessResult, String> {
     let project_scenario = project_scenario.unwrap_or(false);
     use tauri::Manager;
     let diagnostic_root = app.path().app_log_dir().ok();
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let _operation = MEITU_OPERATION
+            .try_lock()
+            .map_err(|_| "Meitu operation already in progress")?;
         let mut logs = Vec::new();
         let adb = adb_path()?;
         ensure_adb_connected(&adb)?;
@@ -2085,8 +1650,7 @@ pub async fn save_meitu_photo(
                 })?,
             )
         } else {
-            let frame = get_meitu_frame(&adb)?;
-            save_meitu_photo_internal(&adb, frame, &mut logs)?
+            Some(save_project_scenario_photo(&adb, &mut logs)?)
         };
         Ok(MeituProcessResult {
             processed_path,
@@ -2095,9 +1659,7 @@ pub async fn save_meitu_photo(
     })
     .await
     .map_err(|e| e.to_string())?;
-    if project_scenario {
-        let _ = window.set_focus();
-    }
+
     result
 }
 
@@ -2138,6 +1700,9 @@ fn get_macro_input_frame(adb: &Path) -> Result<[i32; 4], String> {
 #[tauri::command]
 pub async fn refresh_meitu_capture_geometry(id: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _operation = MEITU_OPERATION
+            .try_lock()
+            .map_err(|_| "Meitu operation already in progress")?;
         let adb = adb_path()?;
         let frame = get_macro_input_frame(&adb)?;
         if frame[2] - frame[0] != 374 || frame[3] - frame[1] != 805 {
@@ -2151,22 +1716,16 @@ pub async fn refresh_meitu_capture_geometry(id: String) -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
-fn focus_macro_input() -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    if !win32_window::focus_meitu() {
-        return Err("Не удалось активировать окно Meitu для воспроизведения".into());
-    }
-    Ok(())
-}
-
 #[tauri::command]
 pub async fn meitu_preview_tap(
-    window: tauri::WebviewWindow,
     x: f32,
     y: f32,
     capture_session_id: Option<String>,
 ) -> Result<Option<u64>, String> {
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let _operation = MEITU_OPERATION
+            .try_lock()
+            .map_err(|_| "Meitu operation already in progress")?;
         if !x.is_finite()
             || !y.is_finite()
             || !(0.0..=1.0).contains(&x)
@@ -2175,7 +1734,6 @@ pub async fn meitu_preview_tap(
             return Err("Некорректные координаты".into());
         }
         let adb = adb_path()?;
-        focus_macro_input()?;
         let frame = get_macro_input_frame(&adb)?;
         verify_macro_capture(capture_session_id.as_deref(), frame)?;
         let before = capture_session_id
@@ -2189,13 +1747,11 @@ pub async fn meitu_preview_tap(
     })
     .await
     .map_err(|e| e.to_string());
-    let _ = window.set_focus();
     result?
 }
 
 #[tauri::command]
 pub async fn meitu_preview_swipe(
-    window: tauri::WebviewWindow,
     x: f32,
     y: f32,
     x2: f32,
@@ -2204,6 +1760,7 @@ pub async fn meitu_preview_swipe(
     capture_session_id: Option<String>,
 ) -> Result<Option<u64>, String> {
     let result = tauri::async_runtime::spawn_blocking(move || {
+        let _operation = MEITU_OPERATION.try_lock().map_err(|_| "Meitu operation already in progress")?;
         let valid_coord = |value: f32| value.is_finite() && (0.0..=1.0).contains(&value);
         if !valid_coord(x)
             || !valid_coord(y)
@@ -2214,7 +1771,6 @@ pub async fn meitu_preview_swipe(
             return Err("Некорректные координаты".into());
         }
         let adb = adb_path()?;
-        focus_macro_input()?;
         let frame = get_macro_input_frame(&adb)?;
         verify_macro_capture(capture_session_id.as_deref(), frame)?;
         let before = capture_session_id.as_deref().and_then(crate::commands::meitu_live_capture::macro_capture_sequence);
@@ -2229,7 +1785,6 @@ pub async fn meitu_preview_swipe(
     })
     .await
     .map_err(|e| e.to_string());
-    let _ = window.set_focus();
     result?
 }
 
@@ -2344,12 +1899,14 @@ pub async fn replay_meitu_macro(
     step_progress: tauri::ipc::Channel<ReplayStepProgress>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let _operation = MEITU_OPERATION.try_lock().map_err(|_| "Meitu operation already in progress")?;
         if steps.is_empty() || steps.len() > 200 {
             return Err("Макрос должен содержать от 1 до 200 шагов".into());
         }
         let adb = adb_path()?;
         let replay = ActiveReplay::start()?;
-        focus_macro_input()?;
+        let replay_started = Instant::now();
+        eprintln!("[macro] replay.start display={} actions={}", display_id()?, steps.len());
         let count = steps.len();
         let budget = steps.iter().map(MeituMacroStep::planned_ms).sum();
         let mut completed = 0;
@@ -2389,13 +1946,10 @@ pub async fn replay_meitu_macro(
             if replay.cancelled() {
                 return Ok(());
             }
+            eprintln!("[macro] step={}/{} type={}", index + 1, count, step.step_type.as_deref().unwrap_or("tap"));
             match step.step_type.as_deref() {
                 None | Some("tap") => {
-                    let (abs_x, abs_y) = if project_progress.is_some() && index + 1 == count {
-                        replay_project_final_tap(&adb, frame, step.x, step.y)?
-                    } else {
-                        adb_macro_tap_rel(&adb, frame, step.x, step.y)?
-                    };
+                    let (abs_x, abs_y) = adb_macro_tap_rel(&adb, frame, step.x, step.y)?;
                     diag(&format!(
                         "replay tap: frame={frame:?} rel=({:.3}, {:.3}) abs=({abs_x}, {abs_y})",
                         step.x, step.y
@@ -2431,6 +1985,7 @@ pub async fn replay_meitu_macro(
                 progress.emit(&app, index + 1, count, completed, budget);
             }
         }
+        eprintln!("[macro] replay.complete elapsed_ms={}", replay_started.elapsed().as_millis());
         Ok(())
     })
     .await
@@ -2439,33 +1994,9 @@ pub async fn replay_meitu_macro(
 
 #[cfg(test)]
 mod meitu_window_tests {
-    use super::*;
-
     const ACTIVITY: &str = "com.mt.mtxx.mtxx/com.meitu.mtxx.img.IMGMainActivity";
 
-    #[test]
-    fn project_retries_only_the_recorded_confirmation_control() {
-        let frame = [1093, 329, 1467, 1134];
-        let xml = r#"<hierarchy>
-            <node package="com.mt.mtxx.mtxx" enabled="true" clickable="true" resource-id="com.mt.mtxx.mtxx:id/btn_cancel" bounds="[1093,902][1133,946]"/>
-            <node package="com.mt.mtxx.mtxx" enabled="true" clickable="true" resource-id="com.mt.mtxx.mtxx:id/Qg" bounds="[1427,902][1467,946]"/>
-            <node package="com.mt.mtxx.mtxx" enabled="true" clickable="true" resource-id="com.mt.mtxx.mtxx:id/filter" bounds="[1370,986][1455,1118]"/>
-        </hierarchy>"#;
-        assert_eq!(
-            meitu_confirmation_at(xml, frame, (1447, 924)),
-            Some(("com.mt.mtxx.mtxx:id/Qg", [1427, 902, 1467, 946]))
-        );
-        assert_eq!(meitu_confirmation_at(xml, frame, (1447, 1090)), None);
-        assert_eq!(meitu_confirmation_at(xml, frame, (1112, 924)), None);
-        assert_eq!(
-            meitu_confirmation_at(
-                &xml.replace("enabled=\"true\"", "enabled=\"false\""),
-                frame,
-                (1447, 924)
-            ),
-            None
-        );
-    }
+    use super::*;
 
     #[test]
     fn project_save_uses_visible_top_button_without_other_toolbar_labels() {
@@ -2503,33 +2034,20 @@ mod meitu_window_tests {
             project_save_action(xml, frame),
             Some(ProjectSaveAction::QuickMenu((1439, 375)))
         );
-        let popup = r#"<hierarchy><node package="com.mt.mtxx.mtxx" enabled="true" text="Быстрое сохранение" bounds="[1829,637][2115,658]"/></hierarchy>"#;
+        let popup = r#"<hierarchy><node package="com.mt.mtxx.mtxx" enabled="true" text="Быстрое сохранение" bounds="[30,637][316,658]"/></hierarchy>"#;
         assert_eq!(
             meitu_control_point(popup, QUICK_SAVE_LABELS, ANDROID_SCREEN),
-            Some((1972, 647))
+            Some((173, 647))
         );
     }
 
     #[test]
-    #[ignore = "requires Meitu's unsaved-images dialog"]
-    fn live_restore_dialog_can_be_identified_and_dismissed() {
-        let adb = adb_path().expect("ADB path");
-        assert_eq!(
-            inspect_macro_editor_ui(&adb, std::time::Duration::from_secs(8)),
-            MacroEditorUi::RestoreDialog
-        );
-        let mut back = adb_cmd(&adb);
-        back.args(["shell", "input", "keyevent", "4"]);
-        assert!(run_command(&mut back, std::time::Duration::from_secs(5)).success);
-        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(15);
-        let mut ui = MacroEditorUi::Loading;
-        while std::time::Instant::now() < deadline {
-            ui = inspect_macro_editor_ui(&adb, std::time::Duration::from_secs(5));
-            if ui == MacroEditorUi::Ready {
-                break;
-            }
-        }
-        assert_eq!(ui, MacroEditorUi::Ready);
+    fn windows_are_filtered_by_exact_display_id() {
+        let dump = "Window #0 primary mDisplayId=0\nWindow #1 target mDisplayId=4\nWindow #2 other mDisplayId=40";
+        let selected = windows_on_display(dump, 4);
+        assert!(selected.contains("target"));
+        assert!(!selected.contains("primary"));
+        assert!(!selected.contains("other"));
     }
 
     #[test]

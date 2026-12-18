@@ -328,9 +328,7 @@ export const MeituMacroPanel: React.FC = () => {
         true,
         liveCapture.sessionId.current
       );
-      const readySequence = liveCapture.sequence.current;
       await liveCapture.waitForDimensions(MEITU_EDITOR_WIDTH, MEITU_EDITOR_HEIGHT);
-      await liveCapture.waitForFreshFrame(readySequence, MEITU_EDITOR_WIDTH, MEITU_EDITOR_HEIGHT);
       console.info("[Apricot][scenario] свежий кадр готов:", Date.now());
       startupPercentRef.current = 100;
       setStartupProgress({ percent: 100, stage: "Готово" });

@@ -66,27 +66,15 @@ pub fn run() {
                             let exit_code = code.unwrap_or(0);
                             tauri::async_runtime::spawn_blocking(move || {
                                 commands::bridge::stop_meitu_on_exit();
-                                let result = commands::adb_connection::shutdown_wsa();
                                 commands::adb_connection::complete_app_shutdown();
-                                match result {
-                                    Ok(elapsed_ms) => {
-                                        commands::adb_connection::log_shutdown(&format!(
-                                            "Apricot exit after WSA cleanup elapsed_ms={elapsed_ms}"
-                                        ));
-                                        app_handle.exit(exit_code);
-                                    }
-                                    Err(error) => {
-                                        eprintln!("[Apricot][shutdown] {error}");
-                                        app_handle.exit(1);
-                                    }
-                                }
+                                app_handle.exit(exit_code);
                             });
                         }
                         #[cfg(debug_assertions)]
                         {
                             let _ = (api, code, app);
                             commands::bridge::stop_meitu_on_exit();
-                            let _ = commands::adb_connection::shutdown_wsa();
+
                             commands::adb_connection::complete_app_shutdown();
                         }
                     }
