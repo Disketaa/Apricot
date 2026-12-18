@@ -60,6 +60,7 @@ const MEITU_EDITOR_WIDTH = 374;
 const MEITU_EDITOR_HEIGHT = 805;
 // Default delay for newly recorded steps; each step keeps its own delay control.
 const DEFAULT_STEP_DELAY_MS = 1000;
+const RECORDED_SWIPE_DURATION_MS = 100;
 
 const actionCountLabel = (count: number) => {
   const mod10 = count % 10;
@@ -463,7 +464,7 @@ export const MeituMacroPanel: React.FC = () => {
       recordingRef.current = true;
       const finish = async (
         send: () => Promise<number | null>,
-        swipe?: { x: number; y: number; durationMs: number }
+        swipe?: { x: number; y: number }
       ) => {
         setBusy(true);
         try {
@@ -478,7 +479,7 @@ export const MeituMacroPanel: React.FC = () => {
           const delay = macro.steps.length ? DEFAULT_STEP_DELAY_MS : 0;
           const action = {
             ...(swipe
-              ? createSwipeAction(index, x, y, swipe.x, swipe.y, swipe.durationMs, delay)
+              ? createSwipeAction(index, x, y, swipe.x, swipe.y, RECORDED_SWIPE_DURATION_MS, delay)
               : createTapAction(index, x, y, delay)),
             ...timing,
           };
@@ -503,13 +504,8 @@ export const MeituMacroPanel: React.FC = () => {
     const touch = beginMeituTouch(action.captureId, [x, y]);
     return {
       move: touch.move,
-      end: (x2: number, y2: number, durationMs: number, swipe: boolean) => {
-        void action.finish(
-          () => touch.end(x2, y2),
-          swipe
-            ? { x: x2, y: y2, durationMs: Math.min(5000, Math.max(50, Math.round(durationMs))) }
-            : undefined
-        );
+      end: (x2: number, y2: number, swipe: boolean) => {
+        void action.finish(() => touch.end(x2, y2), swipe ? { x: x2, y: y2 } : undefined);
       },
       cancel: () => {
         void touch

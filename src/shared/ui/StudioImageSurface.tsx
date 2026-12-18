@@ -19,7 +19,7 @@ const TAP_MAX_DISTANCE = 0.03;
 
 interface ImageGesture {
   move: (x: number, y: number) => void;
-  end: (x: number, y: number, durationMs: number, swipe: boolean) => void;
+  end: (x: number, y: number, swipe: boolean) => void;
   cancel: () => void;
 }
 
@@ -27,7 +27,6 @@ interface ActivePointer {
   pointerId: number;
   x: number;
   y: number;
-  startedAt: number;
   gesture?: ImageGesture;
 }
 
@@ -138,7 +137,6 @@ export const StudioImageSurface: React.FC<{
           pointerId: event.pointerId,
           x: point.x,
           y: point.y,
-          startedAt: event.timeStamp,
           gesture,
         };
         try {
@@ -160,12 +158,7 @@ export const StudioImageSurface: React.FC<{
         if (gesture.gesture) {
           const { x, y } = pointerPoint(event);
           const distance = Math.hypot(x - gesture.x, y - gesture.y);
-          gesture.gesture.end(
-            x,
-            y,
-            event.timeStamp - gesture.startedAt,
-            distance > TAP_MAX_DISTANCE
-          );
+          gesture.gesture.end(x, y, distance > TAP_MAX_DISTANCE);
         } else {
           onPoint(gesture.x, gesture.y);
         }
