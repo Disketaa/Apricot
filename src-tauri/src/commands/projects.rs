@@ -7,6 +7,7 @@ use std::{
 };
 
 static PROJECT_IO_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+const FAVORITES_DIR: &str = "Понравившиеся";
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -25,6 +26,8 @@ pub struct ProjectPhoto {
     #[serde(default)]
     pub applied_signature: Option<String>,
     pub thumbnail: String,
+    #[serde(default)]
+    pub liked: bool,
 }
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -43,8 +46,16 @@ pub struct ProjectPhotoView {
     pub processed_path: Option<String>,
     pub applied_signature: Option<String>,
     pub thumbnail_path: Option<String>,
+    pub liked: bool,
     pub width: u32,
     pub height: u32,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FavoritesUpdate {
+    project: ProjectData,
+    failures: Vec<String>,
 }
 
 pub(crate) fn root() -> Result<PathBuf, String> {
@@ -136,7 +147,10 @@ fn read(id: &str) -> Result<Project, String> {
     serde_json::from_slice(&data).map_err(|e| e.to_string())
 }
 fn write(p: &Project) -> Result<(), String> {
-    let folder = dir(&p.id)?;
+    write_project(&dir(&p.id)?, p)
+}
+
+fn write_project(folder: &Path, p: &Project) -> Result<(), String> {
     let data = serde_json::to_vec_pretty(p).map_err(|e| e.to_string())?;
     let temp = folder.join("project.json.tmp");
     fs::write(&temp, data).map_err(|e| e.to_string())?;
@@ -144,11 +158,14 @@ fn write(p: &Project) -> Result<(), String> {
     if target.exists() {
         fs::write(&target, fs::read(&temp).map_err(|e| e.to_string())?)
             .map_err(|e| e.to_string())?;
-        fs::remove_file(temp).map_err(|e| e.to_string())?;
+        let _ = fs::remove_file(temp);
     } else {
         fs::rename(temp, &target).map_err(|e| e.to_string())?;
     }
-    hide(&target)
+    if let Err(error) = hide(&target) {
+        eprintln!("Не удалось скрыть файл проекта: {error}");
+    }
+    Ok(())
 }
 fn modified_at_ms(id: &str) -> u64 {
     fs::metadata(dir(id).unwrap_or_default().join("project.json"))
@@ -176,6 +193,7 @@ fn view(p: Project) -> Result<ProjectData, String> {
                 processed_path: x.processed.as_deref().map(&path),
                 applied_signature: x.applied_signature,
                 thumbnail_path: Some(path(&x.thumbnail)),
+                liked: x.liked,
                 width: 0,
                 height: 0,
             })
@@ -222,6 +240,7 @@ pub async fn create_project(name: String) -> Result<ProjectData, String> {
         fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
         fs::create_dir_all(folder.join(".thumbnails")).map_err(|e| e.to_string())?;
         hide(&folder.join(".thumbnails"))?;
+        fs::create_dir(folder.join(FAVORITES_DIR)).map_err(|e| e.to_string())?;
         let p = Project {
             id: name.clone(),
             name,
@@ -258,6 +277,7 @@ pub async fn import_project_photos(
                 processed: None,
                 applied_signature: None,
                 thumbnail,
+                liked: false,
             });
             write(&p)?;
         }
@@ -276,7 +296,7 @@ pub async fn save_project_result(
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = PROJECT_IO_LOCK.lock().map_err(|e| e.to_string())?;
         let mut p = read(&project_id)?;
-        let base = dir(&project_id)?;
+        let base = checked_project_dir(&project_id)?;
         let photo = p
             .photos
             .iter_mut()
@@ -290,21 +310,30 @@ pub async fn save_project_result(
             .file_stem()
             .and_then(|x| x.to_str())
             .unwrap_or("photo");
-        let result = format!("{}_{}_{}.{}", stem, photo.id, unique_id(), ext);
+        let name = format!("{}_{}_{}.{}", stem, photo.id, unique_id(), ext);
+        let original_copy = if photo.liked && photo.processed.is_none() {
+            Some(favorite_original(&base, photo)?)
+        } else {
+            None
+        };
+        let result = if photo.liked {
+            favorites_dir(&base)?;
+            format!("{FAVORITES_DIR}/{name}")
+        } else {
+            name
+        };
         fs::copy(&source, base.join(&result)).map_err(|e| e.to_string())?;
-        let previous = photo.processed.replace(result);
+        let previous = photo.processed.replace(result.clone());
         photo.applied_signature = applied_signature;
-        write(&p)?;
-        if let Some(previous) = previous {
-            let path = Path::new(&previous);
-            if path.components().count() == 1
-                && matches!(
-                    path.components().next(),
-                    Some(std::path::Component::Normal(_))
-                )
-            {
-                let _ = fs::remove_file(base.join(path));
-            }
+        if let Err(error) = write(&p) {
+            let _ = fs::remove_file(base.join(result));
+            return Err(error);
+        }
+        if let Some(path) = previous
+            .and_then(|path| checked_result(&base, &path).ok())
+            .or(original_copy)
+        {
+            let _ = fs::remove_file(path);
         }
         if Path::new(&source).parent() == Some(root()?.join(".meitu-temp").as_path()) {
             let _ = fs::remove_file(&source);
@@ -352,6 +381,157 @@ fn checked_photo_file(base: &Path, relative: &str, expected_dir: &str) -> Result
     Ok(base.join(path))
 }
 
+fn favorites_dir(base: &Path) -> Result<PathBuf, String> {
+    let path = base.join(FAVORITES_DIR);
+    fs::create_dir_all(&path).map_err(|e| e.to_string())?;
+    if fs::canonicalize(&path).map_err(|e| e.to_string())? != path {
+        return Err("Некорректная папка понравившихся фото".into());
+    }
+    Ok(path)
+}
+
+fn favorite_original(base: &Path, photo: &ProjectPhoto) -> Result<PathBuf, String> {
+    if !valid_id(&photo.id) {
+        return Err("Некорректный идентификатор фотографии".into());
+    }
+    let name = Path::new(&photo.original)
+        .file_name()
+        .ok_or("Некорректное имя фото")?
+        .to_string_lossy();
+    Ok(favorites_dir(base)?.join(format!("{}_{name}", photo.id)))
+}
+
+fn checked_result(base: &Path, relative: &str) -> Result<PathBuf, String> {
+    use std::path::Component;
+    let mut parts = Path::new(relative).components();
+    if matches!(parts.next(), Some(Component::Normal(_))) && parts.next().is_none() {
+        return Ok(base.join(relative));
+    }
+    checked_photo_file(base, relative, FAVORITES_DIR)
+}
+
+fn copy_original(original: &Path, destination: &Path) -> Result<(), String> {
+    let mut source = fs::File::open(original).map_err(|e| e.to_string())?;
+    let mut target = fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(destination)
+        .map_err(|e| e.to_string())?;
+    if let Err(error) = std::io::copy(&mut source, &mut target) {
+        drop(target);
+        let _ = fs::remove_file(destination);
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
+fn move_photo_file(source: &Path, target: &Path) -> Result<(), String> {
+    if target.symlink_metadata().is_ok() {
+        return Err("В папке назначения уже есть одноимённый файл".into());
+    }
+    fs::rename(source, target).map_err(|e| e.to_string())
+}
+
+#[tauri::command]
+pub async fn set_project_photos_liked(
+    project_id: String,
+    photo_ids: Vec<String>,
+    liked: bool,
+) -> Result<FavoritesUpdate, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = PROJECT_IO_LOCK.lock().map_err(|e| e.to_string())?;
+        let base = checked_project_dir(&project_id)?;
+        let mut project = read(&project_id)?;
+        if project.id != project_id {
+            return Err("Данные проекта не соответствуют папке".into());
+        }
+        let mut failures = Vec::new();
+        for photo_id in photo_ids {
+            if let Err(error) = set_photo_liked(&base, &mut project, &photo_id, liked) {
+                let name = project
+                    .photos
+                    .iter()
+                    .find(|photo| photo.id == photo_id)
+                    .map_or(photo_id.as_str(), |photo| photo.name.as_str());
+                failures.push(format!("{name}: {error}"));
+            }
+        }
+        Ok(FavoritesUpdate {
+            project: view(project)?,
+            failures,
+        })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn set_photo_liked(
+    base: &Path,
+    project: &mut Project,
+    photo_id: &str,
+    liked: bool,
+) -> Result<(), String> {
+    let index = project
+        .photos
+        .iter()
+        .position(|photo| photo.id == photo_id)
+        .ok_or("Фото не найдено")?;
+    let mut photo = project.photos[index].clone();
+    if photo.liked == liked {
+        return Ok(());
+    }
+
+    let mut moved = None;
+    let mut copied = None;
+    let mut cleanup = None;
+    if let Some(result) = &photo.processed {
+        let source = checked_result(base, result)?;
+        let name = source.file_name().ok_or("Некорректное имя фото")?;
+        let target = if liked {
+            favorites_dir(base)?
+        } else {
+            base.to_path_buf()
+        }
+        .join(name);
+        let relative = target.strip_prefix(base).map_err(|e| e.to_string())?;
+        if source != target {
+            move_photo_file(&source, &target)?;
+        }
+        photo.processed = Some(relative.to_string_lossy().to_string());
+        if source != target {
+            moved = Some((source, target));
+        }
+    } else {
+        let copy = favorite_original(base, &photo)?;
+        if liked {
+            copy_original(&base.join(&photo.original), &copy)?;
+            copied = Some(copy);
+        } else if copy.try_exists().map_err(|e| e.to_string())? {
+            let staged = base.join(format!(".favorite-{}.tmp", unique_id()));
+            move_photo_file(&copy, &staged)?;
+            cleanup = Some(staged.clone());
+            moved = Some((copy, staged));
+        }
+    }
+    photo.liked = liked;
+    let previous = std::mem::replace(&mut project.photos[index], photo);
+    if let Err(error) = write_project(base, project) {
+        project.photos[index] = previous;
+        if let Some((source, target)) = moved {
+            move_photo_file(&target, &source)
+                .map_err(|rollback| format!("{error}. Не удалось вернуть файл: {rollback}"))?;
+        }
+        if let Some(path) = copied {
+            let _ = fs::remove_file(path);
+        }
+        return Err(error);
+    }
+    if let Some(path) = cleanup {
+        let _ = fs::remove_file(path);
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn delete_project(project_id: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -386,13 +566,34 @@ pub async fn delete_project_photo(
             .ok_or("Фото не найдено")?;
         let photo = &project.photos[index];
         let thumbnail = checked_photo_file(&base, &photo.thumbnail, ".thumbnails")?;
-        match fs::remove_file(&thumbnail) {
-            Ok(()) => {}
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-            Err(e) => return Err(format!("Не удалось удалить миниатюру: {e}")),
+        let mut moved = None;
+        if photo.liked {
+            let source = match &photo.processed {
+                Some(result) => checked_result(&base, result)?,
+                None => favorite_original(&base, photo)?,
+            };
+            if source.parent() != Some(&base) && source.try_exists().map_err(|e| e.to_string())? {
+                let target = if photo.processed.is_some() {
+                    base.join(source.file_name().ok_or("Некорректное имя фото")?)
+                } else {
+                    base.join(format!(".favorite-{}.tmp", unique_id()))
+                };
+                move_photo_file(&source, &target)?;
+                moved = Some((source, target, photo.processed.is_none()));
+            }
         }
         project.photos.remove(index);
-        write(&project)?;
+        if let Err(error) = write(&project) {
+            if let Some((source, target, _)) = moved {
+                move_photo_file(&target, &source)
+                    .map_err(|rollback| format!("{error}. Не удалось вернуть файл: {rollback}"))?;
+            }
+            return Err(error);
+        }
+        let _ = fs::remove_file(thumbnail);
+        if let Some((_, target, true)) = moved {
+            let _ = fs::remove_file(target);
+        }
         view(project)
     })
     .await
@@ -424,7 +625,31 @@ pub async fn restore_project_photo(
             .and_then(|v| v.to_str())
             .ok_or("Некорректное имя фото")?;
         let prefix = format!("{stem}_{}_", photo.id);
-        for entry in fs::read_dir(&base).map_err(|e| e.to_string())? {
+        let mut folders = vec![base.clone()];
+        let original_copy = if photo.liked && photo.processed.is_some() {
+            folders.push(favorites_dir(&base)?);
+            let copy = favorite_original(&base, photo)?;
+            copy_original(&base.join(&photo.original), &copy)?;
+            Some(copy)
+        } else {
+            None
+        };
+        photo.processed = None;
+        photo.applied_signature = None;
+        if let Err(error) = write(&project) {
+            if let Some(path) = original_copy {
+                let _ = fs::remove_file(path);
+            }
+            return Err(error);
+        }
+        for entry in folders
+            .into_iter()
+            .map(fs::read_dir)
+            .collect::<Result<Vec<_>, _>>()
+            .map_err(|e| e.to_string())?
+            .into_iter()
+            .flatten()
+        {
             let entry = entry.map_err(|e| e.to_string())?;
             let name = entry.file_name();
             let name = name.to_string_lossy();
@@ -441,9 +666,6 @@ pub async fn restore_project_photo(
                     .map_err(|e| format!("Не удалось удалить обработанный файл: {e}"))?;
             }
         }
-        photo.processed = None;
-        photo.applied_signature = None;
-        write(&project)?;
         view(project)
     })
     .await
@@ -458,4 +680,67 @@ pub async fn open_project_folder(project_id: String) -> Result<(), String> {
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn favorite_files_follow_the_persisted_like_state() -> Result<(), String> {
+        let directory =
+            std::env::temp_dir().join(format!("apricot-favorites-test-{}", unique_id()));
+        fs::create_dir(&directory).map_err(|e| e.to_string())?;
+        let result = (|| {
+            let base = fs::canonicalize(&directory).map_err(|e| e.to_string())?;
+            let original = base.join("original.jpg");
+            let processed = base.join("processed.jpg");
+            fs::write(&original, b"original").map_err(|e| e.to_string())?;
+            fs::write(&processed, b"processed").map_err(|e| e.to_string())?;
+            let mut project = Project {
+                id: "favorites-test".into(),
+                name: "Favorites test".into(),
+                photos: vec![
+                    ProjectPhoto {
+                        id: "1".into(),
+                        name: "Original".into(),
+                        original: original.to_string_lossy().into_owned(),
+                        processed: None,
+                        applied_signature: None,
+                        thumbnail: ".thumbnails/1.png".into(),
+                        liked: false,
+                    },
+                    ProjectPhoto {
+                        id: "2".into(),
+                        name: "Processed".into(),
+                        original: original.to_string_lossy().into_owned(),
+                        processed: Some("processed.jpg".into()),
+                        applied_signature: None,
+                        thumbnail: ".thumbnails/2.png".into(),
+                        liked: false,
+                    },
+                ],
+            };
+            for id in ["1", "2"] {
+                set_photo_liked(&base, &mut project, id, true)?;
+            }
+            let folder = base.join(FAVORITES_DIR);
+            assert!(original.is_file());
+            assert!(folder.join("1_original.jpg").is_file());
+            assert!(folder.join("processed.jpg").is_file());
+            assert!(!processed.exists());
+            let manifest = fs::read(base.join("project.json")).map_err(|e| e.to_string())?;
+            project = serde_json::from_slice(&manifest).map_err(|e| e.to_string())?;
+            assert!(project.photos.iter().all(|photo| photo.liked));
+            for id in ["1", "2"] {
+                set_photo_liked(&base, &mut project, id, false)?;
+            }
+            assert!(original.is_file());
+            assert!(processed.is_file());
+            assert_eq!(fs::read_dir(folder).map_err(|e| e.to_string())?.count(), 0);
+            Ok(())
+        })();
+        let removal = fs::remove_dir_all(&directory).map_err(|e| e.to_string());
+        result.and(removal)
+    }
 }

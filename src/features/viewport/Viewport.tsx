@@ -1,3 +1,4 @@
+import { PhotoFavoriteBackground } from "@features/photo-favorites/PhotoFavorites";
 import { uploadPhoto } from "@features/projects/uploadPhoto";
 import type { ViewMode } from "@shared/types";
 import { StudioButton, StudioLoadingGradient } from "@shared/ui";
@@ -230,6 +231,7 @@ export const Viewport: React.FC = () => {
         isDragging ? "cursor-move" : "cursor-default"
       }`}
     >
+      <PhotoFavoriteBackground liked={Boolean(activePhoto?.liked)} />
       {!activePhoto ? (
         <div
           className="w-[220px]"

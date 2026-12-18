@@ -1,4 +1,9 @@
 import {
+  type GalleryFolder,
+  galleryPhotos,
+  indexFavoriteRecipes,
+} from "@features/photo-favorites/photoFavoritesModel";
+import {
   duplicateMacro,
   EMPTY_MACRO_CHAIN,
   loadMacroRecipes,
@@ -20,6 +25,8 @@ interface EditorState {
   project: Project | null;
   setProject: (project: Project | null) => void;
   photos: PhotoItem[];
+  galleryFolder: GalleryFolder;
+  setGalleryFolder: (folder: GalleryFolder) => void;
   activePhotoId: string | null;
   selectedPhotoIds: string[];
   selectionAnchorId: string | null;
@@ -101,7 +108,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
       set({
         project,
         photos,
-        recipes,
+        galleryFolder: "all",
+        recipes: indexFavoriteRecipes(photos, recipes),
         activePhotoId,
         selectedPhotoIds: activePhotoId ? [activePhotoId] : [],
         selectionAnchorId: activePhotoId,
@@ -109,6 +117,24 @@ export const useEditorStore = create<EditorState>((set, get) => {
       });
     },
     photos: [],
+    galleryFolder: "all",
+    setGalleryFolder: (galleryFolder) =>
+      set((state) => {
+        if (state.galleryFolder === galleryFolder) return state;
+        const photos = galleryPhotos(state.photos, galleryFolder);
+        const ids = new Set(photos.map((photo) => photo.id));
+        const activePhotoId =
+          state.activePhotoId && ids.has(state.activePhotoId)
+            ? state.activePhotoId
+            : (photos[0]?.id ?? null);
+        const selection = state.selectedPhotoIds.filter((id) => ids.has(id));
+        return {
+          galleryFolder,
+          activePhotoId,
+          selectionAnchorId: activePhotoId,
+          selectedPhotoIds: selection.length ? selection : activePhotoId ? [activePhotoId] : [],
+        };
+      }),
     activePhotoId: null,
     selectedPhotoIds: [],
     selectionAnchorId: null,
@@ -126,23 +152,35 @@ export const useEditorStore = create<EditorState>((set, get) => {
     setPhotos: (photos) =>
       set({
         photos,
+        galleryFolder: "all",
+        recipes: indexFavoriteRecipes(photos, get().recipes),
         activePhotoId: photos.length > 0 ? photos[0].id : null,
         selectedPhotoIds: photos.length > 0 ? [photos[0].id] : [],
         selectionAnchorId: photos[0]?.id ?? null,
       }),
-    setActivePhotoId: (activePhotoId) => set({ activePhotoId }),
+    setActivePhotoId: (activePhotoId) =>
+      set((state) => ({
+        activePhotoId,
+        galleryFolder:
+          activePhotoId &&
+          state.galleryFolder === "favorites" &&
+          !state.photos.find((photo) => photo.id === activePhotoId)?.liked
+            ? "all"
+            : state.galleryFolder,
+      })),
     selectPhoto: (id, mode) =>
       set((state) => {
-        const index = state.photos.findIndex((photo) => photo.id === id);
+        const photos = galleryPhotos(state.photos, state.galleryFolder);
+        const index = photos.findIndex((photo) => photo.id === id);
         if (index < 0) return state;
         if (mode === "range") {
           const anchorId = state.selectionAnchorId ?? state.activePhotoId ?? id;
-          const anchorIndex = state.photos.findIndex((photo) => photo.id === anchorId);
+          const anchorIndex = photos.findIndex((photo) => photo.id === anchorId);
           const start = anchorIndex < 0 ? index : anchorIndex;
           return {
             activePhotoId: state.activePhotoId ?? id,
-            selectionAnchorId: state.photos[start].id,
-            selectedPhotoIds: state.photos
+            selectionAnchorId: photos[start].id,
+            selectedPhotoIds: photos
               .slice(Math.min(start, index), Math.max(start, index) + 1)
               .map((photo) => photo.id),
           };
@@ -158,12 +196,14 @@ export const useEditorStore = create<EditorState>((set, get) => {
         };
       }),
     selectAllPhotos: () =>
-      set((state) => ({ selectedPhotoIds: state.photos.map((photo) => photo.id) })),
+      set((state) => ({
+        selectedPhotoIds: galleryPhotos(state.photos, state.galleryFolder).map((photo) => photo.id),
+      })),
     selectPhotoArea: (ids, additive) =>
       set((state) => {
         const selected = new Set(additive ? [...state.selectedPhotoIds, ...ids] : ids);
         return {
-          selectedPhotoIds: state.photos
+          selectedPhotoIds: galleryPhotos(state.photos, state.galleryFolder)
             .filter((photo) => selected.has(photo.id))
             .map((photo) => photo.id),
         };
@@ -183,33 +223,38 @@ export const useEditorStore = create<EditorState>((set, get) => {
       const ids = new Set(project.photos.map((photo) => photo.id));
       const imported = project.photos.filter((photo) => !previousIds.has(photo.id));
       const firstImportedId = selectImported ? imported[0]?.id : undefined;
-      const previousIndex = state.photos.findIndex((photo) => photo.id === state.activePhotoId);
+      const galleryFolder = firstImportedId ? "all" : state.galleryFolder;
+      const visible = galleryPhotos(project.photos, galleryFolder);
+      const visibleIds = new Set(visible.map((photo) => photo.id));
+      const previousIndex = galleryPhotos(state.photos, state.galleryFolder).findIndex(
+        (photo) => photo.id === state.activePhotoId
+      );
       const activePhotoId =
         firstImportedId ??
-        (state.activePhotoId && ids.has(state.activePhotoId)
+        (state.activePhotoId && visibleIds.has(state.activePhotoId)
           ? state.activePhotoId
-          : (project.photos[Math.max(0, Math.min(previousIndex, project.photos.length - 1))]?.id ??
-            null));
+          : (visible[Math.max(0, Math.min(previousIndex, visible.length - 1))]?.id ?? null));
       const selectedPhotoIds = firstImportedId
         ? imported.map((photo) => photo.id)
-        : state.selectedPhotoIds.filter((id) => ids.has(id));
+        : state.selectedPhotoIds.filter((id) => visibleIds.has(id));
       const selectionAnchorId =
         firstImportedId ??
-        (state.selectionAnchorId && ids.has(state.selectionAnchorId)
+        (state.selectionAnchorId && visibleIds.has(state.selectionAnchorId)
           ? state.selectionAnchorId
           : activePhotoId);
+      const recipes = indexFavoriteRecipes(project.photos, state.recipes);
       set({
         project,
         photos: project.photos,
+        galleryFolder,
+        recipes,
         activePhotoId,
         selectedPhotoIds,
         selectionAnchorId,
         pendingImportCount: selectImported ? 0 : state.pendingImportCount,
       });
-      const recipeEntries = Object.entries(state.recipes);
-      const remaining = recipeEntries.filter(([id]) => ids.has(id));
-      if (remaining.length !== recipeEntries.length) {
-        saveRecipes(project.id, Object.fromEntries(remaining));
+      if (Object.keys(state.recipes).some((id) => !ids.has(id))) {
+        saveRecipes(project.id, recipes);
       }
       return imported.length;
     },
@@ -238,17 +283,19 @@ export const useEditorStore = create<EditorState>((set, get) => {
     },
     selectNextPhoto: () =>
       set((state) => {
-        if (state.photos.length === 0) return state;
-        const idx = state.photos.findIndex((p) => p.id === state.activePhotoId);
-        const nextIdx = idx < 0 ? 0 : Math.min(state.photos.length - 1, idx + 1);
-        return { activePhotoId: state.photos[nextIdx].id };
+        const photos = galleryPhotos(state.photos, state.galleryFolder);
+        if (photos.length === 0) return state;
+        const idx = photos.findIndex((p) => p.id === state.activePhotoId);
+        const nextIdx = idx < 0 ? 0 : Math.min(photos.length - 1, idx + 1);
+        return { activePhotoId: photos[nextIdx].id };
       }),
     selectPrevPhoto: () =>
       set((state) => {
-        if (state.photos.length === 0) return state;
-        const idx = state.photos.findIndex((p) => p.id === state.activePhotoId);
+        const photos = galleryPhotos(state.photos, state.galleryFolder);
+        if (photos.length === 0) return state;
+        const idx = photos.findIndex((p) => p.id === state.activePhotoId);
         const prevIdx = idx <= 0 ? 0 : idx - 1;
-        return { activePhotoId: state.photos[prevIdx].id };
+        return { activePhotoId: photos[prevIdx].id };
       }),
     setProcessedPath: (photoId, processedPath) =>
       set((state) => ({

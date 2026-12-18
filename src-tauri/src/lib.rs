@@ -30,6 +30,7 @@ pub fn run() {
             commands::projects::create_project,
             commands::projects::import_project_photos,
             commands::projects::save_project_result,
+            commands::projects::set_project_photos_liked,
             commands::fs_io::list_photos,
             commands::fs_io::pick_photos,
             commands::fs_io::macro_reference_photo,

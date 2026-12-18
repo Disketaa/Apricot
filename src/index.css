@@ -667,6 +667,54 @@
   }
 }
 
+.gallery-favorite-indicator {
+  opacity: 0;
+  transform: scale(0.65);
+  transition:
+    opacity 180ms ease-out,
+    transform 220ms cubic-bezier(0.2, 0.8, 0.3, 1.3);
+}
+
+.gallery-favorite-indicator[data-liked="true"] {
+  opacity: 1;
+  transform: scale(1);
+}
+
+.gallery-favorite-background {
+  background-color: color-mix(in srgb, var(--studio-accent) 4%, transparent);
+  opacity: 0;
+  transition: opacity 320ms ease-out;
+}
+
+.gallery-favorite-background[data-liked="true"] {
+  opacity: 1;
+}
+
+.gallery-folder-content {
+  animation: gallery-folder-in 180ms ease-out;
+}
+
+@keyframes gallery-folder-in {
+  from {
+    opacity: 0;
+  }
+}
+
+.gallery-favorite-error {
+  @apply absolute right-0 bottom-full z-10 mb-3 w-max max-w-64 rounded-lg border border-white/10 bg-[#2C2C2E] p-3 text-xs text-white;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .gallery-favorite-indicator,
+  .gallery-favorite-background {
+    transition: none;
+  }
+
+  .gallery-folder-content {
+    animation: none;
+  }
+}
+
 /* Soft animated outline for processed photos. */
 .processed-indicator {
   position: absolute;

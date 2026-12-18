@@ -9,6 +9,7 @@ export interface PhotoItem {
   processedPath?: string;
   appliedSignature?: string | null;
   thumbnailPath?: string;
+  liked?: boolean;
   width: number;
   height: number;
 }

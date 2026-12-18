@@ -1,3 +1,9 @@
+import {
+  GalleryFolders,
+  PhotoFavoriteAction,
+  PhotoFavoriteIndicator,
+} from "@features/photo-favorites/PhotoFavorites";
+import { galleryPhotos } from "@features/photo-favorites/photoFavoritesModel";
 import { ProjectApplyAction } from "@features/project-macros/ProjectApplyAction";
 import { deleteProjectPhoto, restoreProjectPhoto } from "@shared/lib/tauri";
 import type { PhotoItem } from "@shared/types";
@@ -5,7 +11,7 @@ import { StudioConfirmDialog, StudioIconButton, StudioLoadingGradient } from "@s
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { Images, RotateCcw, Trash2 } from "lucide-react";
-import React, { useEffect, useRef, useState } from "react";
+import React, { useEffect, useMemo, useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
 
@@ -27,12 +33,16 @@ export const Filmstrip: React.FC = () => {
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState("");
   const project = useEditorStore((state) => state.project);
-  const photos = useEditorStore((state) => state.photos);
+  const projectPhotos = useEditorStore((state) => state.photos);
+  const folder = useEditorStore((state) => state.galleryFolder);
+  const photos = useMemo(() => galleryPhotos(projectPhotos, folder), [projectPhotos, folder]);
   const activePhotoId = useEditorStore((state) => state.activePhotoId);
   const selectedIds = useEditorStore((state) => state.selectedPhotoIds);
   const isProcessing = useEditorStore((state) => state.isProcessing);
   const isUpdatingPhotos = useEditorStore((state) => state.isUpdatingPhotos);
-  const pendingImportCount = useEditorStore((state) => state.pendingImportCount);
+  const pendingImportCount = useEditorStore((state) =>
+    state.galleryFolder === "all" ? state.pendingImportCount : 0
+  );
   const processingPhotoId = useEditorStore((state) => state.processingPhotoId);
   const queuedPhotoIds = useEditorStore((state) => state.queuedPhotoIds);
   const selectPhoto = useEditorStore((state) => state.selectPhoto);
@@ -208,6 +218,7 @@ export const Filmstrip: React.FC = () => {
         </div>
         <div className="flex min-w-0 items-center gap-2">
           <ProjectApplyAction />
+          <PhotoFavoriteAction />
           <StudioIconButton
             icon={RotateCcw}
             label="Вернуть исходное фото"
@@ -229,14 +240,17 @@ export const Filmstrip: React.FC = () => {
           />
         </div>
       </div>
-      <div className="relative flex min-h-0 w-full flex-1 items-center px-3">
+      <div className="relative flex min-h-0 w-full flex-1 items-center gap-3 px-3">
+        <GalleryFolders />
         {pendingImportCount > 0 && (
           <span role="status" className="sr-only">
             Импорт фото…
           </span>
         )}
         {itemCount === 0 ? (
-          <div className="flex h-full w-full items-center justify-center text-[12px] text-white/25" />
+          <div className="flex h-full min-w-0 flex-1 items-center px-3 text-xs text-white/45">
+            {folder === "favorites" && "Пока нет понравившихся фотографий"}
+          </div>
         ) : (
           <>
             <div
@@ -269,8 +283,9 @@ export const Filmstrip: React.FC = () => {
               className={`h-full min-w-0 flex-1 overflow-x-hidden overflow-y-auto rounded ${showFocusOutline ? "focus-visible:outline focus-visible:outline-white/40" : "outline-none"}`}
             >
               <div
+                key={folder}
                 ref={rowRef}
-                className="relative w-full"
+                className="gallery-folder-content relative w-full"
                 style={{ height: `${virtualizer.getTotalSize()}px` }}
               >
                 {virtualizer.getVirtualItems().flatMap((virtualItem) =>
@@ -317,7 +332,7 @@ export const Filmstrip: React.FC = () => {
                                 : "single"
                           )
                         }
-                        title={`${photo.name}${photo.processedPath ? " — обработано" : ""}`}
+                        title={`${photo.name}${photo.processedPath ? " — обработано" : ""}${photo.liked ? " — понравилось" : ""}`}
                         className="group absolute top-0 left-0 h-[72px] w-[72px] cursor-pointer overflow-hidden rounded-lg bg-[#2C2C2E]"
                         style={position}
                       >
@@ -346,6 +361,7 @@ export const Filmstrip: React.FC = () => {
                           <ProcessedIndicator />
                         )}
                         {isCurrentProcessing && <StudioLoadingGradient />}
+                        <PhotoFavoriteIndicator liked={Boolean(photo.liked)} />
                       </div>
                     );
                   })

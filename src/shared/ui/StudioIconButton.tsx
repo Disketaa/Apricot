@@ -7,6 +7,7 @@ interface StudioIconButtonProps {
   label: string;
   active?: boolean;
   pressed?: boolean;
+  iconFilled?: boolean;
   accent?: StudioAccent;
   disabled?: boolean;
   variant?: "filled" | "ghost";
@@ -18,6 +19,7 @@ export const StudioIconButton: React.FC<StudioIconButtonProps> = ({
   label,
   active = false,
   pressed,
+  iconFilled = false,
   accent,
   disabled = false,
   variant = "filled",
@@ -46,7 +48,12 @@ export const StudioIconButton: React.FC<StudioIconButtonProps> = ({
               : "bg-[#2C2C2E]/85 text-white/75 ring-1 ring-inset ring-white/[0.08] backdrop-blur-md hover:bg-[#3A3A3C] hover:text-white"
       }`}
     >
-      <Icon size={16} strokeWidth={1.5} />
+      <Icon
+        size={16}
+        strokeWidth={1.5}
+        className="transition-[fill] duration-200 motion-reduce:transition-none"
+        fill={iconFilled ? "currentColor" : "transparent"}
+      />
     </button>
   );
 };

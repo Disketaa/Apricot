@@ -1,3 +1,4 @@
+import { galleryPhotos } from "@features/photo-favorites/photoFavoritesModel";
 import {
   createContext,
   type MouseEvent,
@@ -78,7 +79,8 @@ export function PhotoSelectionSurface({
     const clipTop = Math.max(box.top, gallery.top - bounds.top);
     const clipBottom = Math.min(box.bottom, gallery.top + scroll.clientHeight - bounds.top);
     if (clipLeft >= clipRight || clipTop >= clipBottom) return [];
-    return useEditorStore.getState().photos.flatMap((photo, index) => {
+    const { photos, galleryFolder } = useEditorStore.getState();
+    return galleryPhotos(photos, galleryFolder).flatMap((photo, index) => {
       const left = content.left - bounds.left + (index % columns) * stride;
       const top = content.top - bounds.top + 12 + Math.floor(index / columns) * stride;
       return left < clipRight &&

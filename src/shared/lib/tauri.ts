@@ -112,6 +112,12 @@ export const restoreProjectPhoto = (projectId: string, photoId: string) =>
   invoke<Project>("restore_project_photo", { projectId, photoId });
 export const deleteProjectPhoto = (projectId: string, photoId: string) =>
   invoke<Project>("delete_project_photo", { projectId, photoId });
+export const setProjectPhotosLiked = (projectId: string, photoIds: string[], liked: boolean) =>
+  invoke<{ project: Project; failures: string[] }>("set_project_photos_liked", {
+    projectId,
+    photoIds,
+    liked,
+  });
 
 export interface MeituMacroStep {
   x: number;
