@@ -11,7 +11,7 @@ import {
 
 import { useEditorStore } from "@/store/useEditorStore";
 
-import { instantiateMacro } from "./projectMacroModel";
+import { appliedChainSignature, instantiateMacro } from "./projectMacroModel";
 
 interface ProjectRunResult {
   total: number;
@@ -47,12 +47,17 @@ export async function runProjectScenarios(
   if (!project || isProcessing || isUpdatingPhotos) {
     throw new Error("Сейчас нельзя запустить обработку проекта.");
   }
-  const targets = photos.filter((photo) => selectedPhotoIds.includes(photo.id));
+  const selectedPhotos = photos.filter((photo) => selectedPhotoIds.includes(photo.id));
   const savedScenarios = new Map(loadMacros().map((scenario) => [scenario.id, scenario]));
   const snapshot = (recipes[sourcePhotoId]?.macroChain ?? []).map((entry) => {
     const saved = savedScenarios.get(entry.sourceMacroId);
     return saved ? instantiateMacro(saved, entry.sourceMacroId, entry.id) : entry;
   });
+  const signature = appliedChainSignature(snapshot);
+  const targets = selectedPhotos.filter(
+    (photo) =>
+      !photo.processedPath || (photo.appliedSignature && photo.appliedSignature !== signature)
+  );
   const scenarios = snapshot.map((scenario) => {
     const steps = enabledSteps(scenario);
     // Include input and ADB overhead in addition to the recorded delay.
@@ -62,8 +67,11 @@ export async function runProjectScenarios(
     }, 0);
     return { ...scenario, steps, plannedMs };
   });
-  if (!targets.length || !scenarios.length) {
+  if (!selectedPhotos.length || !scenarios.length) {
     throw new Error("Выберите фотографии и сценарии.");
+  }
+  if (!targets.length) {
+    throw new Error("Эти сценарии уже применены к выбранным фото.");
   }
   for (const scenario of scenarios) {
     if (!scenario.steps.length || scenario.steps.length > 200) {
@@ -142,7 +150,8 @@ export async function runProjectScenarios(
         const updatedProject = await saveProjectResult(
           project.id,
           photo.id,
-          exported.processedPath
+          exported.processedPath,
+          signature
         );
         syncProjectPhotos(updatedProject);
         saved++;

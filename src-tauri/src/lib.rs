@@ -23,8 +23,10 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             commands::projects::list_projects,
+            commands::projects::open_project_folder,
             commands::projects::delete_project,
             commands::projects::delete_project_photo,
+            commands::projects::restore_project_photo,
             commands::projects::create_project,
             commands::projects::import_project_photos,
             commands::projects::save_project_result,

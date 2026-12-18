@@ -1,10 +1,11 @@
-import { deleteProjectPhoto } from "@shared/lib/tauri";
+import { ProjectApplyAction } from "@features/project-macros/ProjectApplyAction";
+import { deleteProjectPhoto, restoreProjectPhoto } from "@shared/lib/tauri";
 import type { PhotoItem } from "@shared/types";
 import { StudioConfirmDialog, StudioIconButton, StudioLoadingGradient } from "@shared/ui";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { Trash2 } from "lucide-react";
-import React, { useEffect, useState } from "react";
+import { Images, RotateCcw, Trash2 } from "lucide-react";
+import React, { useEffect, useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
 
@@ -14,9 +15,15 @@ import {
   FILMSTRIP_PHOTO_SIZE,
   usePhotoSelectionGallery,
 } from "./PhotoSelectionSurface";
+import { ProcessedIndicator } from "./ProcessedIndicator";
 
 export const Filmstrip: React.FC = () => {
-  const [deleting, setDeleting] = useState<PhotoItem | null>(null);
+  const [deleting, setDeleting] = useState<PhotoItem[] | null>(null);
+  const [restoring, setRestoring] = useState<PhotoItem | null>(null);
+  const [galleryWidth, setGalleryWidth] = useState(0);
+  const [showFocusOutline, setShowFocusOutline] = useState(true);
+  const [selectionFlash, setSelectionFlash] = useState(0);
+  const previousSelection = useRef<string | null>(null);
   const [deleteBusy, setDeleteBusy] = useState(false);
   const [deleteError, setDeleteError] = useState("");
   const project = useEditorStore((state) => state.project);
@@ -35,52 +42,61 @@ export const Filmstrip: React.FC = () => {
   const selected = previewSelection ?? new Set(selectedIds);
   const activePhoto = photos.find((photo) => photo.id === activePhotoId);
   const deletablePhoto = isProcessing || isUpdatingPhotos ? undefined : activePhoto;
+  const deletablePhotos =
+    isProcessing || isUpdatingPhotos
+      ? []
+      : photos.filter((photo) => selectedIds.includes(photo.id));
+  const activeIndex = photos.findIndex((photo) => photo.id === activePhotoId);
   const itemCount = photos.length + pendingImportCount;
 
+  const columns = Math.max(
+    1,
+    Math.floor((galleryWidth + FILMSTRIP_PHOTO_GAP) / (FILMSTRIP_PHOTO_SIZE + FILMSTRIP_PHOTO_GAP))
+  );
   const virtualizer = useVirtualizer({
-    horizontal: true,
-    count: itemCount,
+    count: Math.ceil(itemCount / columns),
     getScrollElement: () => scrollRef.current,
     estimateSize: () => FILMSTRIP_PHOTO_SIZE,
     gap: FILMSTRIP_PHOTO_GAP,
+    paddingStart: 12,
+    paddingEnd: 12,
   });
+
+  useEffect(() => {
+    const scroll = scrollRef.current;
+    if (!scroll) return;
+    const update = () => setGalleryWidth(scroll.clientWidth);
+    update();
+    const observer = new ResizeObserver(update);
+    observer.observe(scroll);
+    return () => observer.disconnect();
+  }, [scrollRef, itemCount > 0]);
+
+  const selectionKey = selectedIds.join("|");
+  useEffect(() => {
+    if (previousSelection.current !== null && previousSelection.current !== selectionKey) {
+      setSelectionFlash((value) => value + 1);
+    }
+    previousSelection.current = selectionKey;
+  }, [selectionKey]);
 
   useEffect(() => {
     if (!activePhotoId) return;
     const idx = photos.findIndex((p) => p.id === activePhotoId);
     if (idx >= 0) {
-      virtualizer.scrollToIndex(idx, { align: "auto" });
+      virtualizer.scrollToIndex(Math.floor(idx / columns), { align: "auto" });
     }
-  }, [activePhotoId, photos, virtualizer]);
+  }, [activePhotoId, photos, virtualizer, columns]);
 
   useEffect(() => {
-    if (pendingImportCount > 0) virtualizer.scrollToIndex(photos.length, { align: "auto" });
-  }, [pendingImportCount, photos.length, virtualizer]);
+    if (pendingImportCount > 0)
+      virtualizer.scrollToIndex(Math.floor(photos.length / columns), { align: "auto" });
+  }, [pendingImportCount, photos.length, virtualizer, columns]);
 
-  useEffect(() => {
-    const footer = footerRef.current;
-    if (!footer) return;
-    const scrollOnWheel = (event: WheelEvent) => {
-      const scroller = scrollRef.current;
-      if (!scroller || scroller.scrollWidth <= scroller.clientWidth) return;
-      if (
-        event.ctrlKey ||
-        event.metaKey ||
-        Math.abs(event.deltaY) <= Math.abs(event.deltaX) ||
-        (event.target as Element).closest("dialog")
-      )
-        return;
-      event.preventDefault();
-      const unit = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? scroller.clientWidth : 1;
-      scroller.scrollLeft += event.deltaY * unit;
-    };
-    footer.addEventListener("wheel", scrollOnWheel, { passive: false });
-    return () => footer.removeEventListener("wheel", scrollOnWheel);
-  }, [footerRef, scrollRef]);
-
-  const requestDelete = (photo: PhotoItem) => {
+  const requestDelete = () => {
+    if (!deletablePhotos.length) return;
     setDeleteError("");
-    setDeleting(photo);
+    setDeleting(deletablePhotos);
   };
 
   const confirmDelete = async () => {
@@ -89,8 +105,27 @@ export const Filmstrip: React.FC = () => {
     setDeleteBusy(true);
     setDeleteError("");
     try {
-      syncProjectPhotos(await deleteProjectPhoto(project.id, deleting.id));
+      for (const photo of deleting) {
+        syncProjectPhotos(await deleteProjectPhoto(project.id, photo.id));
+        setDeleting((remaining) => remaining?.filter((item) => item.id !== photo.id) ?? null);
+      }
       setDeleting(null);
+    } catch (error) {
+      setDeleteError(String(error));
+    } finally {
+      finishPhotoUpdate();
+      setDeleteBusy(false);
+    }
+  };
+
+  const confirmRestore = async () => {
+    const { beginPhotoUpdate, finishPhotoUpdate, syncProjectPhotos } = useEditorStore.getState();
+    if (!project || !restoring || deleteBusy || !beginPhotoUpdate()) return;
+    setDeleteBusy(true);
+    setDeleteError("");
+    try {
+      syncProjectPhotos(await restoreProjectPhoto(project.id, restoring.id));
+      setRestoring(null);
     } catch (error) {
       setDeleteError(String(error));
     } finally {
@@ -106,145 +141,220 @@ export const Filmstrip: React.FC = () => {
         const target = event.target as Element;
         if (
           !event.currentTarget.contains(target) ||
-          target.closest('[role="option"], button, dialog')
+          target.closest('[role="option"], button, dialog, [data-gallery-actions]')
         )
           return;
         const scroll = scrollRef.current;
         if (
           scroll?.contains(target) &&
-          event.clientY >= scroll.getBoundingClientRect().top + scroll.clientHeight
+          event.clientX >= scroll.getBoundingClientRect().left + scroll.clientWidth
         )
           return;
         selectPhotoArea([], false);
       }}
-      className="flex h-24 w-full shrink-0 items-center gap-3 border-t border-white/[0.12] bg-[#1C1C1E]/45 px-3 backdrop-blur-2xl backdrop-saturate-180"
+      className="relative flex h-full w-full shrink-0 flex-col border-t border-white/[0.12]"
     >
+      <div
+        aria-hidden
+        className="pointer-events-none absolute inset-0 bg-[#1C1C1E]/45 backdrop-blur-2xl backdrop-saturate-180"
+      />
       {deleting && (
         <StudioConfirmDialog
-          title="Удалить фотографию?"
-          description={`Фото «${deleting.name}», его исходник и все обработанные версии будут удалены из проекта с диска без возможности восстановления. Оригинальный файл, выбранный при импорте, останется на месте.`}
+          title={deleting.length === 1 ? "Удалить фотографию?" : "Удалить выделенные фотографии?"}
+          description={`Из проекта будет удалено фото: ${deleting.length}. Исходные и обработанные файлы останутся на диске.`}
           busy={deleteBusy}
           error={deleteError}
           onCancel={() => setDeleting(null)}
           onConfirm={() => void confirmDelete()}
         />
       )}
-      {pendingImportCount > 0 && (
-        <span role="status" className="sr-only">
-          Импорт фото…
-        </span>
+      {restoring && (
+        <StudioConfirmDialog
+          title="Вернуть исходное фото?"
+          confirmLabel="Вернуть"
+          busyLabel="Возвращение..."
+          description={`Фото «${restoring.name}» вернётся к исходному виду. Его обработанные файлы будут удалены с диска.`}
+          busy={deleteBusy}
+          error={deleteError}
+          onCancel={() => setRestoring(null)}
+          onConfirm={() => void confirmRestore()}
+        />
       )}
-      {itemCount === 0 ? (
-        <div className="flex h-full w-full items-center justify-center text-[12px] text-white/25" />
-      ) : (
-        <>
-          <div
-            ref={scrollRef}
-            role="listbox"
-            aria-label="Галерея фотографий"
-            aria-multiselectable="true"
-            aria-busy={pendingImportCount > 0}
-            tabIndex={0}
-            onKeyDown={(event) => {
-              if ((event.ctrlKey || event.metaKey) && event.code === "KeyA" && !event.altKey) {
-                event.preventDefault();
-                selectAllPhotos();
-              }
-              if (event.key === "Delete" && deletablePhoto) {
-                event.preventDefault();
-                requestDelete(deletablePhoto);
+      <div
+        data-gallery-actions
+        className="absolute bottom-full left-1/2 mb-3 flex h-12 max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-4 rounded-xl border border-white/[0.12] bg-[#1C1C1E]/55 px-3 shadow-xl backdrop-blur-2xl backdrop-saturate-180"
+      >
+        <div className="flex shrink-0 items-center gap-4 text-xs font-medium text-white/60 tabular-nums">
+          <span
+            className="whitespace-nowrap"
+            title="Текущее фото / всего фото"
+            aria-label={`Фото ${activeIndex >= 0 ? activeIndex + 1 : 0} из ${photos.length}`}
+          >
+            {activeIndex >= 0 ? activeIndex + 1 : 0} / {photos.length}
+          </span>
+          <span
+            className="flex items-center gap-1 whitespace-nowrap"
+            title={`Выделено фото: ${selectedIds.length}`}
+            aria-label={`Выделено фото: ${selectedIds.length}`}
+          >
+            <Images size={16} strokeWidth={1.5} aria-hidden="true" />
+            <span
+              key={selectionFlash}
+              className={selectionFlash > 0 ? "selection-count-flash" : undefined}
+            >
+              {selectedIds.length}
+            </span>
+          </span>
+        </div>
+        <div className="flex min-w-0 items-center gap-2">
+          <ProjectApplyAction />
+          <StudioIconButton
+            icon={RotateCcw}
+            label="Вернуть исходное фото"
+            variant="ghost"
+            disabled={!deletablePhoto?.processedPath}
+            onClick={() => {
+              if (deletablePhoto) {
+                setDeleteError("");
+                setRestoring(deletablePhoto);
               }
             }}
-            className="h-full min-w-0 flex-1 overflow-x-auto overflow-y-hidden rounded focus-visible:outline focus-visible:outline-white/40"
-          >
+          />
+          <StudioIconButton
+            icon={Trash2}
+            label="Удалить выделенные фото"
+            variant="ghost"
+            disabled={!deletablePhotos.length}
+            onClick={requestDelete}
+          />
+        </div>
+      </div>
+      <div className="relative flex min-h-0 w-full flex-1 items-center px-3">
+        {pendingImportCount > 0 && (
+          <span role="status" className="sr-only">
+            Импорт фото…
+          </span>
+        )}
+        {itemCount === 0 ? (
+          <div className="flex h-full w-full items-center justify-center text-[12px] text-white/25" />
+        ) : (
+          <>
             <div
-              ref={rowRef}
-              className="relative top-3 h-[72px]"
-              style={{ width: `${virtualizer.getTotalSize()}px` }}
-            >
-              {virtualizer.getVirtualItems().map((virtualItem) => {
-                const photo = photos[virtualItem.index];
-                const position = { transform: `translateX(${virtualItem.start}px)` };
-                if (!photo) {
-                  return (
-                    <div
-                      key={`pending-${virtualItem.index}`}
-                      aria-hidden
-                      className="pointer-events-none absolute top-0 left-0 h-[72px] w-[72px] overflow-hidden rounded-lg bg-[#2C2C2E]"
-                      style={position}
-                    >
-                      <StudioLoadingGradient bandClassName="w-[140%] via-white/[0.12]" />
-                    </div>
-                  );
+              ref={scrollRef}
+              role="listbox"
+              aria-label="Галерея фотографий"
+              aria-multiselectable="true"
+              aria-busy={pendingImportCount > 0}
+              tabIndex={0}
+              onPointerDown={() => setShowFocusOutline(false)}
+              onBlur={() => setShowFocusOutline(true)}
+              onKeyDown={(event) => {
+                if (
+                  ["ArrowLeft", "ArrowRight", "KeyA", "KeyD"].includes(event.code) &&
+                  !event.ctrlKey &&
+                  !event.metaKey &&
+                  !event.altKey
+                ) {
+                  setShowFocusOutline(false);
                 }
-                const isActive = photo.id === activePhotoId;
-                const isSelected = selected.has(photo.id);
-                const src = photo.thumbnailPath ? convertFileSrc(photo.thumbnailPath) : null;
-                const isCurrentProcessing = isProcessing && photo.id === processingPhotoId;
-                const isQueued =
-                  isProcessing &&
-                  !isCurrentProcessing &&
-                  (queuedPhotoIds?.includes(photo.id) ?? !photo.processedPath);
-                return (
-                  <div
-                    key={photo.id}
-                    role="option"
-                    aria-selected={isSelected}
-                    aria-current={isActive ? "true" : undefined}
-                    onClick={(event) =>
-                      selectPhoto(
-                        photo.id,
-                        event.shiftKey
-                          ? "range"
-                          : event.ctrlKey || event.metaKey
-                            ? "toggle"
-                            : "single"
-                      )
-                    }
-                    title={photo.name}
-                    className="group absolute top-0 left-0 h-[72px] w-[72px] cursor-pointer overflow-hidden rounded-lg bg-[#2C2C2E]"
-                    style={position}
-                  >
-                    {src && (
-                      <FilmstripThumbnail
-                        key={src}
-                        src={src}
-                        alt={photo.name}
-                        processing={isCurrentProcessing}
-                        queued={isQueued}
-                      />
-                    )}
-                    <div
-                      aria-hidden
-                      className={`pointer-events-none absolute inset-0 rounded-lg ring-inset transition-[box-shadow,background-color] duration-[240ms] ease-out motion-reduce:transition-none ${
-                        isActive && isSelected
-                          ? "ring-2 ring-[#FFBA68] group-hover:ring-[3px]"
-                          : isActive
-                            ? "ring-2 ring-white/60 group-hover:ring-[3px] group-hover:ring-white/80"
-                            : isSelected
-                              ? "ring-2 ring-[#FB9F3A] group-hover:ring-[#FFBA68]"
-                              : "ring-1 ring-white/[0.08] group-hover:ring-white/30"
-                      }`}
-                    />
-                    {isCurrentProcessing && <StudioLoadingGradient />}
-                  </div>
-                );
-              })}
-            </div>
-          </div>
-          <div className="shrink-0">
-            <StudioIconButton
-              icon={Trash2}
-              label={activePhoto ? `Удалить фото ${activePhoto.name}` : "Удалить фото"}
-              variant="ghost"
-              disabled={!deletablePhoto}
-              onClick={() => {
-                if (deletablePhoto) requestDelete(deletablePhoto);
+                if ((event.ctrlKey || event.metaKey) && event.code === "KeyA" && !event.altKey) {
+                  event.preventDefault();
+                  selectAllPhotos();
+                }
+                if (event.key === "Delete" && deletablePhotos.length > 0) {
+                  event.preventDefault();
+                  requestDelete();
+                }
               }}
-            />
-          </div>
-        </>
-      )}
+              className={`h-full min-w-0 flex-1 overflow-x-hidden overflow-y-auto rounded ${showFocusOutline ? "focus-visible:outline focus-visible:outline-white/40" : "outline-none"}`}
+            >
+              <div
+                ref={rowRef}
+                className="relative w-full"
+                style={{ height: `${virtualizer.getTotalSize()}px` }}
+              >
+                {virtualizer.getVirtualItems().flatMap((virtualItem) =>
+                  Array.from({ length: columns }, (_, column) => {
+                    const index = virtualItem.index * columns + column;
+                    if (index >= itemCount) return null;
+                    const photo = photos[index];
+                    const position = {
+                      transform: `translate(${column * (FILMSTRIP_PHOTO_SIZE + FILMSTRIP_PHOTO_GAP)}px, ${virtualItem.start}px)`,
+                    };
+                    if (!photo) {
+                      return (
+                        <div
+                          key={`pending-${index}`}
+                          aria-hidden
+                          className="pointer-events-none absolute top-0 left-0 h-[72px] w-[72px] overflow-hidden rounded-lg bg-[#2C2C2E]"
+                          style={position}
+                        >
+                          <StudioLoadingGradient bandClassName="w-[140%] via-white/[0.12]" />
+                        </div>
+                      );
+                    }
+                    const isActive = photo.id === activePhotoId;
+                    const isSelected = selected.has(photo.id);
+                    const src = photo.thumbnailPath ? convertFileSrc(photo.thumbnailPath) : null;
+                    const isCurrentProcessing = isProcessing && photo.id === processingPhotoId;
+                    const isQueued =
+                      isProcessing &&
+                      !isCurrentProcessing &&
+                      (queuedPhotoIds?.includes(photo.id) ?? !photo.processedPath);
+                    return (
+                      <div
+                        key={photo.id}
+                        role="option"
+                        aria-selected={isSelected}
+                        aria-current={isActive ? "true" : undefined}
+                        onClick={(event) =>
+                          selectPhoto(
+                            photo.id,
+                            event.shiftKey
+                              ? "range"
+                              : event.ctrlKey || event.metaKey
+                                ? "toggle"
+                                : "single"
+                          )
+                        }
+                        title={`${photo.name}${photo.processedPath ? " — обработано" : ""}`}
+                        className="group absolute top-0 left-0 h-[72px] w-[72px] cursor-pointer overflow-hidden rounded-lg bg-[#2C2C2E]"
+                        style={position}
+                      >
+                        {src && (
+                          <FilmstripThumbnail
+                            key={src}
+                            src={src}
+                            alt={photo.name}
+                            processing={isCurrentProcessing}
+                            queued={isQueued}
+                          />
+                        )}
+                        <div
+                          aria-hidden
+                          className={`pointer-events-none absolute inset-0 rounded-lg ring-inset transition-[box-shadow,background-color] duration-[240ms] ease-out motion-reduce:transition-none ${
+                            isActive && isSelected
+                              ? "ring-2 ring-[#FFBA68] group-hover:ring-[3px]"
+                              : isActive
+                                ? "ring-2 ring-white/60 group-hover:ring-[3px] group-hover:ring-white/80"
+                                : isSelected
+                                  ? "ring-2 ring-[#FB9F3A] group-hover:ring-[#FFBA68]"
+                                  : "ring-1 ring-white/[0.08] group-hover:ring-white/30"
+                          }`}
+                        />
+                        {photo.processedPath && !isCurrentProcessing && !isQueued && (
+                          <ProcessedIndicator />
+                        )}
+                        {isCurrentProcessing && <StudioLoadingGradient />}
+                      </div>
+                    );
+                  })
+                )}
+              </div>
+            </div>
+          </>
+        )}
+      </div>
     </footer>
   );
 };

@@ -8,6 +8,7 @@ export type { StudioImagePoint } from "./StudioImageSurface";
 export { StudioImageSurface } from "./StudioImageSurface";
 export { StudioKnob } from "./StudioKnob";
 export { StudioLoadingGradient } from "./StudioLoadingGradient";
+export { StudioResizeHandle } from "./StudioResizeHandle";
 export { StudioScreenTransition } from "./StudioScreenTransition";
 export { StudioSection } from "./StudioSection";
 export { type SegmentedOption, StudioSegmentedControl } from "./StudioSegmentedControl";

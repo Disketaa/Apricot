@@ -4,16 +4,18 @@ import { Inspector } from "@features/inspector/Inspector";
 import { ProjectPicker } from "@features/projects/ProjectPicker";
 import { uploadPhoto } from "@features/projects/uploadPhoto";
 import { Viewport } from "@features/viewport/Viewport";
-import { onMeituProgress } from "@shared/lib/tauri";
+import { onMeituProgress, openProjectFolder } from "@shared/lib/tauri";
+import { usePanelSize, useWindowSize } from "@shared/lib/usePanelSize";
 import type { ViewMode } from "@shared/types";
 import {
   type SegmentedOption,
   StudioButton,
   StudioIconButton,
+  StudioResizeHandle,
   StudioScreenTransition,
   StudioSegmentedControl,
 } from "@shared/ui";
-import { ArrowLeft, Plus } from "lucide-react";
+import { ArrowLeft, FolderOpen, Plus } from "lucide-react";
 import React, { useEffect, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
@@ -25,7 +27,21 @@ const VIEW_MODE_OPTIONS: SegmentedOption<ViewMode>[] = [
 ];
 
 export const AppShell: React.FC = () => {
+  const windowSize = useWindowSize();
+  const sidebar = usePanelSize(
+    "apricot:sidebar-width",
+    280,
+    200,
+    Math.min(640, windowSize.width - 320)
+  );
+  const gallery = usePanelSize(
+    "apricot:gallery-height",
+    96,
+    96,
+    Math.min(400, windowSize.height - 240)
+  );
   const [showProjects, setShowProjects] = useState(true);
+  const [folderError, setFolderError] = useState("");
   const project = useEditorStore((state) => state.project);
   const isProcessing = useEditorStore((state) => state.isProcessing);
   const isUpdatingPhotos = useEditorStore((state) => state.isUpdatingPhotos);
@@ -48,7 +64,8 @@ export const AppShell: React.FC = () => {
         (target.tagName === "INPUT" ||
           target.tagName === "TEXTAREA" ||
           target.tagName === "SELECT" ||
-          target.isContentEditable)
+          target.isContentEditable ||
+          target.getAttribute("role") === "separator")
       ) {
         return;
       }
@@ -83,7 +100,15 @@ export const AppShell: React.FC = () => {
   ) : (
     <PhotoSelectionSurface className="relative flex h-screen w-screen flex-col overflow-hidden bg-[#111113] text-white select-none">
       {/* Fullscreen Viewport behind translucent panels */}
-      <div className="absolute inset-0 z-0 flex">
+      <div
+        className="absolute inset-0 z-0 flex"
+        style={
+          {
+            "--sidebar-width": `${sidebar.size}px`,
+            "--gallery-height": `${gallery.size}px`,
+          } as React.CSSProperties
+        }
+      >
         <Viewport />
       </div>
 
@@ -112,11 +137,22 @@ export const AppShell: React.FC = () => {
         />
 
         <div className="flex min-w-0 items-center justify-end gap-3">
-          {activeIndex >= 0 && (
-            <span className="shrink-0 text-xs font-medium whitespace-nowrap text-white/60 tabular-nums">
-              {activeIndex + 1} / {photos.length}
+          {folderError && (
+            <span role="alert" className="truncate text-xs text-red-400" title={folderError}>
+              {folderError}
             </span>
           )}
+          <div className="shrink-0">
+            <StudioButton
+              label="Открыть папку"
+              icon={FolderOpen}
+              variant="secondary"
+              onClick={() => {
+                setFolderError("");
+                void openProjectFolder(project.id).catch((error) => setFolderError(String(error)));
+              }}
+            />
+          </div>
           <div className="shrink-0">
             <StudioButton
               label="Добавить фото"
@@ -133,13 +169,32 @@ export const AppShell: React.FC = () => {
       {/* Middle Workspace */}
       <div className="pointer-events-none relative z-10 flex min-h-0 flex-1 justify-end">
         {/* Right Inspector (280px) */}
-        <div className="pointer-events-auto flex h-full">
+        <div
+          className="pointer-events-auto relative flex h-full shrink-0"
+          style={{ width: sidebar.size }}
+        >
+          <StudioResizeHandle
+            label="Ширина панели сценариев"
+            orientation="vertical"
+            value={sidebar.size}
+            min={sidebar.min}
+            max={sidebar.max}
+            onChange={sidebar.setSize}
+          />
           <Inspector />
         </div>
       </div>
 
       {/* Bottom Filmstrip (96px) */}
-      <div className="relative z-10">
+      <div className="relative z-10 shrink-0" style={{ height: gallery.size }}>
+        <StudioResizeHandle
+          label="Высота галереи"
+          orientation="horizontal"
+          value={gallery.size}
+          min={gallery.min}
+          max={gallery.max}
+          onChange={gallery.setSize}
+        />
         <Filmstrip />
       </div>
     </PhotoSelectionSurface>

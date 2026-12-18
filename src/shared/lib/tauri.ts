@@ -83,12 +83,24 @@ export function onMeituProgress(handler: (progress: MeituProgress) => void): Pro
   return listen<MeituProgress>("meitu://progress", (event) => handler(event.payload));
 }
 
+export const openProjectFolder = (projectId: string) =>
+  invoke<void>("open_project_folder", { projectId });
 export const listProjects = () => invoke<Project[]>("list_projects");
 export const createProject = (name: string) => invoke<Project>("create_project", { name });
 export const importProjectPhotos = (projectId: string, photos: PhotoItem[]) =>
   invoke<Project>("import_project_photos", { projectId, photos });
-export const saveProjectResult = (projectId: string, photoId: string, source: string) =>
-  invoke<Project>("save_project_result", { projectId, photoId, source });
+export const saveProjectResult = (
+  projectId: string,
+  photoId: string,
+  source: string,
+  appliedSignature?: string
+) =>
+  invoke<Project>("save_project_result", {
+    projectId,
+    photoId,
+    source,
+    appliedSignature: appliedSignature ?? null,
+  });
 
 export const stopMeitu = () => loggedInvoke<void>("stop_meitu");
 
@@ -96,6 +108,8 @@ export const stopMeitu = () => loggedInvoke<void>("stop_meitu");
 // barrier, without minimizing or hiding Meitu (the live capture keeps running).
 
 export const deleteProject = (projectId: string) => invoke<void>("delete_project", { projectId });
+export const restoreProjectPhoto = (projectId: string, photoId: string) =>
+  invoke<Project>("restore_project_photo", { projectId, photoId });
 export const deleteProjectPhoto = (projectId: string, photoId: string) =>
   invoke<Project>("delete_project_photo", { projectId, photoId });
 

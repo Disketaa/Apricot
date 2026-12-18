@@ -10,6 +10,8 @@ interface Props {
   busy?: boolean;
   onCancel: () => void;
   onConfirm: () => void;
+  confirmLabel?: string;
+  busyLabel?: string;
 }
 
 export const StudioConfirmDialog: React.FC<Props> = ({
@@ -19,6 +21,8 @@ export const StudioConfirmDialog: React.FC<Props> = ({
   busy,
   onCancel,
   onConfirm,
+  confirmLabel = "Удалить",
+  busyLabel = "Удаление...",
 }) => {
   const ref = useRef<HTMLDialogElement>(null);
   useEffect(() => {
@@ -52,7 +56,7 @@ export const StudioConfirmDialog: React.FC<Props> = ({
       <div className="mt-6 flex gap-2">
         <StudioButton label="Отмена" variant="secondary" disabled={busy} onClick={onCancel} />
         <StudioButton
-          label={busy ? "Удаление..." : "Удалить"}
+          label={busy ? busyLabel : confirmLabel}
           variant="destructive"
           disabled={busy}
           onClick={onConfirm}

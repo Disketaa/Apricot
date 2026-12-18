@@ -10,6 +10,7 @@ interface StudioButtonProps {
   tile?: boolean;
   fullHeight?: boolean;
   active?: boolean;
+  muted?: boolean;
   pressed?: boolean;
   alignLeft?: boolean;
   variant?: "primary" | "secondary" | "destructive";
@@ -25,6 +26,7 @@ export const StudioButton: React.FC<StudioButtonProps> = ({
   tile = false,
   fullHeight = false,
   active = false,
+  muted = false,
   pressed,
   alignLeft = false,
   variant = "primary",
@@ -49,10 +51,15 @@ export const StudioButton: React.FC<StudioButtonProps> = ({
     ? "aspect-square min-w-0 w-full flex-col gap-2 p-2 text-xs leading-4"
     : `w-full gap-2 px-3 text-[12px] ${fullHeight ? "h-full" : "h-8"}`;
   const accentClass =
-    accent && (tile || variant === "secondary")
+    accent && (tile || variant === "secondary") && !muted
       ? active
         ? "bg-[color-mix(in_srgb,var(--studio-accent)_16%,#2C2C2E)] enabled:hover:bg-[color-mix(in_srgb,var(--studio-accent)_22%,#2C2C2E)] ring-[color-mix(in_srgb,var(--studio-accent)_55%,transparent)] disabled:opacity-50"
         : "bg-[color-mix(in_srgb,var(--studio-accent)_9%,#2C2C2E)] enabled:hover:bg-[color-mix(in_srgb,var(--studio-accent)_18%,#2C2C2E)] ring-[color-mix(in_srgb,var(--studio-accent)_28%,transparent)] disabled:opacity-50"
+      : "";
+
+  const mutedClass =
+    muted && !disabled
+      ? "bg-[#2C2C2E]/60 text-white/50 ring-1 ring-inset ring-white/[0.08] hover:bg-[#3A3A3C] hover:text-white/80"
       : "";
 
   return (
@@ -64,13 +71,13 @@ export const StudioButton: React.FC<StudioButtonProps> = ({
       style={accent ? studioAccentStyle(accent) : undefined}
       title={tile ? label : undefined}
       onClick={onClick}
-      className={`flex cursor-pointer items-center rounded-[8px] font-medium backdrop-blur-md transition-all duration-150 motion-reduce:transition-none active:scale-[0.98] disabled:cursor-not-allowed disabled:active:scale-100 ${alignLeft ? "justify-start" : "justify-center"} ${layoutClass} ${accentClass ? `${accentClass} text-white/90 ring-1 ring-inset` : variantClass}`}
+      className={`flex cursor-pointer items-center rounded-[8px] font-medium backdrop-blur-md transition-all duration-150 motion-reduce:transition-none active:scale-[0.98] disabled:cursor-not-allowed disabled:active:scale-100 ${alignLeft ? "justify-start" : "justify-center"} ${layoutClass} ${mutedClass || (accentClass ? `${accentClass} text-white/90 ring-1 ring-inset` : variantClass)}`}
     >
       {Icon && (
         <Icon
           size={tile ? 20 : 15}
           strokeWidth={1.5}
-          className={`shrink-0 ${accent ? "text-[var(--studio-accent)]" : active ? "text-[#FB9F3A]" : ""}`}
+          className={`shrink-0 ${accent && !muted ? "text-[var(--studio-accent)]" : active ? "text-[#FB9F3A]" : ""}`}
         />
       )}
       <span className={tile ? "line-clamp-2 max-w-full [overflow-wrap:anywhere]" : "truncate"}>

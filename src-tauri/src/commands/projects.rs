@@ -22,6 +22,8 @@ pub struct ProjectPhoto {
     pub name: String,
     pub original: String,
     pub processed: Option<String>,
+    #[serde(default)]
+    pub applied_signature: Option<String>,
     pub thumbnail: String,
 }
 #[derive(Serialize)]
@@ -39,6 +41,7 @@ pub struct ProjectPhotoView {
     pub name: String,
     pub path: String,
     pub processed_path: Option<String>,
+    pub applied_signature: Option<String>,
     pub thumbnail_path: Option<String>,
     pub width: u32,
     pub height: u32,
@@ -171,6 +174,7 @@ fn view(p: Project) -> Result<ProjectData, String> {
                 name: x.name,
                 path: path(&x.original),
                 processed_path: x.processed.as_deref().map(&path),
+                applied_signature: x.applied_signature,
                 thumbnail_path: Some(path(&x.thumbnail)),
                 width: 0,
                 height: 0,
@@ -252,6 +256,7 @@ pub async fn import_project_photos(
                 name: photo.name,
                 original,
                 processed: None,
+                applied_signature: None,
                 thumbnail,
             });
             write(&p)?;
@@ -266,6 +271,7 @@ pub async fn save_project_result(
     project_id: String,
     photo_id: String,
     source: String,
+    applied_signature: Option<String>,
 ) -> Result<ProjectData, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _guard = PROJECT_IO_LOCK.lock().map_err(|e| e.to_string())?;
@@ -286,8 +292,20 @@ pub async fn save_project_result(
             .unwrap_or("photo");
         let result = format!("{}_{}_{}.{}", stem, photo.id, unique_id(), ext);
         fs::copy(&source, base.join(&result)).map_err(|e| e.to_string())?;
-        photo.processed = Some(result);
+        let previous = photo.processed.replace(result);
+        photo.applied_signature = applied_signature;
         write(&p)?;
+        if let Some(previous) = previous {
+            let path = Path::new(&previous);
+            if path.components().count() == 1
+                && matches!(
+                    path.components().next(),
+                    Some(std::path::Component::Normal(_))
+                )
+            {
+                let _ = fs::remove_file(base.join(path));
+            }
+        }
         if Path::new(&source).parent() == Some(root()?.join(".meitu-temp").as_path()) {
             let _ = fs::remove_file(&source);
         }
@@ -334,14 +352,6 @@ fn checked_photo_file(base: &Path, relative: &str, expected_dir: &str) -> Result
     Ok(base.join(path))
 }
 
-fn checked_result_file(base: &Path, relative: &str) -> Result<PathBuf, String> {
-    let mut parts = Path::new(relative).components();
-    if !matches!(parts.next(), Some(std::path::Component::Normal(_))) || parts.next().is_some() {
-        return Err("Некорректный путь к результату".into());
-    }
-    Ok(base.join(relative))
-}
-
 #[tauri::command]
 pub async fn delete_project(project_id: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -375,43 +385,76 @@ pub async fn delete_project_photo(
             .position(|p| p.id == photo_id)
             .ok_or("Фото не найдено")?;
         let photo = &project.photos[index];
-        let original_path = Path::new(&photo.original);
         let thumbnail = checked_photo_file(&base, &photo.thumbnail, ".thumbnails")?;
-        let mut files = vec![thumbnail];
-        if let Some(result) = &photo.processed {
-            files.push(checked_result_file(&base, result)?);
-        }
-        let stem = original_path
-            .file_stem()
-            .and_then(|v| v.to_str())
-            .ok_or("Некорректное имя фото")?;
-        if photo.id.is_empty() || !photo.id.chars().all(|c| c.is_ascii_digit()) {
-            return Err("Некорректный идентификатор фотографии".into());
-        }
-        let result_stem = format!("{stem}_{}", photo.id);
-        {
-            let prefix = format!("{result_stem}_");
-            for entry in fs::read_dir(&base).map_err(|e| e.to_string())? {
-                let entry = entry.map_err(|e| e.to_string())?;
-                if entry.file_name().to_string_lossy().starts_with(&prefix)
-                    && entry.file_type().map_err(|e| e.to_string())?.is_file()
-                {
-                    files.push(entry.path());
-                }
-            }
-        }
-        files.sort();
-        files.dedup();
-        for path in files {
-            match fs::remove_file(&path) {
-                Ok(()) => {}
-                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => return Err(format!("Не удалось удалить {}: {e}", path.display())),
-            }
+        match fs::remove_file(&thumbnail) {
+            Ok(()) => {}
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("Не удалось удалить миниатюру: {e}")),
         }
         project.photos.remove(index);
         write(&project)?;
         view(project)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn restore_project_photo(
+    project_id: String,
+    photo_id: String,
+) -> Result<ProjectData, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _guard = PROJECT_IO_LOCK.lock().map_err(|e| e.to_string())?;
+        let base = checked_project_dir(&project_id)?;
+        let mut project = read(&project_id)?;
+        if project.id != project_id {
+            return Err("Данные проекта не соответствуют папке".into());
+        }
+        let photo = project
+            .photos
+            .iter_mut()
+            .find(|photo| photo.id == photo_id)
+            .ok_or("Фото не найдено")?;
+        if photo.id.is_empty() || !photo.id.chars().all(|c| c.is_ascii_digit()) {
+            return Err("Некорректный идентификатор фотографии".into());
+        }
+        let stem = Path::new(&photo.original)
+            .file_stem()
+            .and_then(|v| v.to_str())
+            .ok_or("Некорректное имя фото")?;
+        let prefix = format!("{stem}_{}_", photo.id);
+        for entry in fs::read_dir(&base).map_err(|e| e.to_string())? {
+            let entry = entry.map_err(|e| e.to_string())?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            let generated = name
+                .strip_prefix(&prefix)
+                .and_then(|suffix| suffix.rsplit_once('.'))
+                .is_some_and(|(timestamp, extension)| {
+                    !timestamp.is_empty()
+                        && timestamp.chars().all(|c| c.is_ascii_digit())
+                        && !extension.is_empty()
+                });
+            if generated && entry.file_type().map_err(|e| e.to_string())?.is_file() {
+                fs::remove_file(entry.path())
+                    .map_err(|e| format!("Не удалось удалить обработанный файл: {e}"))?;
+            }
+        }
+        photo.processed = None;
+        photo.applied_signature = None;
+        write(&project)?;
+        view(project)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn open_project_folder(project_id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let folder = checked_project_dir(&project_id)?;
+        tauri_plugin_opener::open_path(folder, None::<&str>).map_err(|e| e.to_string())
     })
     .await
     .map_err(|e| e.to_string())?

@@ -70,18 +70,23 @@ export function PhotoSelectionSurface({
     if (!scroll || !row) return [];
     const bounds = surface.getBoundingClientRect();
     const gallery = scroll.getBoundingClientRect();
-    const thumbnails = row.getBoundingClientRect();
-    const top = thumbnails.top - bounds.top;
-    const bottom = Math.min(thumbnails.bottom, gallery.top + scroll.clientHeight) - bounds.top;
-    if (box.top >= bottom || box.bottom <= top) return [];
-    const left = gallery.left - bounds.left;
-    const firstX = Math.max(box.left, left) - left + scroll.scrollLeft;
-    const lastX = Math.min(box.right, left + scroll.clientWidth) - left + scroll.scrollLeft;
-    if (firstX >= lastX) return [];
+    const content = row.getBoundingClientRect();
     const stride = FILMSTRIP_PHOTO_SIZE + FILMSTRIP_PHOTO_GAP;
+    const columns = Math.max(1, Math.floor((scroll.clientWidth + FILMSTRIP_PHOTO_GAP) / stride));
+    const clipLeft = Math.max(box.left, gallery.left - bounds.left);
+    const clipRight = Math.min(box.right, gallery.left + scroll.clientWidth - bounds.left);
+    const clipTop = Math.max(box.top, gallery.top - bounds.top);
+    const clipBottom = Math.min(box.bottom, gallery.top + scroll.clientHeight - bounds.top);
+    if (clipLeft >= clipRight || clipTop >= clipBottom) return [];
     return useEditorStore.getState().photos.flatMap((photo, index) => {
-      const offset = index * stride;
-      return offset < lastX && offset + FILMSTRIP_PHOTO_SIZE > firstX ? [photo.id] : [];
+      const left = content.left - bounds.left + (index % columns) * stride;
+      const top = content.top - bounds.top + 12 + Math.floor(index / columns) * stride;
+      return left < clipRight &&
+        left + FILMSTRIP_PHOTO_SIZE > clipLeft &&
+        top < clipBottom &&
+        top + FILMSTRIP_PHOTO_SIZE > clipTop
+        ? [photo.id]
+        : [];
     });
   }
 
@@ -97,13 +102,18 @@ export function PhotoSelectionSurface({
     dragged.current = false;
     const scroll = scrollRef.current;
     const target = event.target as Element;
-    if (!scroll || event.pointerType === "touch" || target.closest("button, dialog")) return;
+    if (
+      !scroll ||
+      event.pointerType === "touch" ||
+      target.closest('button, dialog, [data-gallery-actions], [role="separator"]')
+    )
+      return;
     const onFilmstrip = footerRef.current?.contains(target);
     const fromViewport = event.shiftKey && target.closest("[data-photo-viewport]");
     if (!onFilmstrip && !fromViewport) return;
 
     const gallery = scroll.getBoundingClientRect();
-    if (scroll.contains(target) && event.clientY >= gallery.top + scroll.clientHeight) return;
+    if (scroll.contains(target) && event.clientX >= gallery.left + scroll.clientWidth) return;
     start.current = {
       pointerId: event.pointerId,
       x: event.clientX,

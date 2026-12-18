@@ -226,7 +226,7 @@ export const Viewport: React.FC = () => {
       onPointerCancel={handlePointerCancel}
       onWheel={handleWheel}
       onDoubleClick={handleDoubleClick}
-      className={`relative flex flex-1 items-center justify-center overflow-hidden bg-[#111113] pt-11 pr-[280px] pb-24 ${
+      className={`relative flex flex-1 items-center justify-center overflow-hidden bg-[#111113] pt-11 pr-[var(--sidebar-width)] pb-[var(--gallery-height)] ${
         isDragging ? "cursor-move" : "cursor-default"
       }`}
     >
@@ -250,7 +250,7 @@ export const Viewport: React.FC = () => {
             transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})`,
             transformOrigin: "center center",
           }}
-          className="relative flex items-center justify-center overflow-hidden"
+          className={`relative flex items-center justify-center overflow-hidden rounded-lg ${activePhoto.processedPath && viewMode !== "before" && !isActivePhotoLocked ? "processed-photo-glow" : ""}`}
         >
           <div
             className={`relative flex items-center justify-center transition-[filter] duration-300 ${

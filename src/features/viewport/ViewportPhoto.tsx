@@ -2,7 +2,8 @@ import type { PhotoItem, ViewMode } from "@shared/types";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { type PointerEvent, useState } from "react";
 
-const FIT_IMAGE = "max-h-[calc(100vh-172px)] max-w-[calc(100vw-312px)] object-contain";
+const FIT_IMAGE =
+  "max-h-[calc(100vh-var(--gallery-height)-76px)] max-w-[calc(100vw-var(--sidebar-width)-32px)] object-contain";
 const HIDDEN_IMAGE = "pointer-events-none absolute inset-0 h-full w-full object-contain opacity-0";
 
 interface Props {
@@ -18,7 +19,7 @@ interface Thumbnail {
 }
 
 function thumbnailWidth(ratio: number) {
-  return `min(calc(100vw - 312px), calc(${100 * ratio}vh - ${172 * ratio}px))`;
+  return `min(calc(100vw - var(--sidebar-width) - 32px), calc((100vh - var(--gallery-height) - 76px) * ${ratio}))`;
 }
 
 export function ViewportPhoto({ photo, ...props }: Props) {
@@ -54,8 +55,9 @@ function PhotoLayers({
   const showAfter = !isBefore && afterReady;
   const showBefore = isBefore && beforeReady;
   const showPreview = !showAfter && !showBefore;
+  const waitingForProcessed = Boolean(photo.processedPath) && !isBefore && !afterReady;
   const showThumbnail = showPreview && thumbnailRatio > 0;
-  const previous = showPreview && !showThumbnail ? lastThumbnail : null;
+  const previous = showPreview && !showThumbnail && !waitingForProcessed ? lastThumbnail : null;
   const showingError = failedSources.includes(isBefore ? beforeSrc : afterSrc);
 
   return (
@@ -79,7 +81,11 @@ function PhotoLayers({
           src={thumbnailSrc}
           alt=""
           draggable={false}
-          className={showThumbnail ? FIT_IMAGE : HIDDEN_IMAGE}
+          className={
+            showThumbnail
+              ? `${FIT_IMAGE} ${waitingForProcessed ? "scale-105 blur-2xl brightness-75" : ""}`
+              : HIDDEN_IMAGE
+          }
           style={showThumbnail ? { width: thumbnailWidth(thumbnailRatio) } : undefined}
           onLoad={(event) => {
             const { naturalWidth, naturalHeight } = event.currentTarget;

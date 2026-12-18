@@ -1,5 +1,10 @@
 import { resolveMacroAppearance } from "@features/macro-appearance/macroAppearance";
-import { isNamedMacro, type NamedMacro } from "@features/meitu/macroModel";
+import {
+  enabledSteps,
+  isNamedMacro,
+  loadMacros,
+  type NamedMacro,
+} from "@features/meitu/macroModel";
 import type { AdjustmentRecipe, ToolModule } from "@shared/types";
 
 export interface ProjectMacro extends NamedMacro {
@@ -84,4 +89,19 @@ export function saveMacroRecipes(projectId: string, recipes: Record<string, Adju
       .map((recipe) => [recipe.photoId, recipe.macroChain])
   );
   localStorage.setItem(STORAGE_PREFIX + projectId, JSON.stringify(chains));
+}
+
+export function appliedChainSignature(chain: ProjectMacroChain): string {
+  const saved = new Map(loadMacros().map((macro) => [macro.id, macro]));
+  return JSON.stringify(
+    chain.map((entry) => {
+      const macro = saved.get(entry.sourceMacroId) ?? entry;
+      return {
+        sourceMacroId: entry.sourceMacroId,
+        width: macro.width,
+        height: macro.height,
+        steps: enabledSteps(macro),
+      };
+    })
+  );
 }
