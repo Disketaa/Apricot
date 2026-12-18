@@ -16,9 +16,26 @@ export interface StudioImagePoint {
 
 // A gesture shorter than this distance (in image fractions) counts as a tap.
 const TAP_MAX_DISTANCE = 0.03;
-// Recorded swipes replay at a fixed pace: a slow injected drag can snap back
-// in the target app, so the measured gesture duration is not reused.
-const SWIPE_DURATION_MS = 300;
+
+interface ImageGesture {
+  move: (x: number, y: number) => void;
+  end: (x: number, y: number, durationMs: number, swipe: boolean) => void;
+  cancel: () => void;
+}
+
+interface ActivePointer {
+  pointerId: number;
+  x: number;
+  y: number;
+  startedAt: number;
+  gesture?: ImageGesture;
+}
+
+function cancelPointer(pointer: { current: ActivePointer | null }) {
+  const active = pointer.current;
+  pointer.current = null;
+  active?.gesture?.cancel();
+}
 
 export const StudioImageSurface: React.FC<{
   src: string;
@@ -30,7 +47,7 @@ export const StudioImageSurface: React.FC<{
   preserveBrightnessWhenDisabled?: boolean;
   liveCanvasRef?: React.Ref<HTMLCanvasElement>;
   onPoint: (x: number, y: number) => void;
-  onSwipe?: (x: number, y: number, x2: number, y2: number, durationMs: number) => void;
+  beginGesture?: (x: number, y: number) => ImageGesture | undefined;
 }> = ({
   src,
   points,
@@ -41,16 +58,24 @@ export const StudioImageSurface: React.FC<{
   preserveBrightnessWhenDisabled,
   liveCanvasRef,
   onPoint,
-  onSwipe,
+  beginGesture,
 }) => {
   const buttonRef = useRef<HTMLButtonElement>(null);
-  const gestureRef = useRef<{ pointerId: number; x: number; y: number } | null>(null);
-  const gestureHandledRef = useRef(false);
+  const gestureRef = useRef<ActivePointer | null>(null);
   const [natural, setNatural] = useState<{ width: number; height: number } | null>({
     width: 374,
     height: 805,
   });
   const [box, setBox] = useState<{ width: number; height: number }>({ width: 0, height: 0 });
+  useEffect(() => {
+    const cancel = () => cancelPointer(gestureRef);
+    if (disabled) cancel();
+    window.addEventListener("blur", cancel);
+    return () => {
+      window.removeEventListener("blur", cancel);
+      cancel();
+    };
+  }, [disabled]);
   useEffect(() => {
     const element = buttonRef.current;
     if (!element) return;
@@ -79,6 +104,14 @@ export const StudioImageSurface: React.FC<{
     x: (((clientX - rect.left) / rect.width) * 100 - imageRect.left) / imageRect.width,
     y: (((clientY - rect.top) / rect.height) * 100 - imageRect.top) / imageRect.height,
   });
+  const pointerPoint = (event: React.PointerEvent<HTMLButtonElement>) => {
+    const { x, y } = toImagePoint(
+      event.clientX,
+      event.clientY,
+      event.currentTarget.getBoundingClientRect()
+    );
+    return { x: Math.min(1, Math.max(0, x)), y: Math.min(1, Math.max(0, y)) };
+  };
   const isHighlighted = (point: StudioImagePoint) =>
     highlightedId !== null && highlightedId !== undefined && point.id === highlightedId;
   const highlightedIndex = points.findIndex(isHighlighted);
@@ -92,17 +125,21 @@ export const StudioImageSurface: React.FC<{
       aria-label="Превью Meitu: нажмите для записи действия"
       aria-busy={loading || undefined}
       onPointerDown={(event) => {
-        if (event.button !== 0) return;
+        if (event.button !== 0 || gestureRef.current) return;
         const point = toImagePoint(
           event.clientX,
           event.clientY,
           event.currentTarget.getBoundingClientRect()
         );
         if (point.x < 0 || point.x > 1 || point.y < 0 || point.y > 1) return;
+        const gesture = beginGesture?.(point.x, point.y);
+        if (beginGesture && !gesture) return;
         gestureRef.current = {
           pointerId: event.pointerId,
           x: point.x,
           y: point.y,
+          startedAt: event.timeStamp,
+          gesture,
         };
         try {
           event.currentTarget.setPointerCapture(event.pointerId);
@@ -110,34 +147,38 @@ export const StudioImageSurface: React.FC<{
           // Pointer capture is best-effort; gestures still work without it.
         }
       }}
+      onPointerMove={(event) => {
+        const active = gestureRef.current;
+        if (active?.pointerId !== event.pointerId || !active.gesture) return;
+        const { x, y } = pointerPoint(event);
+        active.gesture.move(x, y);
+      }}
       onPointerUp={(event) => {
         const gesture = gestureRef.current;
         if (!gesture || gesture.pointerId !== event.pointerId) return;
         gestureRef.current = null;
-        const end = toImagePoint(
-          event.clientX,
-          event.clientY,
-          event.currentTarget.getBoundingClientRect()
-        );
-        const endX = Math.min(1, Math.max(0, end.x));
-        const endY = Math.min(1, Math.max(0, end.y));
-        gestureHandledRef.current = true;
-        const distance = Math.hypot(endX - gesture.x, endY - gesture.y);
-        if (onSwipe && distance > TAP_MAX_DISTANCE) {
-          onSwipe(gesture.x, gesture.y, endX, endY, SWIPE_DURATION_MS);
+        if (gesture.gesture) {
+          const { x, y } = pointerPoint(event);
+          const distance = Math.hypot(x - gesture.x, y - gesture.y);
+          gesture.gesture.end(
+            x,
+            y,
+            event.timeStamp - gesture.startedAt,
+            distance > TAP_MAX_DISTANCE
+          );
         } else {
           onPoint(gesture.x, gesture.y);
         }
       }}
-      onPointerCancel={() => {
-        gestureRef.current = null;
+      onPointerCancel={(event) => {
+        if (gestureRef.current?.pointerId === event.pointerId) cancelPointer(gestureRef);
+      }}
+      onLostPointerCapture={(event) => {
+        if (gestureRef.current?.pointerId === event.pointerId) cancelPointer(gestureRef);
       }}
       onClick={(event) => {
         // Pointer gestures already reported on pointerup; this covers keyboard activation.
-        if (gestureHandledRef.current) {
-          gestureHandledRef.current = false;
-          return;
-        }
+        if (event.detail !== 0) return;
         const point = toImagePoint(
           event.clientX,
           event.clientY,

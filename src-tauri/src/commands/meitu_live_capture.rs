@@ -1,6 +1,8 @@
 use std::sync::Mutex;
 use std::time::Instant;
 
+use super::bridge::rel_pt;
+use super::meitu_control::TouchAction;
 use super::meitu_display::AndroidDisplay;
 use super::meitu_video::{HEIGHT, WIDTH};
 
@@ -20,6 +22,7 @@ struct Preview {
     crop: [usize; 4],
     delivered: u64,
     state: PreviewState,
+    touch: Option<((i32, i32), u64)>,
 }
 
 impl Preview {
@@ -29,6 +32,7 @@ impl Preview {
             crop: EDITOR_FRAME.map(|value| value as usize),
             delivered: 0,
             state: PreviewState::Starting,
+            touch: None,
         }
     }
 
@@ -51,6 +55,16 @@ impl Preview {
             PreviewState::Failed(error) => Err(error.clone()),
         }
     }
+
+    fn cancel_touch(&mut self) {
+        if let Some((point, _)) = self.touch.take()
+            && let Ok(slot) = DISPLAY.lock()
+            && let Some(display) = slot.as_ref()
+            && let Err(error) = display.touch(TouchAction::Cancel, point)
+        {
+            eprintln!("[android] cancel preview touch: {error}");
+        }
+    }
 }
 
 pub(super) fn reset_preview(id: &str) -> Result<(), String> {
@@ -59,6 +73,7 @@ pub(super) fn reset_preview(id: &str) -> Result<(), String> {
         .as_mut()
         .filter(|preview| preview.id == id)
         .ok_or("Preview closed")?;
+    preview.cancel_touch();
     *preview = Preview::new(id.to_owned());
     Ok(())
 }
@@ -77,6 +92,7 @@ pub(super) fn fail_preview(id: &str, error: &str) {
     if let Ok(mut slot) = PREVIEW.lock()
         && let Some(preview) = slot.as_mut().filter(|preview| preview.id == id)
     {
+        preview.cancel_touch();
         preview.state = PreviewState::Failed(error.to_owned());
     }
 }
@@ -199,8 +215,65 @@ pub(super) fn macro_capture_center_patch(
 
 #[tauri::command]
 pub async fn start_meitu_live_capture(id: String) -> Result<(), String> {
-    *PREVIEW.lock().map_err(|e| e.to_string())? = Some(Preview::new(id));
+    let mut slot = PREVIEW.lock().map_err(|e| e.to_string())?;
+    if let Some(preview) = slot.as_mut() {
+        preview.cancel_touch();
+    }
+    *slot = Some(Preview::new(id));
     Ok(())
+}
+
+#[tauri::command]
+pub(crate) async fn meitu_preview_touch(
+    id: String,
+    action: TouchAction,
+    x: f32,
+    y: f32,
+) -> Result<Option<u64>, String> {
+    tauri::async_runtime::spawn_blocking(move || preview_touch(&id, action, x, y))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn preview_touch(id: &str, action: TouchAction, x: f32, y: f32) -> Result<Option<u64>, String> {
+    if !(0.0..=1.0).contains(&x) || !(0.0..=1.0).contains(&y) {
+        return Err("Некорректные координаты".into());
+    }
+    let mut preview = PREVIEW.lock().map_err(|e| e.to_string())?;
+    let preview = preview
+        .as_mut()
+        .filter(|p| p.id == id)
+        .ok_or("Preview closed")?;
+    if action == TouchAction::Down && !matches!(preview.state, PreviewState::Ready) {
+        return Err("Превью Meitu недоступно".into());
+    }
+    let slot = DISPLAY.lock().map_err(|e| e.to_string())?;
+    let display = slot.as_ref().ok_or("No active Meitu virtual display")?;
+    let (point, before) = if action == TouchAction::Down {
+        if preview.touch.is_some() {
+            return Err("Meitu touch already active".into());
+        }
+        let frame = preview.crop.map(|value| value as i32);
+        let latest = display.latest.lock().map_err(|e| e.to_string())?;
+        (rel_pt(frame, x, y), latest.sequence)
+    } else {
+        let (last, before) = preview.touch.ok_or("No active Meitu touch")?;
+        let point = if action == TouchAction::Cancel {
+            last
+        } else {
+            rel_pt(preview.crop.map(|value| value as i32), x, y)
+        };
+        (point, before)
+    };
+    if let Err(error) = display.touch(action, point) {
+        preview.touch = None;
+        return Err(error);
+    }
+    match action {
+        TouchAction::Down | TouchAction::Move => preview.touch = Some((point, before)),
+        TouchAction::Up | TouchAction::Cancel => preview.touch = None,
+    }
+    Ok((action == TouchAction::Up).then_some(before))
 }
 
 #[tauri::command]
@@ -244,7 +317,8 @@ pub fn meitu_live_frame(id: String) -> Result<tauri::ipc::Response, String> {
 #[tauri::command]
 pub async fn stop_meitu_live_capture(id: String) -> Result<(), String> {
     let mut preview = PREVIEW.lock().map_err(|e| e.to_string())?;
-    if preview.as_ref().is_some_and(|p| p.id == id) {
+    if let Some(active) = preview.as_mut().filter(|p| p.id == id) {
+        active.cancel_touch();
         *preview = None;
     }
     Ok(())

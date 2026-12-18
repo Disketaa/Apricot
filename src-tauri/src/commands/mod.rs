@@ -4,6 +4,7 @@ pub mod fs_io;
 pub mod meitu_live_capture;
 pub mod thumbnails;
 
+mod meitu_control;
 mod meitu_display;
 mod meitu_video;
 pub mod projects;

@@ -11,7 +11,6 @@ import {
   openPhotoInMeitu,
   replayMeituMacro,
   stopMeitu,
-  swipeMeituPreview,
   tapMeituPreview,
 } from "@shared/lib/tauri";
 import { studioAccentStyle } from "@shared/tokens/studioAccent";
@@ -34,6 +33,7 @@ import React, { useEffect, useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
 
+import { beginMeituTouch } from "./liveTouch";
 import { MacroHistoryPreview } from "./MacroHistoryPreview";
 import {
   createSwipeAction,
@@ -375,7 +375,7 @@ export const MeituMacroPanel: React.FC = () => {
       setBusy(false);
     }
   };
-  const recordedPreviewSize = async () => {
+  const recordedPreviewSize = () => {
     const surface = liveCapture.canvas.current;
     if (!liveCapture.ready.current || !surface) {
       throw new Error("Превью Meitu недоступно. Дождитесь восстановления захвата.");
@@ -450,104 +450,81 @@ export const MeituMacroPanel: React.FC = () => {
       });
     pendingSnapshots.current.add(pending);
   };
-  const dropAction = (kind: "клик" | "свайп") => {
-    console.warn(`[Apricot][scenario] ${kind} отброшен: запись занята или сценарий не выбран`, {
-      busy,
-      recording: recordingRef.current,
-      scenarioId: selectedId,
-    });
-  };
-  const click = async (x: number, y: number) => {
-    // A synchronous ref guard: two clicks in the same tick must not both reach ADB.
-    if (sessionMode !== "recording" || busy || recordingRef.current || !selectedId) {
-      dropAction("клик");
-      return;
-    }
+  const startRecordingAction = (x: number, y: number) => {
+    if (sessionMode !== "recording" || busy || recordingRef.current || !selectedId) return;
     const scenarioId = selectedId;
-    const generation = ++actionGeneration.current;
-    setReplayCompletedIds(null);
-    recordingRef.current = true;
-    setBusy(true);
-    setError("");
     try {
-      sessionTime(scenarioId);
-      console.log("[Apricot][scenario] клик по превью:", x, y);
-      const p = await recordedPreviewSize();
-      const before = await tapMeituPreview(x, y, liveCapture.sessionId.current);
-      // Record the action immediately after the successful ADB call, before
-      // any preview refresh: an unchanged screenshot is not proof that the
-      // action failed, and a later capture failure must not lose the action.
-      const action = {
-        ...createTapAction(
-          macro.steps.length + 1,
-          x,
-          y,
-          macro.steps.length ? DEFAULT_STEP_DELAY_MS : 0
-        ),
-        ...sessionTime(scenarioId),
+      const timing = sessionTime(scenarioId);
+      const size = recordedPreviewSize();
+      const captureId = liveCapture.sessionId.current;
+      const generation = ++actionGeneration.current;
+      setReplayCompletedIds(null);
+      setError("");
+      recordingRef.current = true;
+      const finish = async (
+        send: () => Promise<number | null>,
+        swipe?: { x: number; y: number; durationMs: number }
+      ) => {
+        setBusy(true);
+        try {
+          const before = await send();
+          if (
+            generation !== actionGeneration.current ||
+            captureId !== liveCapture.sessionId.current ||
+            sessionRef.current?.scenarioId !== scenarioId
+          )
+            return;
+          const index = macro.steps.length + 1;
+          const delay = macro.steps.length ? DEFAULT_STEP_DELAY_MS : 0;
+          const action = {
+            ...(swipe
+              ? createSwipeAction(index, x, y, swipe.x, swipe.y, swipe.durationMs, delay)
+              : createTapAction(index, x, y, delay)),
+            ...timing,
+          };
+          setMacro((m) => ({ ...size, steps: [...m.steps, action] }));
+          saveActionFrame(scenarioId, action.id, before, generation, action);
+        } catch (e) {
+          setError(String(e));
+        } finally {
+          recordingRef.current = false;
+          setBusy(false);
+        }
       };
-      setMacro((m) => ({
-        width: p.width,
-        height: p.height,
-        steps: [...m.steps, action],
-      }));
-      saveActionFrame(scenarioId, action.id, before, generation, action);
+      return { captureId, finish };
     } catch (e) {
-      console.error("[Apricot][scenario] клик не удался:", e);
       setError(String(e));
-    } finally {
-      recordingRef.current = false;
-      setBusy(false);
     }
   };
-  const swipe = async (x: number, y: number, x2: number, y2: number, durationMs: number) => {
-    if (sessionMode !== "recording" || busy || recordingRef.current || !selectedId) {
-      dropAction("свайп");
-      return;
-    }
-    const scenarioId = selectedId;
-    const generation = ++actionGeneration.current;
-    setReplayCompletedIds(null);
-    recordingRef.current = true;
-    setBusy(true);
-    setError("");
-    try {
-      sessionTime(scenarioId);
-      console.log("[Apricot][scenario] свайп по превью:", x, y, x2, y2, durationMs);
-      const p = await recordedPreviewSize();
-      const before = await swipeMeituPreview(
-        x,
-        y,
-        x2,
-        y2,
-        durationMs,
-        liveCapture.sessionId.current
-      );
-      const action = {
-        ...createSwipeAction(
-          macro.steps.length + 1,
-          x,
-          y,
-          x2,
-          y2,
-          durationMs,
-          macro.steps.length ? DEFAULT_STEP_DELAY_MS : 0
-        ),
-        ...sessionTime(scenarioId),
-      };
-      setMacro((m) => ({
-        width: p.width,
-        height: p.height,
-        steps: [...m.steps, action],
-      }));
-      saveActionFrame(scenarioId, action.id, before, generation, action);
-    } catch (e) {
-      console.error("[Apricot][scenario] свайп не удался:", e);
-      setError(String(e));
-    } finally {
-      recordingRef.current = false;
-      setBusy(false);
-    }
+
+  const beginGesture = (x: number, y: number) => {
+    const action = startRecordingAction(x, y);
+    if (!action) return;
+    const touch = beginMeituTouch(action.captureId, [x, y]);
+    return {
+      move: touch.move,
+      end: (x2: number, y2: number, durationMs: number, swipe: boolean) => {
+        void action.finish(
+          () => touch.end(x2, y2),
+          swipe
+            ? { x: x2, y: y2, durationMs: Math.min(5000, Math.max(50, Math.round(durationMs))) }
+            : undefined
+        );
+      },
+      cancel: () => {
+        void touch
+          .cancel()
+          .catch(() => undefined)
+          .finally(() => {
+            recordingRef.current = false;
+          });
+      },
+    };
+  };
+
+  const click = (x: number, y: number) => {
+    const action = startRecordingAction(x, y);
+    if (action) void action.finish(() => tapMeituPreview(x, y, action.captureId));
   };
   const run = async () => {
     const steps = enabledSteps(macro);
@@ -1074,10 +1051,8 @@ export const MeituMacroPanel: React.FC = () => {
                           liveCanvasRef={liveCapture.canvas}
                           disabled={busy || sessionMode !== "recording" || !liveCapture.available}
                           loading={openingMode !== null || !liveCapture.available}
-                          onPoint={(x, y) => void click(x, y)}
-                          onSwipe={(x, y, x2, y2, durationMs) =>
-                            void swipe(x, y, x2, y2, durationMs)
-                          }
+                          onPoint={click}
+                          beginGesture={beginGesture}
                         />
                         {openingMode && startupProgress && (
                           <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">

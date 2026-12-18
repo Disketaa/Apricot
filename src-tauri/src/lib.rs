@@ -40,7 +40,7 @@ pub fn run() {
             commands::meitu_live_capture::meitu_live_frame,
             commands::meitu_live_capture::stop_meitu_live_capture,
             commands::bridge::meitu_preview_tap,
-            commands::bridge::meitu_preview_swipe,
+            commands::meitu_live_capture::meitu_preview_touch,
             commands::bridge::replay_meitu_macro,
             commands::bridge::cancel_meitu_replay,
             commands::bridge::stop_meitu,

@@ -1,5 +1,5 @@
 use std::{
-    io::{BufRead, BufReader, Read},
+    io::{BufRead, BufReader, Read, Write},
     net::{Shutdown, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Stdio},
@@ -10,6 +10,7 @@ use std::{
 
 use super::{
     adb_connection::{adb_cmd, describe_result, run_command},
+    meitu_control::{TouchAction, touch_packet},
     meitu_video::{self, LatestFrame},
 };
 
@@ -24,6 +25,7 @@ pub(super) struct AndroidDisplay {
     port: Option<u16>,
     server: Option<Child>,
     socket: Option<TcpStream>,
+    control: Option<TcpStream>,
     threads: Vec<JoinHandle<()>>,
     previous_stay_awake: Option<String>,
 }
@@ -44,6 +46,7 @@ impl AndroidDisplay {
             port: None,
             server: None,
             socket: None,
+            control: None,
             threads: Vec::new(),
             previous_stay_awake: None,
         };
@@ -88,7 +91,9 @@ impl AndroidDisplay {
                 "tunnel_forward=true",
                 "new_display=374x806/160",
                 "audio=false",
-                "control=false",
+                "control=true",
+                "clipboard_autosync=false",
+                "power_on=false",
                 "video_codec=h264",
                 "send_device_meta=false",
                 "send_dummy_byte=true",
@@ -137,6 +142,18 @@ impl AndroidDisplay {
             thread::sleep(Duration::from_millis(50));
         };
         display.socket = Some(socket.try_clone().map_err(|error| error.to_string())?);
+        // The dummy byte is sent only on the first socket. The server accepts
+        // control next, then starts the virtual display and video encoder.
+        let control =
+            TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(2))
+                .map_err(|error| format!("Connecting to scrcpy control: {error}"))?;
+        control
+            .set_nodelay(true)
+            .map_err(|error| error.to_string())?;
+        control
+            .set_write_timeout(Some(Duration::from_millis(250)))
+            .map_err(|error| error.to_string())?;
+        display.control = Some(control);
         display.id = receive
             .recv_timeout(Duration::from_secs(5))
             .map_err(|error| format!("scrcpy virtual display ID: {error}"))?;
@@ -146,6 +163,17 @@ impl AndroidDisplay {
             .push(thread::spawn(move || meitu_video::receive(socket, latest)));
         display.keep_awake()?;
         Ok(display)
+    }
+
+    pub fn touch(&self, action: TouchAction, point: (i32, i32)) -> Result<(), String> {
+        let mut socket = self.control.as_ref().ok_or("scrcpy control unavailable")?;
+        socket
+            .write_all(&touch_packet(action, point))
+            .map_err(|error| {
+                // A partial packet cannot be retried on this stream.
+                let _ = socket.shutdown(Shutdown::Both);
+                format!("scrcpy control: {error}")
+            })
     }
 
     fn keep_awake(&mut self) -> Result<(), String> {
@@ -185,6 +213,9 @@ impl AndroidDisplay {
 
 impl Drop for AndroidDisplay {
     fn drop(&mut self) {
+        if let Some(socket) = self.control.take() {
+            let _ = socket.shutdown(Shutdown::Both);
+        }
         if let Some(socket) = self.socket.take() {
             let _ = socket.shutdown(Shutdown::Both);
         }

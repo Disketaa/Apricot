@@ -1096,7 +1096,7 @@ fn dismiss_unsaved_dialog_if_present(adb: &Path) -> bool {
     false
 }
 
-fn rel_pt(frame: [i32; 4], rx: f32, ry: f32) -> (i32, i32) {
+pub(super) fn rel_pt(frame: [i32; 4], rx: f32, ry: f32) -> (i32, i32) {
     let w = (frame[2] - frame[0]) as f32;
     let h = (frame[3] - frame[1]) as f32;
     (
@@ -1936,44 +1936,6 @@ pub async fn meitu_preview_tap(
         let (abs_x, abs_y) = adb_tap_rel(&adb, frame, x, y)?;
         diag(&format!(
             "preview tap: frame={frame:?} rel=({x:.3}, {y:.3}) abs=({abs_x}, {abs_y})"
-        ));
-        Ok(before)
-    })
-    .await
-    .map_err(|e| e.to_string());
-    result?
-}
-
-#[tauri::command]
-pub async fn meitu_preview_swipe(
-    x: f32,
-    y: f32,
-    x2: f32,
-    y2: f32,
-    duration_ms: u64,
-    capture_session_id: Option<String>,
-) -> Result<Option<u64>, String> {
-    let result = tauri::async_runtime::spawn_blocking(move || {
-        let _operation = MEITU_OPERATION.try_lock().map_err(|_| "Meitu operation already in progress")?;
-        let valid_coord = |value: f32| value.is_finite() && (0.0..=1.0).contains(&value);
-        if !valid_coord(x)
-            || !valid_coord(y)
-            || !valid_coord(x2)
-            || !valid_coord(y2)
-            || !(50..=5000).contains(&duration_ms)
-        {
-            return Err("Некорректные координаты".into());
-        }
-        let adb = adb_path()?;
-        let frame = get_macro_input_frame(&adb)?;
-        verify_macro_capture(capture_session_id.as_deref(), frame)?;
-        let before = capture_session_id.as_deref().and_then(crate::commands::meitu_live_capture::macro_capture_sequence);
-        adb_swipe_rel(&adb, frame, x, y, x2, y2, duration_ms)?;
-        diag(&format!(
-            "preview swipe: frame={frame:?} rel=({x:.3}, {y:.3})->({x2:.3}, {y2:.3}) abs={:?}->{:?} duration_ms={}",
-            rel_pt(frame, x, y),
-            rel_pt(frame, x2, y2),
-            duration_ms
         ));
         Ok(before)
     })

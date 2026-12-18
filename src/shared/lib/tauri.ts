@@ -142,22 +142,12 @@ export const getMeituLiveFrame = (id: string) => invoke<ArrayBuffer>("meitu_live
 export const refreshMeituCaptureGeometry = (id: string) =>
   invoke<void>("refresh_meitu_capture_geometry", { id });
 export const stopMeituLiveCapture = (id: string) => invoke<void>("stop_meitu_live_capture", { id });
-export const swipeMeituPreview = (
+export const sendMeituPreviewTouch = (
+  id: string,
+  action: "down" | "move" | "up" | "cancel",
   x: number,
-  y: number,
-  x2: number,
-  y2: number,
-  durationMs: number,
-  captureSessionId: string
-) =>
-  loggedInvoke<number | null>("meitu_preview_swipe", {
-    x,
-    y,
-    x2,
-    y2,
-    durationMs,
-    captureSessionId,
-  });
+  y: number
+) => invoke<number | null>("meitu_preview_touch", { id, action, x, y });
 interface ReplayStepProgress {
   index: number;
   completed: boolean;
