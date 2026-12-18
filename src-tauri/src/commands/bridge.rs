@@ -1100,7 +1100,7 @@ fn rel_pt(frame: [i32; 4], rx: f32, ry: f32) -> (i32, i32) {
 }
 
 fn adb_tap_xy(adb: &Path, x: i32, y: i32) -> Result<(), String> {
-    adb_swipe_xy(adb, x, y, x, y, 100)
+    adb_pointer_gesture(adb, PointerGesture::Tap([x, y]))
 }
 fn adb_tap_rel(adb: &Path, frame: [i32; 4], rx: f32, ry: f32) -> Result<(i32, i32), String> {
     let (x, y) = rel_pt(frame, rx, ry);
@@ -1108,8 +1108,85 @@ fn adb_tap_rel(adb: &Path, frame: [i32; 4], rx: f32, ry: f32) -> Result<(i32, i3
     Ok((x, y))
 }
 
-fn adb_macro_tap_rel(adb: &Path, frame: [i32; 4], rx: f32, ry: f32) -> Result<(i32, i32), String> {
-    adb_tap_rel(adb, frame, rx, ry)
+fn run_meitu_input(
+    adb: &Path,
+    display: u32,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<(), String> {
+    let mut command = adb_cmd(adb);
+    command
+        .args(["shell", "input", "-d", &display.to_string()])
+        .args(args);
+    let result = run_command(&mut command, timeout);
+    let message = format!(
+        "display={display} input {args:?}: exit_code={:?} stdout={:?} stderr={:?} timed_out={}",
+        result.exit_code, result.stdout.trim(), result.stderr.trim(), result.timed_out
+    );
+    diag(&message);
+    if result.success {
+        Ok(())
+    } else {
+        Err(message)
+    }
+}
+
+enum PointerGesture {
+    Tap([i32; 2]),
+    Swipe {
+        from: [i32; 2],
+        to: [i32; 2],
+        duration_ms: u64,
+    },
+}
+
+impl PointerGesture {
+    fn input_args(&self) -> Result<Vec<String>, String> {
+        use super::meitu_video::{HEIGHT, WIDTH};
+        let valid = |[x, y]: [i32; 2]| {
+            (0..WIDTH as i32).contains(&x) && (0..HEIGHT as i32).contains(&y)
+        };
+        match *self {
+            Self::Tap([x, y]) if valid([x, y]) => {
+                Ok(vec!["tap".into(), x.to_string(), y.to_string()])
+            }
+            Self::Swipe {
+                from,
+                to,
+                duration_ms,
+            } if valid(from) && valid(to) => Ok(vec![
+                "swipe".into(),
+                from[0].to_string(),
+                from[1].to_string(),
+                to[0].to_string(),
+                to[1].to_string(),
+                duration_ms.to_string(),
+            ]),
+            _ => Err("gesture coordinates outside display".into()),
+        }
+    }
+}
+
+fn adb_pointer_gesture(adb: &Path, gesture: PointerGesture) -> Result<(), String> {
+    let id = display_id()?;
+    let args = gesture
+        .input_args()
+        .map_err(|error| format!("display={id}: {error}"))?;
+    let duration_ms = match gesture {
+        PointerGesture::Tap(_) => 0,
+        PointerGesture::Swipe { duration_ms, .. } => duration_ms,
+    };
+
+    // WSA can doze even while the scrcpy display is on. Android discards pointer
+    // events in this state, so wake it before sending the gesture.
+    run_meitu_input(
+        adb,
+        0,
+        &["keyevent", "KEYCODE_WAKEUP"],
+        Duration::from_secs(3),
+    )?;
+    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    run_meitu_input(adb, id, &args, Duration::from_millis(duration_ms + 3000))
 }
 
 fn adb_swipe_xy(
@@ -1120,31 +1197,14 @@ fn adb_swipe_xy(
     y2: i32,
     duration_ms: u64,
 ) -> Result<(), String> {
-    let id = display_id()?;
-    if [x1, x2].iter().any(|x| !(0..374).contains(x))
-        || [y1, y2].iter().any(|y| !(0..806).contains(y))
-    {
-        return Err(format!("display={id}: gesture coordinates outside display"));
-    }
-    let mut command = adb_cmd(adb);
-    command.args([
-        "shell",
-        "input",
-        "-d",
-        &id.to_string(),
-        "swipe",
-        &x1.to_string(),
-        &y1.to_string(),
-        &x2.to_string(),
-        &y2.to_string(),
-        &duration_ms.to_string(),
-    ]);
-    let result = run_command(&mut command, Duration::from_millis(duration_ms + 3000));
-    if result.success {
-        Ok(())
-    } else {
-        Err(format!("display={id} input: {}", describe_result(&result)))
-    }
+    adb_pointer_gesture(
+        adb,
+        PointerGesture::Swipe {
+            from: [x1, y1],
+            to: [x2, y2],
+            duration_ms,
+        },
+    )
 }
 fn adb_swipe_rel(
     adb: &Path,
@@ -1196,18 +1256,11 @@ fn apply_auto_values(
         rel_pt(frame, 0.4734, tab_y),
         slider_pt(frame, values.filter),
     ];
-    let script = pts
-        .iter()
-        .map(|(x, y)| format!("input tap {x} {y}"))
-        .collect::<Vec<_>>()
-        .join(" && sleep 0.14 && ");
-
-    let status = adb_cmd(adb)
-        .args(["shell", &script])
-        .status()
-        .map_err(|e| format!("ADB batch tap: {e}"))?;
-    if !status.success() {
-        return Err("ADB batch tap failed".into());
+    for (index, (x, y)) in pts.into_iter().enumerate() {
+        if index != 0 {
+            std::thread::sleep(Duration::from_millis(140));
+        }
+        adb_tap_xy(adb, x, y)?;
     }
 
     logs.push(format!(
@@ -1855,7 +1908,7 @@ pub async fn meitu_preview_tap(
         let before = capture_session_id
             .as_deref()
             .and_then(crate::commands::meitu_live_capture::macro_capture_sequence);
-        let (abs_x, abs_y) = adb_macro_tap_rel(&adb, frame, x, y)?;
+        let (abs_x, abs_y) = adb_tap_rel(&adb, frame, x, y)?;
         diag(&format!(
             "preview tap: frame={frame:?} rel=({x:.3}, {y:.3}) abs=({abs_x}, {abs_y})"
         ));
@@ -1895,7 +1948,7 @@ pub async fn meitu_preview_swipe(
             "preview swipe: frame={frame:?} rel=({x:.3}, {y:.3})->({x2:.3}, {y2:.3}) abs={:?}->{:?} duration_ms={}",
             rel_pt(frame, x, y),
             rel_pt(frame, x2, y2),
-            duration_ms.min(500)
+            duration_ms
         ));
         Ok(before)
     })
@@ -2065,7 +2118,7 @@ pub async fn replay_meitu_macro(
             eprintln!("[macro] step={}/{} type={}", index + 1, count, step.step_type.as_deref().unwrap_or("tap"));
             match step.step_type.as_deref() {
                 None | Some("tap") => {
-                    let (abs_x, abs_y) = adb_macro_tap_rel(&adb, frame, step.x, step.y)?;
+                    let (abs_x, abs_y) = adb_tap_rel(&adb, frame, step.x, step.y)?;
                     diag(&format!(
                         "replay tap: frame={frame:?} rel=({:.3}, {:.3}) abs=({abs_x}, {abs_y})",
                         step.x, step.y
@@ -2113,6 +2166,39 @@ mod meitu_window_tests {
     const ACTIVITY: &str = "com.mt.mtxx.mtxx/com.meitu.mtxx.img.IMGMainActivity";
 
     use super::*;
+
+    #[test]
+    fn pointer_input_keeps_tap_and_swipe_distinct() {
+        assert_eq!(
+            PointerGesture::Tap([345, 736]).input_args().unwrap(),
+            ["tap", "345", "736"]
+        );
+        assert_eq!(
+            PointerGesture::Swipe {
+                from: [345, 736],
+                to: [345, 736],
+                duration_ms: 100,
+            }
+            .input_args()
+            .unwrap(),
+            ["swipe", "345", "736", "345", "736", "100"]
+        );
+    }
+
+    #[test]
+    fn pointer_input_rejects_points_outside_the_display() {
+        assert!(PointerGesture::Tap([373, 805]).input_args().is_ok());
+        assert!(PointerGesture::Tap([374, 805]).input_args().is_err());
+        assert!(
+            PointerGesture::Swipe {
+                from: [0, 0],
+                to: [0, 806],
+                duration_ms: 100,
+            }
+            .input_args()
+            .is_err()
+        );
+    }
 
     #[test]
     fn project_save_uses_visible_top_button_without_other_toolbar_labels() {
