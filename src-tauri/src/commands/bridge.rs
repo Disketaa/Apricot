@@ -577,8 +577,7 @@ fn inspect_calibration_window(
     let display_windows = windows_on_display(&result.stdout, display_id()?);
     let editor = largest_editor_window(&display_windows);
     let editor_window = editor.and_then(|(selected, _)| {
-        result
-            .stdout
+        display_windows
             .split("Window #")
             .find_map(|section| match classify_meitu_window(section) {
                 Some(MeituWindow::Editor { frame }) if frame == selected => {
@@ -589,12 +588,11 @@ fn inspect_calibration_window(
             })
     });
     let editor_root_task = editor.and_then(|(selected, _)| {
-        result
-            .stdout
+        display_windows
             .split("Window #")
             .find_map(|section| match classify_meitu_window(section) {
                 Some(MeituWindow::Editor { frame }) if frame == selected => {
-                    root_task_from_section(section.lines().next()?)
+                    root_task_from_section(section)
                 }
                 _ => None,
             })
@@ -635,11 +633,9 @@ fn force_editor_fullscreen(adb: &Path, root_task: u32) {
     ]);
     let result = run_command(&mut cmd, std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
     diag(&format!(
-        "freeform window {}x{}: am task resize {root_task} -> {}, {}",
-        374,
-        806,
-        if result.success { "ok" } else { "failed" },
-        describe_result(&result)
+        "freeform window: display={} task={root_task} -> resize 374x806, {}",
+        display_id().unwrap_or_default(),
+        if result.success { "ok" } else { "failed" }
     ));
 }
 
@@ -1004,15 +1000,19 @@ fn classify_meitu_window(section: &str) -> Option<MeituWindow> {
     }
 }
 
-// `mDisplayId=8 rootTaskId=392 ...` from the first line of a Window section.
-fn root_task_from_section(line: &str) -> Option<u32> {
-    line.split("rootTaskId=")
-        .nth(1)?
-        .chars()
-        .take_while(|c| c.is_ascii_digit())
-        .collect::<String>()
-        .parse()
-        .ok()
+// `rootTaskId` from a `Window #` section of `dumpsys window windows`; the
+// header line carries `mDisplayId=8 rootTaskId=392 ...`.
+fn root_task_from_section(section: &str) -> Option<u32> {
+    section
+        .lines()
+        .find_map(|line| line.split("rootTaskId=").nth(1))
+        .and_then(|tail| {
+            tail.chars()
+                .take_while(|c| c.is_ascii_digit())
+                .collect::<String>()
+                .parse()
+                .ok()
+        })
 }
 
 fn largest_editor_window(dump: &str) -> Option<([i32; 4], i64)> {
@@ -1478,10 +1478,19 @@ pub async fn open_photo_in_meitu(
                                 }
                                 // The editor runs in WSA freeform windowing with
                                 // default bounds; force fullscreen once per task.
-                                if let Some(task) = state.editor_root_task
-                                    && resized_tasks.insert(task)
-                                {
-                                    force_editor_fullscreen(&adb, task);
+                                match state.editor_root_task {
+                                    Some(task) if resized_tasks.insert(task) => {
+                                        force_editor_fullscreen(&adb, task);
+                                    }
+                                    Some(_) => {}
+                                    None => {
+                                        let message =
+                                            "у окна редактора Meitu нет rootTaskId: resize в fullscreen невозможен".to_string();
+                                        if last_mismatch.as_deref() != Some(message.as_str()) {
+                                            diag(&message);
+                                            last_mismatch = Some(message);
+                                        }
+                                    }
                                 }
                                 previous = None;
                             }
@@ -2199,6 +2208,29 @@ mod meitu_window_tests {
             Some(392)
         );
         assert_eq!(root_task_from_section("no task here"), None);
+    }
+
+    #[test]
+    fn root_task_is_parsed_from_real_dumpsys_section() {
+        let section = "  Window #0 Window{be5a385 u0 com.mt.mtxx.mtxx/com.meitu.mtxx.img.IMGMainActivity}:\n\
+            mDisplayId=8 rootTaskId=392 mSession=Session{53f7e56 22981:u0a10084} mClient=android.os.BinderProxy@c4940fc\n\
+            mOwnerUid=10084 showForAllUsers=false package=com.mt.mtxx.mtxx appop=NONE\n\
+            mAttrs={(0,0)(fillxfill) sim={adjust=nothing} layoutInDisplayCutoutMode=shortEdges ty=BASE_APPLICATION wanim=0x10302fd\n\
+            mViewVisibility=0x0 mHaveFrame=true mObscured=false\n\
+            mFullConfiguration={1.0 [ru_RU] winConfig={ mBounds=Rect(117, 253 - 337, 552) mWindowingMode=freeform mDisplayWindowingMode=freeform}}\n\
+            mHasSurface=true isReadyForDisplay()=true mWindowRemovalAllowed=false\n\
+            Frames: parent=[117,253][337,552] display=[117,253][337,552] frame=[117,253][337,552] last=[117,253][337,552]\n";
+        assert!(matches!(
+            classify_meitu_window(section),
+            Some(MeituWindow::Editor {
+                frame: [117, 253, 337, 552]
+            })
+        ));
+        assert_eq!(root_task_from_section(section), Some(392));
+        assert_eq!(
+            root_task_from_section("  Window #0 Window{be5a385 u0 other}:\n    mDisplayId=8"),
+            None
+        );
     }
 
     #[test]
