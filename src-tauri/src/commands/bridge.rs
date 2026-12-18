@@ -556,6 +556,7 @@ struct CalibrationWindowState {
     editor_frame: Option<[i32; 4]>,
     editor_surface: bool,
     editor_window: Option<String>,
+    editor_root_task: Option<u32>,
     unknown_dialog: Option<String>,
 }
 
@@ -587,6 +588,17 @@ fn inspect_calibration_window(
                 _ => None,
             })
     });
+    let editor_root_task = editor.and_then(|(selected, _)| {
+        result
+            .stdout
+            .split("Window #")
+            .find_map(|section| match classify_meitu_window(section) {
+                Some(MeituWindow::Editor { frame }) if frame == selected => {
+                    root_task_from_section(section.lines().next()?)
+                }
+                _ => None,
+            })
+    });
     let mut unknown_dialog: Option<String> = None;
     for section in display_windows.split("Window #") {
         if let Some(MeituWindow::Dialog { title, .. }) = classify_meitu_window(section) {
@@ -598,8 +610,37 @@ fn inspect_calibration_window(
         editor_frame: editor.map(|(frame, _)| frame),
         editor_surface: editor.is_some(),
         editor_window,
+        editor_root_task,
         unknown_dialog,
     })
+}
+
+// The scrcpy virtual display on WSA defaults to freeform windowing, so a
+// plainly launched activity gets the default freeform bounds (~220x299)
+// instead of covering the 374x806 display. `am task resize` forces the task
+// bounds to the full display; verified to be permitted to the shell user on
+// this build (unlike `am start --windowingMode 1`, which is denied).
+fn force_editor_fullscreen(adb: &Path, root_task: u32) {
+    let mut cmd = adb_cmd(adb);
+    cmd.args([
+        "shell",
+        "am",
+        "task",
+        "resize",
+        &root_task.to_string(),
+        "0",
+        "0",
+        "374",
+        "806",
+    ]);
+    let result = run_command(&mut cmd, std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
+    diag(&format!(
+        "freeform window {}x{}: am task resize {root_task} -> {}, {}",
+        374,
+        806,
+        if result.success { "ok" } else { "failed" },
+        describe_result(&result)
+    ));
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -963,6 +1004,17 @@ fn classify_meitu_window(section: &str) -> Option<MeituWindow> {
     }
 }
 
+// `mDisplayId=8 rootTaskId=392 ...` from the first line of a Window section.
+fn root_task_from_section(line: &str) -> Option<u32> {
+    line.split("rootTaskId=")
+        .nth(1)?
+        .chars()
+        .take_while(|c| c.is_ascii_digit())
+        .collect::<String>()
+        .parse()
+        .ok()
+}
+
 fn largest_editor_window(dump: &str) -> Option<([i32; 4], i64)> {
     let mut main: Option<([i32; 4], i64)> = None;
     for section in dump.split("Window #") {
@@ -1309,6 +1361,9 @@ pub async fn open_photo_in_meitu(
             let mut last_back: Option<std::time::Instant> = None;
             let mut stable_frame = None;
             let mut last_actual: Option<(i32, i32)> = None;
+            let mut last_mismatch: Option<String> = None;
+            let mut resized_tasks: std::collections::HashSet<u32> =
+                std::collections::HashSet::new();
             while std::time::Instant::now() < deadline {
                 std::thread::sleep(std::time::Duration::from_millis(250));
                 let remaining = deadline.saturating_duration_since(std::time::Instant::now());
@@ -1407,16 +1462,27 @@ pub async fn open_photo_in_meitu(
                             }
                             Some(f) => {
                                 last_actual = Some((f[2] - f[0], f[3] - f[1]));
-                                diag(&format!(
-                                    "ОШИБКА: размер Android-области Meitu: ожидался {}x{}, фактический {}x{}, surface={}, frame={f:?}",
+                                let message = format!(
+                                    "размер Android-области Meitu: ожидался {}x{}, фактический {}x{}, surface={}, frame={f:?}",
                                     374,
                                     805,
                                     f[2] - f[0],
                                     f[3] - f[1],
                                     state.editor_surface
-                                ));
-
-
+                                );
+                                // Identical diagnostics repeat every 250 ms while
+                                // waiting; log each distinct state once.
+                                if last_mismatch.as_deref() != Some(message.as_str()) {
+                                    diag(&format!("ОЖИДАНИЕ: {message}"));
+                                    last_mismatch = Some(message);
+                                }
+                                // The editor runs in WSA freeform windowing with
+                                // default bounds; force fullscreen once per task.
+                                if let Some(task) = state.editor_root_task
+                                    && resized_tasks.insert(task)
+                                {
+                                    force_editor_fullscreen(&adb, task);
+                                }
                                 previous = None;
                             }
                             None => {
@@ -1426,7 +1492,11 @@ pub async fn open_photo_in_meitu(
                         }
                     }
                     Err(e) => {
-                        diag(&format!("граница окна Meitu недоступна: {e}"));
+                        let message = format!("граница окна Meitu недоступна: {e}");
+                        if last_mismatch.as_deref() != Some(message.as_str()) {
+                            diag(&message);
+                            last_mismatch = Some(message);
+                        }
                         previous = None;
                     }
                 }
@@ -2118,6 +2188,17 @@ mod meitu_window_tests {
 
     fn editor_window(index: u8, ty: &str, visibility: &str, surface: &str, frame: &str) -> String {
         window(index, ACTIVITY, ty, visibility, surface, frame)
+    }
+
+    #[test]
+    fn root_task_is_parsed_from_window_header() {
+        assert_eq!(
+            root_task_from_section(
+                "mDisplayId=8 rootTaskId=392 mSession=Session{53f7e56 22981:u0a10084}"
+            ),
+            Some(392)
+        );
+        assert_eq!(root_task_from_section("no task here"), None);
     }
 
     #[test]
