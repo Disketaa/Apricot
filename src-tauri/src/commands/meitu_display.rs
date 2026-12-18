@@ -14,6 +14,7 @@ use super::{
 };
 
 pub(super) const HIERARCHY_CLASS: &str = "ApricotHierarchy";
+const STAY_AWAKE_SETTING: &str = "stay_on_while_plugged_in";
 
 pub(super) struct AndroidDisplay {
     pub id: u32,
@@ -24,6 +25,7 @@ pub(super) struct AndroidDisplay {
     server: Option<Child>,
     socket: Option<TcpStream>,
     threads: Vec<JoinHandle<()>>,
+    previous_stay_awake: Option<String>,
 }
 
 impl AndroidDisplay {
@@ -43,6 +45,7 @@ impl AndroidDisplay {
             server: None,
             socket: None,
             threads: Vec::new(),
+            previous_stay_awake: None,
         };
         let resource = std::env::temp_dir().join(format!("apricot-scrcpy-{scid}.jar"));
         std::fs::write(
@@ -141,7 +144,27 @@ impl AndroidDisplay {
         display
             .threads
             .push(thread::spawn(move || meitu_video::receive(socket, latest)));
+        display.keep_awake()?;
         Ok(display)
+    }
+
+    fn keep_awake(&mut self) -> Result<(), String> {
+        let previous = self.command(&["shell", "settings", "get", "global", STAY_AWAKE_SETTING])?;
+        let previous = previous.trim();
+        if previous != "null" && previous.parse::<u32>().is_err() {
+            return Err(format!("Unexpected WSA stay-awake setting: {previous:?}"));
+        }
+        self.previous_stay_awake = Some(previous.to_owned());
+        let wake = Instant::now();
+        // WSA presents AC power to Android. The power service wakes Android
+        // and keeps it interactive for the lifetime of the virtual display.
+        self.command(&["shell", "svc", "power", "stayon", "true"])?;
+        eprintln!(
+            "[macro.perf] display={} session_wake_ms={}",
+            self.id,
+            wake.elapsed().as_millis()
+        );
+        Ok(())
     }
 
     pub fn hierarchy_path(&self) -> String {
@@ -175,6 +198,17 @@ impl Drop for AndroidDisplay {
         let _ = self.command(&["shell", "rm", "-f", &self.remote, &self.hierarchy_path()]);
         for worker in self.threads.drain(..) {
             let _ = worker.join();
+        }
+        if let Some(previous) = self.previous_stay_awake.take() {
+            let mut args = vec!["shell", "settings"];
+            if previous == "null" {
+                args.extend(["delete", "global", STAY_AWAKE_SETTING]);
+            } else {
+                args.extend(["put", "global", STAY_AWAKE_SETTING, &previous]);
+            }
+            if let Err(error) = self.command(&args) {
+                eprintln!("[android] display={} restoring stay-awake setting: {error}", self.id);
+            }
         }
     }
 }

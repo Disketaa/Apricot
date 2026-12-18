@@ -1177,14 +1177,6 @@ fn adb_pointer_gesture(adb: &Path, gesture: PointerGesture) -> Result<(), String
         PointerGesture::Swipe { duration_ms, .. } => duration_ms,
     };
 
-    // WSA can doze even while the scrcpy display is on. Android discards pointer
-    // events in this state, so wake it before sending the gesture.
-    run_meitu_input(
-        adb,
-        0,
-        &["keyevent", "KEYCODE_WAKEUP"],
-        Duration::from_secs(3),
-    )?;
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
     run_meitu_input(adb, id, &args, Duration::from_millis(duration_ms + 3000))
 }
@@ -2079,7 +2071,11 @@ pub async fn replay_meitu_macro(
         let count = steps.len();
         let budget = steps.iter().map(MeituMacroStep::planned_ms).sum();
         let mut completed = 0;
+        // The editor is calibrated on a fixed virtual display. Check its
+        // geometry once for this replay, which holds MEITU_OPERATION throughout.
+        let mut replay_frame = None;
         for (index, step) in steps.into_iter().enumerate() {
+            let step_started = Instant::now();
             if !step.x.is_finite()
                 || !step.y.is_finite()
                 || !(0.0..=1.0).contains(&step.x)
@@ -2107,22 +2103,34 @@ pub async fn replay_meitu_macro(
                 }
                 std::thread::sleep(remaining.min(Duration::from_millis(250)));
             }
-            let frame = get_macro_input_frame(&adb)?;
-            if frame[2] - frame[0] != width || frame[3] - frame[1] != height {
-                return Err("Размер окна Meitu изменился: повторите настройку макроса".into());
-            }
+            let delay_ms = started.elapsed().as_millis();
+            let geometry_started = Instant::now();
+            let frame = match replay_frame {
+                Some(frame) => frame,
+                None => {
+                    let frame = get_macro_input_frame(&adb)?;
+                    if frame[2] - frame[0] != width || frame[3] - frame[1] != height {
+                        return Err("Размер окна Meitu изменился: повторите настройку макроса".into());
+                    }
+                    replay_frame = Some(frame);
+                    frame
+                }
+            };
             verify_macro_capture(capture_session_id.as_deref(), frame)?;
+            let geometry_ms = geometry_started.elapsed().as_millis();
             if replay.cancelled() {
                 return Ok(());
             }
             eprintln!("[macro] step={}/{} type={}", index + 1, count, step.step_type.as_deref().unwrap_or("tap"));
-            match step.step_type.as_deref() {
+            let input_started = Instant::now();
+            let input_result = match step.step_type.as_deref() {
                 None | Some("tap") => {
-                    let (abs_x, abs_y) = adb_tap_rel(&adb, frame, step.x, step.y)?;
-                    diag(&format!(
-                        "replay tap: frame={frame:?} rel=({:.3}, {:.3}) abs=({abs_x}, {abs_y})",
-                        step.x, step.y
-                    ));
+                    adb_tap_rel(&adb, frame, step.x, step.y).map(|(abs_x, abs_y)| {
+                        diag(&format!(
+                            "replay tap: frame={frame:?} rel=({:.3}, {:.3}) abs=({abs_x}, {abs_y})",
+                            step.x, step.y
+                        ));
+                    })
                 }
                 Some("swipe") => {
                     let valid_coord =
@@ -2134,18 +2142,25 @@ pub async fn replay_meitu_macro(
                     if !valid_coord(x2) || !valid_coord(y2) || !(50..=5000).contains(&duration_ms) {
                         return Err("Некорректный шаг макроса".into());
                     }
-                    adb_swipe_rel(&adb, frame, step.x, step.y, x2, y2, duration_ms)?;
-                    diag(&format!(
-                        "replay swipe: frame={frame:?} rel=({:.3}, {:.3})->({x2:.3}, {y2:.3}) abs={:?}->{:?} duration_ms={}",
-                        step.x,
-                        step.y,
-                        rel_pt(frame, step.x, step.y),
-                        rel_pt(frame, x2, y2),
-                        duration_ms.min(500)
-                    ));
+                    adb_swipe_rel(&adb, frame, step.x, step.y, x2, y2, duration_ms).map(|()| {
+                        diag(&format!(
+                            "replay swipe: frame={frame:?} rel=({:.3}, {:.3})->({x2:.3}, {y2:.3}) abs={:?}->{:?} duration_ms={duration_ms}",
+                            step.x,
+                            step.y,
+                            rel_pt(frame, step.x, step.y),
+                            rel_pt(frame, x2, y2),
+                        ));
+                    })
                 }
                 Some(_) => return Err("Некорректный тип шага макроса".into()),
-            }
+            };
+            let input_ms = input_started.elapsed().as_millis();
+            eprintln!(
+                "[macro.perf] step={} geometry_ms={geometry_ms} wake_ms=0 input_ms={input_ms} frame_wait_ms=0 delay_ms={delay_ms} total_ms={}",
+                index + 1,
+                step_started.elapsed().as_millis()
+            );
+            input_result?;
             if project_progress.is_none() {
                 let _ = step_progress.send(ReplayStepProgress { index, completed: true });
             }
