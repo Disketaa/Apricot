@@ -13,6 +13,7 @@ import { create } from "zustand";
 export interface BatchProgress {
   current: number;
   total: number;
+  estimatedEndAt?: number;
 }
 
 interface EditorState {

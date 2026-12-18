@@ -65,12 +65,15 @@ export const Viewport: React.FC = () => {
     if (!isActivePhotoProcessing) return;
     if (progress) {
       setSmoothPercent((prev) => Math.max(prev, progress.percent));
-      if (progress.determinate || (!etaInitializedRef.current && progress.etaSeconds > 0)) {
+      if (
+        !isProjectRun &&
+        (progress.determinate || (!etaInitializedRef.current && progress.etaSeconds > 0))
+      ) {
         etaInitializedRef.current = true;
         setEtaLeft(progress.etaSeconds);
       }
     }
-  }, [isActivePhotoProcessing, processingPhotoId, progress]);
+  }, [isActivePhotoProcessing, isProjectRun, processingPhotoId, progress]);
 
   useEffect(() => {
     if (!isActivePhotoProcessing) return;
@@ -84,14 +87,20 @@ export const Viewport: React.FC = () => {
         return prev;
       });
     }, 250);
-    const tickEta = setInterval(() => {
-      setEtaLeft((prev) => (prev > 0 ? prev - 1 : 0));
-    }, 1000);
+    const updateEta = () => {
+      if (isProjectRun && batchProgress?.estimatedEndAt !== undefined) {
+        setEtaLeft(Math.max(0, Math.ceil((batchProgress.estimatedEndAt - Date.now()) / 1000)));
+      } else {
+        setEtaLeft((prev) => (prev > 0 ? prev - 1 : 0));
+      }
+    };
+    if (isProjectRun) updateEta();
+    const tickEta = setInterval(updateEta, 1000);
     return () => {
       clearInterval(tickPercent);
       clearInterval(tickEta);
     };
-  }, [isActivePhotoProcessing, isProjectRun, processingPhotoId]);
+  }, [batchProgress?.estimatedEndAt, isActivePhotoProcessing, isProjectRun, processingPhotoId]);
 
   const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
     if (!activePhoto || isActivePhotoLocked) return;
@@ -198,7 +207,11 @@ export const Viewport: React.FC = () => {
 
   const percent = Math.round(smoothPercent);
   const etaText =
-    etaLeft > 0 ? `Осталось: ${etaLeft} сек` : percent >= 90 ? "почти готово" : "в процессе...";
+    etaLeft > 0
+      ? `Осталось: ${etaLeft} сек`
+      : percent >= 90 && (!batchProgress || batchProgress.current === batchProgress.total)
+        ? "почти готово"
+        : "в процессе...";
 
   return (
     <main

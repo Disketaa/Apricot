@@ -77,11 +77,20 @@ mod win32_window {
     }
 
     const SW_MAXIMIZE: i32 = 3;
+    const SW_SHOWNOACTIVATE: i32 = 4;
     const HWND_TOPMOST: Hwnd = -1isize as Hwnd;
     const HWND_NOTOPMOST: Hwnd = -2isize as Hwnd;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
+    const SWP_FRAMECHANGED: u32 = 0x0020;
+    const GWL_STYLE: i32 = -16;
+    const GWL_EXSTYLE: i32 = -20;
+    const WS_THICKFRAME: isize = 0x0004_0000;
+    const WS_MAXIMIZEBOX: isize = 0x0001_0000;
+    const WS_MINIMIZEBOX: isize = 0x0002_0000;
+    const SWP_NOZORDER: u32 = 0x0004;
+    static GUARD_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     const SM_CXSCREEN: i32 = 0;
     const SM_CYSCREEN: i32 = 1;
 
@@ -93,6 +102,7 @@ mod win32_window {
         ) -> Bool;
         fn IsWindowVisible(hWnd: Hwnd) -> Bool;
         fn IsZoomed(hWnd: Hwnd) -> Bool;
+        fn IsIconic(hWnd: Hwnd) -> Bool;
         fn ShowWindowAsync(hWnd: Hwnd, nCmdShow: i32) -> Bool;
         fn SetWindowPos(
             hWnd: Hwnd,
@@ -105,6 +115,9 @@ mod win32_window {
         ) -> Bool;
         fn GetWindowTextW(hWnd: Hwnd, lpString: *mut u16, nMaxCount: i32) -> i32;
         fn GetWindowRect(hWnd: Hwnd, lpRect: *mut Rect) -> Bool;
+        fn GetWindowLongPtrW(hWnd: Hwnd, index: i32) -> isize;
+        fn SetWindowLongPtrW(hWnd: Hwnd, index: i32, value: isize) -> isize;
+        fn AdjustWindowRectEx(rect: *mut Rect, style: u32, menu: Bool, ex_style: u32) -> Bool;
         fn GetSystemMetrics(nIndex: i32) -> i32;
         fn SetForegroundWindow(hWnd: Hwnd) -> Bool;
     }
@@ -138,6 +151,71 @@ mod win32_window {
         }
     }
 
+    unsafe fn lock_editor_size(hwnd: Hwnd) -> Option<(i32, i32)> {
+        unsafe {
+            let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+            if style == 0 {
+                return None;
+            }
+            let locked = style & !(WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX);
+            let mut bounds = Rect {
+                left: 0,
+                top: 0,
+                right: MEITU_EDITOR_WIDTH,
+                bottom: MEITU_EDITOR_HEIGHT,
+            };
+            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
+            if AdjustWindowRectEx(&mut bounds, locked as u32, 0, ex_style) == 0 {
+                super::diag("Could not calculate fixed Meitu window geometry");
+                return None;
+            }
+            if style != locked && SetWindowLongPtrW(hwnd, GWL_STYLE, locked) == 0 {
+                super::diag(&format!(
+                    "Could not lock Meitu window size: {}",
+                    std::io::Error::last_os_error()
+                ));
+                return None;
+            }
+            Some((bounds.right - bounds.left, bounds.bottom - bounds.top))
+        }
+    }
+
+    pub fn stop_window_guard() {
+        GUARD_GENERATION.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+    }
+
+    pub fn start_window_guard(small: bool) {
+        use std::sync::atomic::Ordering;
+        let generation = GUARD_GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
+        std::thread::spawn(move || {
+            let mut last_window = 0isize;
+            while GUARD_GENERATION.load(Ordering::SeqCst) == generation {
+                unsafe {
+                    let mut target: Option<Hwnd> = None;
+                    EnumWindows(enum_cb, (&mut target as *mut Option<Hwnd>) as isize);
+                    if let Some(hwnd) = target {
+                        if IsIconic(hwnd) != 0 {
+                            ShowWindowAsync(hwnd, SW_SHOWNOACTIVATE);
+                        }
+                        let style = GetWindowLongPtrW(hwnd, GWL_STYLE);
+                        let needs_lock =
+                            style & (WS_THICKFRAME | WS_MAXIMIZEBOX | WS_MINIMIZEBOX) != 0;
+                        if (hwnd as isize != last_window || needs_lock)
+                            && let Some((width, height)) = lock_editor_size(hwnd)
+                        {
+                            let flags =
+                                SWP_NOMOVE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED;
+                            let flags = if small { flags } else { flags | SWP_NOSIZE };
+                            SetWindowPos(hwnd, std::ptr::null_mut(), 0, 0, width, height, flags);
+                        }
+                        last_window = hwnd as isize;
+                    }
+                }
+                std::thread::sleep(std::time::Duration::from_millis(150));
+            }
+        });
+    }
+
     pub fn ensure_meitu_small() {
         unsafe {
             let mut target: Option<Hwnd> = None;
@@ -147,17 +225,19 @@ mod win32_window {
                     ShowWindowAsync(hwnd, 9);
                     std::thread::sleep(std::time::Duration::from_millis(300));
                 }
+                let (width, height) =
+                    lock_editor_size(hwnd).unwrap_or((MEITU_WINDOW_WIDTH, MEITU_WINDOW_HEIGHT));
                 // Center the capture window without keeping it above Apricot.
-                let x = ((GetSystemMetrics(SM_CXSCREEN) - MEITU_WINDOW_WIDTH) / 2).max(0);
-                let y = ((GetSystemMetrics(SM_CYSCREEN) - MEITU_WINDOW_HEIGHT) / 2).max(0);
+                let x = ((GetSystemMetrics(SM_CXSCREEN) - width) / 2).max(0);
+                let y = ((GetSystemMetrics(SM_CYSCREEN) - height) / 2).max(0);
                 let ok = SetWindowPos(
                     hwnd,
                     HWND_NOTOPMOST,
                     x,
                     y,
-                    MEITU_WINDOW_WIDTH,
-                    MEITU_WINDOW_HEIGHT,
-                    SWP_NOACTIVATE,
+                    width,
+                    height,
+                    SWP_NOACTIVATE | SWP_FRAMECHANGED,
                 );
                 if ok == 0 {
                     super::diag(&format!(
@@ -198,10 +278,19 @@ mod win32_window {
             let mut target: Option<Hwnd> = None;
             EnumWindows(enum_cb, (&mut target as *mut Option<Hwnd>) as isize);
             if let Some(hwnd) = target {
+                let _ = lock_editor_size(hwnd);
                 if IsZoomed(hwnd) == 0 {
                     ShowWindowAsync(hwnd, SW_MAXIMIZE);
                 }
-                SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE);
+                SetWindowPos(
+                    hwnd,
+                    HWND_TOPMOST,
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_FRAMECHANGED,
+                );
             }
         }
     }
@@ -215,6 +304,8 @@ pub async fn stop_meitu() -> Result<(), String> {
 }
 
 fn force_stop_meitu() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    win32_window::stop_window_guard();
     let adb = adb_path()?;
     let mut command = adb_cmd(&adb);
     command.args(["shell", "am", "force-stop", "com.mt.mtxx.mtxx"]);
@@ -370,6 +461,8 @@ pub(crate) fn stop_meitu_on_exit() {
 
 fn ensure_meitu_running(adb: &Path, small: bool) -> Result<bool, String> {
     ensure_adb_connected(adb)?;
+    #[cfg(target_os = "windows")]
+    win32_window::start_window_guard(small);
 
     let pid = adb_cmd(adb)
         .args(["shell", "pidof", "com.mt.mtxx.mtxx"])
@@ -1077,11 +1170,7 @@ fn save_project_scenario_photo(adb: &Path, logs: &mut Vec<String>) -> Result<Str
                 .unwrap_or(0);
             let remote = fields.next().unwrap_or_default();
             if size > 0 && !remote.is_empty() {
-                let directory = Path::new(env!("CARGO_MANIFEST_DIR"))
-                    .parent()
-                    .ok_or("Project directory not found")?
-                    .join("projects")
-                    .join(".meitu-temp");
+                let directory = crate::commands::projects::root()?.join(".meitu-temp");
                 std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
                 let extension = Path::new(remote)
                     .extension()
@@ -1422,11 +1511,7 @@ fn save_meitu_photo_internal(
         return Ok(None);
     }
 
-    let output_dir = Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .ok_or("Project directory not found")?
-        .join("projects")
-        .join(".meitu-temp");
+    let output_dir = crate::commands::projects::root()?.join(".meitu-temp");
     let _ = std::fs::create_dir_all(&output_dir);
     let file_name = Path::new(&remote_file)
         .file_name()
@@ -1922,7 +2007,10 @@ pub async fn open_photo_in_meitu(
     if project_scenario && !win32_window::focus_meitu() {
         diag("Could not focus Meitu for project replay");
     }
-    if small && !project_scenario && let Err(error) = window.set_focus() {
+    if small
+        && !project_scenario
+        && let Err(error) = window.set_focus()
+    {
         diag(&format!("Could not restore Apricot focus: {error}"));
     }
     result?

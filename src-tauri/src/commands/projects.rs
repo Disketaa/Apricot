@@ -44,11 +44,65 @@ pub struct ProjectPhotoView {
     pub height: u32,
 }
 
-fn root() -> Result<PathBuf, String> {
-    Ok(Path::new(env!("CARGO_MANIFEST_DIR"))
-        .parent()
-        .ok_or("Project directory not found")?
-        .join("projects"))
+pub(crate) fn root() -> Result<PathBuf, String> {
+    dirs::picture_dir()
+        .map(|path| path.join("Apricot"))
+        .ok_or_else(|| "Не удалось найти папку изображений".to_string())
+}
+
+#[cfg(target_os = "windows")]
+fn set_folder_icon(folder: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    fs::write(
+        folder.join(".apricot.ico"),
+        include_bytes!("../../resources/folder.ico"),
+    )
+    .map_err(|e| e.to_string())?;
+    fs::write(
+        folder.join("desktop.ini"),
+        "[.ShellClassInfo]\r\nIconResource=.apricot.ico,0\r\n",
+    )
+    .map_err(|e| e.to_string())?;
+    for (flag, path) in [
+        ("+s", folder.to_path_buf()),
+        ("+h", folder.join("desktop.ini")),
+        ("+s", folder.join("desktop.ini")),
+        ("+h", folder.join(".apricot.ico")),
+    ] {
+        let status = std::process::Command::new("attrib")
+            .arg(flag)
+            .arg(path)
+            .creation_flags(0x08000000)
+            .status()
+            .map_err(|e| e.to_string())?;
+        if !status.success() {
+            return Err("Не удалось настроить значок папки".into());
+        }
+    }
+    Ok(())
+}
+#[cfg(not(target_os = "windows"))]
+fn set_folder_icon(_folder: &Path) -> Result<(), String> {
+    Ok(())
+}
+#[cfg(target_os = "windows")]
+fn hide(path: &Path) -> Result<(), String> {
+    use std::os::windows::process::CommandExt;
+    let status = std::process::Command::new("attrib")
+        .arg("+h")
+        .arg(path)
+        .creation_flags(0x08000000)
+        .status()
+        .map_err(|e| e.to_string())?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err("Не удалось скрыть служебный файл".into())
+    }
+}
+#[cfg(not(target_os = "windows"))]
+fn hide(_path: &Path) -> Result<(), String> {
+    Ok(())
 }
 fn valid_id(id: &str) -> bool {
     !id.is_empty()
@@ -85,12 +139,13 @@ fn write(p: &Project) -> Result<(), String> {
     fs::write(&temp, data).map_err(|e| e.to_string())?;
     let target = folder.join("project.json");
     if target.exists() {
-        fs::copy(&temp, &target).map_err(|e| e.to_string())?;
+        fs::write(&target, fs::read(&temp).map_err(|e| e.to_string())?)
+            .map_err(|e| e.to_string())?;
         fs::remove_file(temp).map_err(|e| e.to_string())?;
     } else {
-        fs::rename(temp, target).map_err(|e| e.to_string())?;
+        fs::rename(temp, &target).map_err(|e| e.to_string())?;
     }
-    Ok(())
+    hide(&target)
 }
 fn modified_at_ms(id: &str) -> u64 {
     fs::metadata(dir(id).unwrap_or_default().join("project.json"))
@@ -127,99 +182,19 @@ fn thumb(src: &Path, dst: &Path) -> Result<(), String> {
     let img = image::open(src).map_err(|e| format!("Не удалось прочитать изображение: {e}"))?;
     img.thumbnail(256, 256).save(dst).map_err(|e| e.to_string())
 }
-fn migrate_legacy_projects() -> Result<(), String> {
-    let new_root = root()?;
-    fs::create_dir_all(&new_root).map_err(|e| e.to_string())?;
-    let old_root = new_root
-        .parent()
-        .ok_or("Project directory not found")?
-        .join("output");
-    if !old_root.is_dir() {
-        return Ok(());
-    }
-    for entry in fs::read_dir(old_root).map_err(|e| e.to_string())? {
-        let entry = entry.map_err(|e| e.to_string())?;
-        let old_dir = entry.path();
-        let id = entry.file_name().to_string_lossy().to_string();
-        if !valid_id(&id)
-            || !entry.file_type().map_err(|e| e.to_string())?.is_dir()
-            || !old_dir.join("project.json").is_file()
-        {
-            continue;
-        }
-        let target = new_root.join(&id);
-        if target.exists() {
-            return Err(format!(
-                "Не удалось перенести проект «{id}»: папка уже существует в projects"
-            ));
-        }
-        fs::rename(&old_dir, &target)
-            .map_err(|e| format!("Не удалось перенести проект «{id}»: {e}"))?;
-    }
-    Ok(())
-}
-
-fn migrate_project_paths(id: &str) -> Result<(), String> {
-    let base = dir(id)?;
-    let mut project = read(id)?;
-    let mut renamed = Vec::new();
-    for (old, new) in [("До", "before"), ("После", "after")] {
-        if base.join(old).exists() && base.join(new).exists() {
-            return Err(format!(
-                "Не удалось переименовать папку {old}: {new} уже существует"
-            ));
-        }
-    }
-    for (old, new) in [("До", "before"), ("После", "after")] {
-        let from = base.join(old);
-        let to = base.join(new);
-        if from.exists() {
-            if to.exists() {
-                return Err(format!(
-                    "Не удалось переименовать папку {old}: {new} уже существует"
-                ));
-            }
-            if let Err(error) = fs::rename(&from, &to) {
-                for (from, to) in renamed.into_iter().rev() {
-                    let _ = fs::rename(to, from);
-                }
-                return Err(error.to_string());
-            }
-            renamed.push((from, to));
-        }
-        for photo in &mut project.photos {
-            if let Some(tail) = photo.original.strip_prefix(&format!("{old}/")) {
-                photo.original = format!("{new}/{tail}");
-            }
-            if let Some(path) = &mut photo.processed
-                && let Some(tail) = path.strip_prefix(&format!("{old}/"))
-            {
-                *path = format!("{new}/{tail}");
-            }
-        }
-    }
-    if !renamed.is_empty()
-        && let Err(error) = write(&project)
-    {
-        for (from, to) in renamed.into_iter().rev() {
-            let _ = fs::rename(to, from);
-        }
-        return Err(error);
-    }
-    Ok(())
-}
 #[tauri::command]
 pub async fn list_projects() -> Result<Vec<ProjectData>, String> {
     tauri::async_runtime::spawn_blocking(|| {
         let _guard = PROJECT_IO_LOCK.lock().map_err(|e| e.to_string())?;
-        migrate_legacy_projects()?;
         let root = root()?;
         fs::create_dir_all(&root).map_err(|e| e.to_string())?;
+        if !root.join("desktop.ini").exists() {
+            set_folder_icon(&root)?;
+        }
         let mut projects = Vec::new();
         for item in fs::read_dir(root).map_err(|e| e.to_string())?.flatten() {
             if item.path().join("project.json").is_file() {
                 let id = item.file_name().to_string_lossy().to_string();
-                migrate_project_paths(&id)?;
                 if let Ok(p) = read(&id) {
                     projects.push(view(p)?);
                 }
@@ -240,9 +215,9 @@ pub async fn create_project(name: String) -> Result<ProjectData, String> {
         if folder.exists() {
             return Err("Проект с таким именем уже существует".into());
         }
-        fs::create_dir_all(folder.join("before")).map_err(|e| e.to_string())?;
-        fs::create_dir_all(folder.join("after")).map_err(|e| e.to_string())?;
+        fs::create_dir_all(&folder).map_err(|e| e.to_string())?;
         fs::create_dir_all(folder.join(".thumbnails")).map_err(|e| e.to_string())?;
+        hide(&folder.join(".thumbnails"))?;
         let p = Project {
             id: name.clone(),
             name,
@@ -265,31 +240,13 @@ pub async fn import_project_photos(
         let base = dir(&project_id)?;
         for photo in photos {
             let id = unique_id();
-            let ext = Path::new(&photo.path)
-                .extension()
-                .and_then(|x| x.to_str())
-                .unwrap_or("jpg");
-            let stem = Path::new(&photo.name)
-                .file_stem()
-                .and_then(|x| x.to_str())
-                .unwrap_or("photo");
-            let stem: String = stem
-                .chars()
-                .map(|c| {
-                    if matches!(c, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
-                        || c.is_control()
-                    {
-                        '_'
-                    } else {
-                        c
-                    }
-                })
-                .take(80)
-                .collect();
-            let original = format!("before/{stem}_{id}.{ext}");
+            let source = PathBuf::from(&photo.path);
+            if !source.is_absolute() || !source.is_file() {
+                return Err("Исходный файл фотографии недоступен".into());
+            }
+            let original = photo.path;
             let thumbnail = format!(".thumbnails/{id}.png");
-            fs::copy(&photo.path, base.join(&original)).map_err(|e| e.to_string())?;
-            thumb(&base.join(&original), &base.join(&thumbnail))?;
+            thumb(&source, &base.join(&thumbnail))?;
             p.photos.push(ProjectPhoto {
                 id,
                 name: photo.name,
@@ -327,7 +284,7 @@ pub async fn save_project_result(
             .file_stem()
             .and_then(|x| x.to_str())
             .unwrap_or("photo");
-        let result = format!("after/{}_{}.{}", stem, unique_id(), ext);
+        let result = format!("{}_{}_{}.{}", stem, photo.id, unique_id(), ext);
         fs::copy(&source, base.join(&result)).map_err(|e| e.to_string())?;
         photo.processed = Some(result);
         write(&p)?;
@@ -377,6 +334,14 @@ fn checked_photo_file(base: &Path, relative: &str, expected_dir: &str) -> Result
     Ok(base.join(path))
 }
 
+fn checked_result_file(base: &Path, relative: &str) -> Result<PathBuf, String> {
+    let mut parts = Path::new(relative).components();
+    if !matches!(parts.next(), Some(std::path::Component::Normal(_))) || parts.next().is_some() {
+        return Err("Некорректный путь к результату".into());
+    }
+    Ok(base.join(relative))
+}
+
 #[tauri::command]
 pub async fn delete_project(project_id: String) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -410,29 +375,23 @@ pub async fn delete_project_photo(
             .position(|p| p.id == photo_id)
             .ok_or("Фото не найдено")?;
         let photo = &project.photos[index];
-        let original = checked_photo_file(&base, &photo.original, "before")?;
+        let original_path = Path::new(&photo.original);
         let thumbnail = checked_photo_file(&base, &photo.thumbnail, ".thumbnails")?;
-        let mut files = vec![original.clone(), thumbnail];
+        let mut files = vec![thumbnail];
         if let Some(result) = &photo.processed {
-            files.push(checked_photo_file(&base, result, "after")?);
+            files.push(checked_result_file(&base, result)?);
         }
-        // Every exported version uses the original stem followed by an underscore and timestamp.
-        let stem = original
+        let stem = original_path
             .file_stem()
             .and_then(|v| v.to_str())
             .ok_or("Некорректное имя фото")?;
-        if photo.id.is_empty()
-            || !photo.id.chars().all(|c| c.is_ascii_digit())
-            || !stem.ends_with(&format!("_{}", photo.id))
-        {
+        if photo.id.is_empty() || !photo.id.chars().all(|c| c.is_ascii_digit()) {
             return Err("Некорректный идентификатор фотографии".into());
         }
-        let result_dir = base.join("after");
-        if result_dir.exists() {
-            let check = format!("after/{}_placeholder.jpg", stem);
-            checked_photo_file(&base, &check, "after")?;
-            let prefix = format!("{stem}_");
-            for entry in fs::read_dir(result_dir).map_err(|e| e.to_string())? {
+        let result_stem = format!("{stem}_{}", photo.id);
+        {
+            let prefix = format!("{result_stem}_");
+            for entry in fs::read_dir(&base).map_err(|e| e.to_string())? {
                 let entry = entry.map_err(|e| e.to_string())?;
                 if entry.file_name().to_string_lossy().starts_with(&prefix)
                     && entry.file_type().map_err(|e| e.to_string())?.is_file()

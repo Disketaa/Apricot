@@ -79,6 +79,8 @@ export async function runProjectScenarios(
 
   const total = targets.length;
   const plannedMs = scenarios.reduce((sum, scenario) => sum + scenario.plannedMs, 0);
+  // Opening Meitu and exporting each result also take time outside the macro.
+  const estimatedEndAt = Date.now() + total * (plannedMs + 23_000);
   const targetIds = targets.map((photo) => photo.id);
   const failures: string[] = [];
   let saved = 0;
@@ -89,7 +91,7 @@ export async function runProjectScenarios(
       true,
       { stage: "Запуск Meitu…", percent: 2, etaSeconds: 0 },
       targetIds[0],
-      { current: 1, total },
+      { current: 1, total, estimatedEndAt },
       targetIds.slice(1)
     );
     addLog(`До обработки: ${await startMeituProjectBatch()}`);
@@ -99,7 +101,7 @@ export async function runProjectScenarios(
         true,
         { stage: "Открытие фото в Meitu…", percent: 2, etaSeconds: 0 },
         photo.id,
-        { current: index + 1, total },
+        { current: index + 1, total, estimatedEndAt },
         targetIds.slice(index + 1)
       );
       setActivePhotoId(photo.id);
