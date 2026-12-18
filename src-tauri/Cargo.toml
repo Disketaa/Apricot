@@ -26,7 +26,11 @@ dirs = "6"
 png = "0.18"
 image = { version = "0.25", default-features = false, features = ["jpeg", "png", "webp"] }
 openh264 = "0.9.10"
+yuv = "0.8.23"
 
+# Keep video conversion fast enough to drain the socket in development builds.
+[profile.dev.package.yuv]
+opt-level = 3
 
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
