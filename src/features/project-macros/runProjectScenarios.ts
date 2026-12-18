@@ -1,10 +1,12 @@
 import { enabledSteps, loadMacros } from "@features/meitu/macroModel";
 import {
+  confirmMeituProjectExport,
+  finishMeituProjectBatch,
   openProjectPhotoInMeitu,
   replayMeituMacro,
   saveMeituPhoto,
   saveProjectResult,
-  stopMeitu,
+  startMeituProjectBatch,
 } from "@shared/lib/tauri";
 
 import { useEditorStore } from "@/store/useEditorStore";
@@ -15,13 +17,17 @@ interface ProjectRunResult {
   total: number;
   saved: number;
   failures: string[];
+  cancelled: boolean;
 }
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export async function runProjectScenarios(sourcePhotoId: string): Promise<ProjectRunResult> {
+export async function runProjectScenarios(
+  sourcePhotoId: string,
+  signal?: AbortSignal
+): Promise<ProjectRunResult> {
   const {
     project,
     photos,
@@ -77,8 +83,18 @@ export async function runProjectScenarios(sourcePhotoId: string): Promise<Projec
   const failures: string[] = [];
   let saved = 0;
   setViewMode("after");
+  const startedAt = performance.now();
   try {
+    setProcessing(
+      true,
+      { stage: "Запуск Meitu…", percent: 2, etaSeconds: 0 },
+      targetIds[0],
+      { current: 1, total },
+      targetIds.slice(1)
+    );
+    addLog(`До обработки: ${await startMeituProjectBatch()}`);
     for (const [index, photo] of targets.entries()) {
+      if (signal?.aborted) break;
       setProcessing(
         true,
         { stage: "Открытие фото в Meitu…", percent: 2, etaSeconds: 0 },
@@ -125,20 +141,27 @@ export async function runProjectScenarios(sourcePhotoId: string): Promise<Projec
           exported.processedPath
         );
         syncProjectPhotos(updatedProject);
-        setProgress({ stage: "Результат сохранён", percent: 100, etaSeconds: 0 });
         saved++;
+        await confirmMeituProjectExport();
+        setProgress({ stage: "Результат сохранён", percent: 100, etaSeconds: 0 });
       } catch (error) {
         const failure = `${photo.name}: ${errorMessage(error)}`;
         failures.push(failure);
         addLog(failure);
-      } finally {
-        await stopMeitu().catch((error: unknown) =>
-          addLog(`Не удалось закрыть Meitu: ${errorMessage(error)}`)
-        );
+        break;
       }
     }
   } finally {
-    setProcessing(false);
+    try {
+      addLog(`После обработки: ${await finishMeituProjectBatch()}`);
+    } catch (error) {
+      const failure = `Не удалось завершить сессию Meitu: ${errorMessage(error)}`;
+      failures.push(failure);
+      addLog(failure);
+    } finally {
+      addLog(`Время обработки: ${Math.round((performance.now() - startedAt) / 1000)} сек`);
+      setProcessing(false);
+    }
   }
-  return { total, saved, failures };
+  return { total, saved, failures, cancelled: signal?.aborted === true && saved < total };
 }

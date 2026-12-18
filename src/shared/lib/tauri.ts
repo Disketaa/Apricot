@@ -64,6 +64,10 @@ export async function openPhotoInMeitu(
   });
 }
 
+export const startMeituProjectBatch = () => loggedInvoke<string>("start_meitu_project_batch");
+export const confirmMeituProjectExport = () => loggedInvoke<void>("confirm_meitu_project_export");
+export const finishMeituProjectBatch = () => loggedInvoke<string>("finish_meitu_project_batch");
+
 export const openProjectPhotoInMeitu = (path: string) =>
   loggedInvoke<MeituProcessResult>("open_photo_in_meitu", { path, projectScenario: true });
 

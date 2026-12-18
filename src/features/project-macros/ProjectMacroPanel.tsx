@@ -29,6 +29,8 @@ function ScenarioPosition({ position }: { position?: number }) {
 
 export function ProjectMacroPanel() {
   const [scenarios] = useState(loadMacros);
+  const batchAbort = useRef<AbortController | null>(null);
+  const [cancelling, setCancelling] = useState(false);
   const [resultMessage, setResultMessage] = useState("");
   const activePhotoId = useEditorStore((state) => state.activePhotoId);
   const selectedIds = useEditorStore((state) => state.selectedPhotoIds);
@@ -107,22 +109,40 @@ export function ProjectMacroPanel() {
         <p className="text-xs text-white/60">Добавьте фото, чтобы выбрать сценарии.</p>
       )}
       <StudioButton
-        label={isProcessing ? "Обработка…" : "Применить"}
+        label={
+          cancelling
+            ? "Завершение кадра…"
+            : batchAbort.current
+              ? "Остановить после кадра"
+              : isProcessing
+                ? "Обработка…"
+                : "Применить"
+        }
         description="Запустить выбранные сценарии и сохранить результаты"
         variant="secondary"
         accent="apricot"
-        disabled={!canApply}
+        disabled={(!canApply && !batchAbort.current) || cancelling}
         onClick={async () => {
+          if (batchAbort.current) {
+            batchAbort.current.abort();
+            setCancelling(true);
+            return;
+          }
           if (!canApply) return;
+          const controller = new AbortController();
+          batchAbort.current = controller;
           setResultMessage("");
           try {
-            const result = await runProjectScenarios(activePhotoId);
-            const summary = `Сохранено фото: ${result.saved} из ${result.total}`;
+            const result = await runProjectScenarios(activePhotoId, controller.signal);
+            const summary = `${result.cancelled ? "Обработка остановлена. " : ""}Сохранено фото: ${result.saved} из ${result.total}`;
             setResultMessage(
               result.failures.length ? `${summary}. ${result.failures[0]}` : summary
             );
           } catch (error) {
             setResultMessage(error instanceof Error ? error.message : String(error));
+          } finally {
+            batchAbort.current = null;
+            setCancelling(false);
           }
         }}
       />

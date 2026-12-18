@@ -226,6 +226,119 @@ fn force_stop_meitu() -> Result<(), String> {
     }
 }
 
+const PROJECT_INPUT_DIR: &str = "/storage/emulated/0/Pictures/Apricot";
+
+#[derive(Default)]
+struct ProjectBatch {
+    inputs: Vec<String>,
+    export: Option<String>,
+}
+
+static PROJECT_BATCH: std::sync::Mutex<ProjectBatch> = std::sync::Mutex::new(ProjectBatch {
+    inputs: Vec::new(),
+    export: None,
+});
+
+fn remove_android_file(adb: &Path, path: &str) -> Result<(), String> {
+    let quoted = format!("'{}'", path.replace('\'', "'\\''"));
+    let mut command = adb_cmd(adb);
+    command.args(["shell", &format!("rm -f -- {quoted}")]);
+    let result = run_command(&mut command, Duration::from_secs(COMMAND_TIMEOUT_SECS));
+    if result.success {
+        Ok(())
+    } else {
+        Err(describe_result(&result))
+    }
+}
+
+fn batch_storage(adb: &Path) -> String {
+    let mut command = adb_cmd(adb);
+    command.args(["shell", r#"for dir in /sdcard/Pictures/Apricot /sdcard/Android/data/com.mt.mtxx.mtxx/files/pic_temp /sdcard/Android/data/com.mt.mtxx.mtxx/files/tool /sdcard/Android/data/com.mt.mtxx.mtxx/files/video_edit; do if [ -d "$dir" ]; then du -sk "$dir"; else echo "0 $dir (absent)"; fi; done"#]);
+    let result = run_command(&mut command, Duration::from_secs(COMMAND_TIMEOUT_SECS));
+    let samples = if result.success {
+        result.stdout.trim().replace('\n', "; ")
+    } else {
+        describe_result(&result)
+    };
+    format!("Временные папки Android (КиБ): {samples}")
+}
+
+#[tauri::command]
+pub async fn start_meitu_project_batch() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let adb = adb_path()?;
+        ensure_adb_connected(&adb)?;
+        let before = batch_storage(&adb);
+        let mut command = adb_cmd(&adb);
+        command.args(["shell", "pidof", "com.mt.mtxx.mtxx"]);
+        let running = run_command(&mut command, Duration::from_secs(COMMAND_TIMEOUT_SECS));
+        if running.success || running.exit_code != Some(1) {
+            force_stop_meitu()?;
+        }
+        let mut batch = PROJECT_BATCH.lock().map_err(|e| e.to_string())?;
+        *batch = ProjectBatch::default();
+        clear_meitu_session_temp(&adb)?;
+        ensure_meitu_running(&adb, true)?;
+        Ok(before)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn confirm_meitu_project_export() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let adb = adb_path()?;
+        let mut batch = PROJECT_BATCH.lock().map_err(|e| e.to_string())?;
+        let path = batch
+            .export
+            .as_deref()
+            .ok_or("Нет экспорта Meitu для подтверждения")?;
+        remove_android_file(&adb, path)?;
+        batch.export = None;
+        Ok(())
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
+pub async fn finish_meitu_project_batch() -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        force_stop_meitu()?;
+        let adb = adb_path()?;
+        let mut batch = PROJECT_BATCH.lock().map_err(|e| e.to_string())?;
+        for path in batch.inputs.drain(..) {
+            remove_android_file(&adb, &path)?;
+        }
+        // An unconfirmed Android export is preserved for recovery.
+        batch.export = None;
+        Ok(batch_storage(&adb))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+fn capture_export_failure(adb: &Path, directory: &Path, error: &str) -> Result<(), String> {
+    std::fs::create_dir_all(directory).map_err(|e| e.to_string())?;
+    let mut command = adb_cmd(adb);
+    command.args(["exec-out", "screencap", "-p"]);
+    if let Some(png) = run_binary_command(&mut command, Duration::from_secs(COMMAND_TIMEOUT_SECS)) {
+        std::fs::write(directory.join("android.png"), png).map_err(|e| e.to_string())?;
+    }
+    let mut command = adb_cmd(adb);
+    command.args(["shell", "dumpsys", "window", "windows"]);
+    let windows = run_command(&mut command, Duration::from_secs(COMMAND_TIMEOUT_SECS));
+    let xml = read_macro_editor_ui(adb, Duration::from_secs(COMMAND_TIMEOUT_SECS))
+        .unwrap_or_else(|| "Android UI hierarchy unavailable".into());
+    std::fs::write(
+        directory.join("windows.txt"),
+        format!("{error}\n{}\n{}", windows.stdout, windows.stderr),
+    )
+    .and_then(|_| std::fs::write(directory.join("ui.xml"), xml))
+    .map_err(|e| e.to_string())
+}
+
 // Meitu keeps temporary per-session working data (pic_temp/tool/video_edit in
 // its external files dir). Leftovers from an interrupted session make the next
 // editor launch show the modal "unsaved images" restore dialog, which blocks
@@ -589,6 +702,7 @@ fn inspect_meitu_windows(adb: &Path) -> Result<([i32; 4], Option<[i32; 4]>), Str
 struct CalibrationWindowState {
     editor_frame: Option<[i32; 4]>,
     editor_surface: bool,
+    editor_window: Option<String>,
     unknown_dialog: Option<String>,
 }
 
@@ -607,6 +721,18 @@ fn inspect_calibration_window(
     }
     // Same live-window rules as parse_meitu_windows, via the shared classifier.
     let editor = largest_editor_window(&result.stdout);
+    let editor_window = editor.and_then(|(selected, _)| {
+        result
+            .stdout
+            .split("Window #")
+            .find_map(|section| match classify_meitu_window(section) {
+                Some(MeituWindow::Editor { frame }) if frame == selected => {
+                    let (_, token) = section.lines().next()?.split_once("Window{")?;
+                    token.split_whitespace().next().map(str::to_owned)
+                }
+                _ => None,
+            })
+    });
     let mut unknown_dialog: Option<String> = None;
     for section in result.stdout.split("Window #") {
         if let Some(MeituWindow::Dialog { title, .. }) = classify_meitu_window(section) {
@@ -617,6 +743,7 @@ fn inspect_calibration_window(
     Ok(CalibrationWindowState {
         editor_frame: editor.map(|(frame, _)| frame),
         editor_surface: editor.is_some(),
+        editor_window,
         unknown_dialog,
     })
 }
@@ -974,6 +1101,8 @@ fn save_project_scenario_photo(adb: &Path, logs: &mut Vec<String>) -> Result<Str
                     let local = local.to_string_lossy().into_owned();
                     diag(&format!("Экспорт сценария получен из Android: {local}"));
                     logs.push(format!("Сохранено: {local}"));
+                    PROJECT_BATCH.lock().map_err(|e| e.to_string())?.export =
+                        Some(remote.to_owned());
                     return Ok(local);
                 }
                 let _ = std::fs::remove_file(local);
@@ -1355,7 +1484,7 @@ pub async fn open_photo_in_meitu(
         emit_open_stage("Подключение к WSA и Meitu...", 10, 15);
         ensure_adb_connected(&adb)?;
         diag("этап: ADB подключён");
-        if small {
+        if small && !project_scenario {
             emit_open_stage("Очистка временных данных сессии...", 14, 13);
             force_stop_meitu().map_err(|e| format!("Не удалось остановить Meitu перед очисткой: {e}"))?;
             let started = std::time::Instant::now();
@@ -1367,7 +1496,7 @@ pub async fn open_photo_in_meitu(
             ));
         }
         emit_open_stage("Проверка процесса Meitu...", 18, 12);
-        if ensure_meitu_running(&adb, small)? {
+        if !project_scenario && ensure_meitu_running(&adb, small)? {
             logs.push("Meitu был закрыт — выполнен автозапуск".to_string());
             diag("этап: Meitu был не запущен, выполнен автозапуск");
         } else {
@@ -1385,12 +1514,23 @@ pub async fn open_photo_in_meitu(
                 .unwrap_or(0),
             ext
         );
-        let remote_dir = "/storage/emulated/0/Pictures/Apricot";
+        let remote_dir = PROJECT_INPUT_DIR;
         let remote_path = format!("{remote_dir}/{file_name}");
 
-        let _ = adb_cmd(&adb)
-            .args(["shell", &format!("rm -rf {remote_dir} && mkdir -p {remote_dir}")])
-            .status();
+        if project_scenario {
+            if !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
+                return Err("Недопустимое расширение входного файла".into());
+            }
+            let mut mkdir = adb_cmd(&adb);
+            mkdir.args(["shell", "mkdir", "-p", remote_dir]);
+            let result = run_command(&mut mkdir, Duration::from_secs(COMMAND_TIMEOUT_SECS));
+            if !result.success { return Err(describe_result(&result)); }
+            PROJECT_BATCH.lock().map_err(|e| e.to_string())?.inputs.push(remote_path.clone());
+        } else {
+            let _ = adb_cmd(&adb)
+                .args(["shell", &format!("rm -rf {remote_dir} && mkdir -p {remote_dir}")])
+                .status();
+        }
 
         let push = adb_cmd(&adb)
             .args(["push", &path, &remote_path])
@@ -1454,6 +1594,10 @@ pub async fn open_photo_in_meitu(
         diag(&format!("этап: MediaStore id={id}, uri={content_uri}"));
 
         emit_open_stage("Открытие редактора Meitu...", 40, 8);
+        let previous_editor = if project_scenario {
+            let state = inspect_calibration_window(&adb, Duration::from_secs(COMMAND_TIMEOUT_SECS))?;
+            state.editor_window
+        } else { None };
         let intent_started = std::time::Instant::now();
         let start = adb_cmd(&adb)
             .args([
@@ -1515,6 +1659,10 @@ pub async fn open_photo_in_meitu(
                     .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
                 match inspect_calibration_window(&adb, dump_timeout) {
                     Ok(state) => {
+                        if previous_editor.is_some() && state.editor_window == previous_editor {
+                            previous = None;
+                            continue;
+                        }
                         if let (Some(_), Some(dialog)) =
                             (state.editor_frame, &state.unknown_dialog)
                         {
@@ -1651,6 +1799,14 @@ pub async fn open_photo_in_meitu(
                 frame[2] - frame[0],
                 frame[3] - frame[1]
             ));
+            if project_scenario {
+                // CLEAR_TASK replaced the old editor and the new one has rendered its photo.
+                let mut batch = PROJECT_BATCH.lock().map_err(|e| e.to_string())?;
+                while batch.inputs.len() > 1 {
+                    remove_android_file(&adb, &batch.inputs[0])?;
+                    batch.inputs.remove(0);
+                }
+            }
             return Ok(MeituProcessResult { processed_path: None, logs });
         }
 
@@ -1814,16 +1970,36 @@ pub async fn apply_meitu_auto(
 
 #[tauri::command]
 pub async fn save_meitu_photo(
+    app: tauri::AppHandle,
     window: tauri::WebviewWindow,
     project_scenario: Option<bool>,
 ) -> Result<MeituProcessResult, String> {
     let project_scenario = project_scenario.unwrap_or(false);
+    use tauri::Manager;
+    let diagnostic_root = app.path().app_log_dir().ok();
     let result = tauri::async_runtime::spawn_blocking(move || {
         let mut logs = Vec::new();
         let adb = adb_path()?;
         ensure_adb_connected(&adb)?;
         let processed_path = if project_scenario {
-            Some(save_project_scenario_photo(&adb, &mut logs)?)
+            Some(
+                save_project_scenario_photo(&adb, &mut logs).map_err(|error| {
+                    let Some(root) = diagnostic_root else {
+                        return error;
+                    };
+                    let stamp = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .unwrap_or_default()
+                        .as_nanos();
+                    let directory = root.join(format!("meitu-export-{stamp}"));
+                    match capture_export_failure(&adb, &directory, &error) {
+                        Ok(()) => format!("{error} Диагностика: {}", directory.display()),
+                        Err(capture_error) => {
+                            format!("{error} Ошибка записи диагностики: {capture_error}")
+                        }
+                    }
+                })?,
+            )
         } else {
             let frame = get_meitu_frame(&adb)?;
             save_meitu_photo_internal(&adb, frame, &mut logs)?
