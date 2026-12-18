@@ -64,7 +64,6 @@ pub(crate) fn exit_request_transition(
 }
 
 static APP_SHUTDOWN_STATE: AtomicU8 = AtomicU8::new(AppShutdownState::Running as u8);
-static AIRPLANE_MODE_APPLIED: AtomicBool = AtomicBool::new(false);
 static LOG_FALLBACK_WARNED: AtomicBool = AtomicBool::new(false);
 static CAPTURE_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -718,48 +717,56 @@ fn wsa_running_with_deadline(deadline: Option<Instant>) -> bool {
     result.stdout.to_lowercase().contains("wsaclient.exe")
 }
 
-// Preserves the existing Meitu network policy; applied once per app run.
-fn ensure_airplane_mode(adb: &Path, deadline: Option<Instant>) -> bool {
-    if AIRPLANE_MODE_APPLIED.load(Ordering::Relaxed) {
-        log_connection("ADB", "airplane mode already applied");
-        return true;
-    }
+// Re-check the actual firewall state on every connection, including after WSA restarts.
+fn ensure_meitu_network_isolation(adb: &Path, deadline: Option<Instant>) -> Result<(), String> {
     let remaining = match deadline {
         Some(deadline) => command_budget(budget_remaining(deadline)),
         None => Duration::from_secs(COMMAND_TIMEOUT_SECS),
     };
     if remaining.is_zero() {
-        log_connection("ADB", "airplane mode skipped: budget exhausted");
-        return false;
+        return Err("Не удалось подтвердить сетевую изоляцию Meitu: истекло время проверки".into());
     }
-    let script = "cmd connectivity airplane-mode enable; \
-        UID=$(dumpsys package com.mt.mtxx.mtxx | grep userId= | sed -n '1{s/.*userId=\\([0-9]*\\).*/\\1/;p;}'); \
-        if [ -n \"$UID\" ]; then \
-          su -c \"iptables -C OUTPUT -m owner --uid-owner $UID -j REJECT 2>/dev/null || iptables -I OUTPUT 1 -m owner --uid-owner $UID -j REJECT\"; \
-        fi";
+    let script = r#"
+        cmd connectivity airplane-mode enable >/dev/null 2>&1
+        meitu_uid=$(dumpsys package com.mt.mtxx.mtxx | sed -n 's/.*userId=\([0-9]*\).*/\1/p' | head -n 1)
+        case "$meitu_uid" in ''|*[!0-9]*) echo 'Meitu UID not found' >&2; exit 1;; esac
+        for firewall in iptables ip6tables; do
+          su -c "$firewall -C OUTPUT -m owner --uid-owner $meitu_uid -j REJECT 2>/dev/null || $firewall -I OUTPUT 1 -m owner --uid-owner $meitu_uid -j REJECT" || { echo "$firewall: failed to install rule" >&2; exit 1; }
+          su -c "$firewall -C OUTPUT -m owner --uid-owner $meitu_uid -j REJECT" || { echo "$firewall: rule verification failed" >&2; exit 1; }
+        done
+        echo "MEITU_FIREWALL_OK uid=$meitu_uid"
+    "#;
     let mut cmd = adb_cmd(adb);
     cmd.args(["shell", script]);
     let result = run_command(&mut cmd, remaining);
-    let applied = result.success;
+    let applied = result.success
+        && result
+            .stdout
+            .lines()
+            .any(|line| line.starts_with("MEITU_FIREWALL_OK uid="));
     log_connection(
         "ADB",
         &format!(
-            "airplane mode exit_code={:?} duration_ms={} applied={applied}",
+            "Meitu firewall exit_code={:?} duration_ms={} verified={applied}",
             result.exit_code, result.duration_ms
         ),
     );
     if applied {
-        AIRPLANE_MODE_APPLIED.store(true, Ordering::Relaxed);
+        Ok(())
+    } else {
+        Err(format!(
+            "Не удалось подтвердить сетевую изоляцию Meitu (IPv4 и IPv6): {}",
+            describe_result(&result)
+        ))
     }
-    applied
 }
 
 fn connected(adb: &Path, attempt: u32, start: Instant, deadline: Instant) -> Result<(), String> {
-    let applied = ensure_airplane_mode(adb, Some(deadline));
+    ensure_meitu_network_isolation(adb, Some(deadline))?;
     log_connection(
         "ADB",
         &format!(
-            "connection established attempt={attempt} elapsed_ms={} target={ADB_TARGET} airplane_mode_applied={applied}",
+            "connection established attempt={attempt} elapsed_ms={} target={ADB_TARGET} Meitu firewall verified",
             start.elapsed().as_millis()
         ),
     );
