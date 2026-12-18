@@ -4,7 +4,6 @@ import {
   replayMeituMacro,
   saveMeituPhoto,
   saveProjectResult,
-  settleMeituWindow,
   stopMeitu,
 } from "@shared/lib/tauri";
 
@@ -91,9 +90,6 @@ export async function runProjectScenarios(sourcePhotoId: string): Promise<Projec
       try {
         const opened = await openProjectPhotoInMeitu(photo.path);
         opened.logs.forEach(addLog);
-        await settleMeituWindow().catch((error: unknown) =>
-          addLog(`Не удалось вернуть фокус Apricot: ${errorMessage(error)}`)
-        );
 
         let completedMs = 0;
         for (const scenario of scenarios) {

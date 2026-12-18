@@ -90,7 +90,6 @@ export const stopMeitu = () => loggedInvoke<void>("stop_meitu");
 
 // Moves Meitu below Apricot and restores Apricot focus after the editor-ready
 // barrier, without minimizing or hiding Meitu (the live capture keeps running).
-export const settleMeituWindow = () => loggedInvoke<void>("settle_meitu_window");
 
 export const deleteProject = (projectId: string) => invoke<void>("delete_project", { projectId });
 export const deleteProjectPhoto = (projectId: string, photoId: string) =>

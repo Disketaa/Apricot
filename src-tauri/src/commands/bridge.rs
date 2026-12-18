@@ -78,6 +78,7 @@ mod win32_window {
 
     const SW_MAXIMIZE: i32 = 3;
     const HWND_TOPMOST: Hwnd = -1isize as Hwnd;
+    const HWND_NOTOPMOST: Hwnd = -2isize as Hwnd;
     const SWP_NOACTIVATE: u32 = 0x0010;
     const SWP_NOSIZE: u32 = 0x0001;
     const SWP_NOMOVE: u32 = 0x0002;
@@ -137,27 +138,6 @@ mod win32_window {
         }
     }
 
-    /// Moves the Meitu window directly below the given Apricot HWND in the
-    /// Z-order without moving, resizing, minimizing or hiding it, so the
-    /// live capture keeps receiving frames.
-    pub fn place_meitu_below(apricot_hwnd: isize) -> bool {
-        unsafe {
-            let mut target: Option<Hwnd> = None;
-            EnumWindows(enum_cb, (&mut target as *mut Option<Hwnd>) as isize);
-            target.is_some_and(|hwnd| {
-                SetWindowPos(
-                    hwnd,
-                    apricot_hwnd as Hwnd,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                ) != 0
-            })
-        }
-    }
-
     pub fn ensure_meitu_small() {
         unsafe {
             let mut target: Option<Hwnd> = None;
@@ -167,14 +147,12 @@ mod win32_window {
                     ShowWindowAsync(hwnd, 9);
                     std::thread::sleep(std::time::Duration::from_millis(300));
                 }
-                // Center the capture window and keep it above Apricot while
-                // the scenario session is loading (the client moves it below
-                // Apricot once the editor-ready barrier passes).
+                // Center the capture window without keeping it above Apricot.
                 let x = ((GetSystemMetrics(SM_CXSCREEN) - MEITU_WINDOW_WIDTH) / 2).max(0);
                 let y = ((GetSystemMetrics(SM_CYSCREEN) - MEITU_WINDOW_HEIGHT) / 2).max(0);
                 let ok = SetWindowPos(
                     hwnd,
-                    HWND_TOPMOST,
+                    HWND_NOTOPMOST,
                     x,
                     y,
                     MEITU_WINDOW_WIDTH,
@@ -234,25 +212,6 @@ pub async fn stop_meitu() -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(force_stop_meitu)
         .await
         .map_err(|e| e.to_string())?
-}
-
-/// Called once after the editor-ready barrier: moves Meitu below Apricot in
-/// the Z-order and returns focus to Apricot. Meitu is not minimized or hidden,
-/// so the live window capture keeps working.
-#[tauri::command]
-pub async fn settle_meitu_window(window: tauri::WebviewWindow) -> Result<(), String> {
-    #[cfg(target_os = "windows")]
-    {
-        let apricot_hwnd = window.hwnd().map_err(|e| e.to_string())?.0 as isize;
-        tauri::async_runtime::spawn_blocking(move || {
-            if !win32_window::place_meitu_below(apricot_hwnd) {
-                diag("settle_meitu_window: окно Meitu не найдено");
-            }
-        })
-        .await
-        .map_err(|e| e.to_string())?;
-    }
-    window.set_focus().map_err(|e| e.to_string())
 }
 
 fn force_stop_meitu() -> Result<(), String> {
@@ -1803,7 +1762,11 @@ pub async fn open_photo_in_meitu(
     })
     .await
     .map_err(|e| e.to_string());
-    if small && let Err(error) = window.set_focus() {
+    #[cfg(target_os = "windows")]
+    if project_scenario && !win32_window::focus_meitu() {
+        diag("Could not focus Meitu for project replay");
+    }
+    if small && !project_scenario && let Err(error) = window.set_focus() {
         diag(&format!("Could not restore Apricot focus: {error}"));
     }
     result?

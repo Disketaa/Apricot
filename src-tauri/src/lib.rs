@@ -40,7 +40,6 @@ pub fn run() {
             commands::bridge::meitu_preview_swipe,
             commands::bridge::replay_meitu_macro,
             commands::bridge::stop_meitu,
-            commands::bridge::settle_meitu_window,
             commands::bridge::check_bridge_status,
             commands::bridge::ensure_meitu_launched,
             commands::bridge::open_photo_in_meitu,

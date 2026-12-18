@@ -9,7 +9,6 @@ import {
   onMeituProgress,
   openPhotoInMeitu,
   replayMeituMacro,
-  settleMeituWindow,
   stopMeitu,
   swipeMeituPreview,
   tapMeituPreview,
@@ -333,11 +332,6 @@ export const MeituMacroPanel: React.FC = () => {
       await liveCapture.waitForDimensions(MEITU_EDITOR_WIDTH, MEITU_EDITOR_HEIGHT);
       await liveCapture.waitForFreshFrame(readySequence, MEITU_EDITOR_WIDTH, MEITU_EDITOR_HEIGHT);
       console.info("[Apricot][scenario] свежий кадр готов:", Date.now());
-      // Ready barrier passed: Meitu goes below Apricot and focus returns to
-      // Apricot, once per launch, without minimizing or hiding Meitu.
-      await settleMeituWindow().catch((stackingError: unknown) =>
-        console.warn("[Apricot][scenario] не удалось переместить Meitu под Apricot:", stackingError)
-      );
       startupPercentRef.current = 100;
       setStartupProgress({ percent: 100, stage: "Готово" });
       const p = { width: MEITU_EDITOR_WIDTH, height: MEITU_EDITOR_HEIGHT };
