@@ -2151,13 +2151,22 @@ pub async fn refresh_meitu_capture_geometry(id: String) -> Result<(), String> {
     .map_err(|e| e.to_string())?
 }
 
+fn focus_macro_input() -> Result<(), String> {
+    #[cfg(target_os = "windows")]
+    if !win32_window::focus_meitu() {
+        return Err("Не удалось активировать окно Meitu для воспроизведения".into());
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn meitu_preview_tap(
+    window: tauri::WebviewWindow,
     x: f32,
     y: f32,
     capture_session_id: Option<String>,
 ) -> Result<Option<u64>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         if !x.is_finite()
             || !y.is_finite()
             || !(0.0..=1.0).contains(&x)
@@ -2166,6 +2175,7 @@ pub async fn meitu_preview_tap(
             return Err("Некорректные координаты".into());
         }
         let adb = adb_path()?;
+        focus_macro_input()?;
         let frame = get_macro_input_frame(&adb)?;
         verify_macro_capture(capture_session_id.as_deref(), frame)?;
         let before = capture_session_id
@@ -2178,11 +2188,14 @@ pub async fn meitu_preview_tap(
         Ok(before)
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string());
+    let _ = window.set_focus();
+    result?
 }
 
 #[tauri::command]
 pub async fn meitu_preview_swipe(
+    window: tauri::WebviewWindow,
     x: f32,
     y: f32,
     x2: f32,
@@ -2190,7 +2203,7 @@ pub async fn meitu_preview_swipe(
     duration_ms: u64,
     capture_session_id: Option<String>,
 ) -> Result<Option<u64>, String> {
-    tauri::async_runtime::spawn_blocking(move || {
+    let result = tauri::async_runtime::spawn_blocking(move || {
         let valid_coord = |value: f32| value.is_finite() && (0.0..=1.0).contains(&value);
         if !valid_coord(x)
             || !valid_coord(y)
@@ -2201,6 +2214,7 @@ pub async fn meitu_preview_swipe(
             return Err("Некорректные координаты".into());
         }
         let adb = adb_path()?;
+        focus_macro_input()?;
         let frame = get_macro_input_frame(&adb)?;
         verify_macro_capture(capture_session_id.as_deref(), frame)?;
         let before = capture_session_id.as_deref().and_then(crate::commands::meitu_live_capture::macro_capture_sequence);
@@ -2214,7 +2228,9 @@ pub async fn meitu_preview_swipe(
         Ok(before)
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string());
+    let _ = window.set_focus();
+    result?
 }
 
 #[derive(Deserialize)]
@@ -2333,10 +2349,7 @@ pub async fn replay_meitu_macro(
         }
         let adb = adb_path()?;
         let replay = ActiveReplay::start()?;
-        #[cfg(target_os = "windows")]
-        if !win32_window::focus_meitu() {
-            return Err("Не удалось активировать окно Meitu для воспроизведения".into());
-        }
+        focus_macro_input()?;
         let count = steps.len();
         let budget = steps.iter().map(MeituMacroStep::planned_ms).sum();
         let mut completed = 0;
