@@ -3,6 +3,7 @@
 /dist/
 /logs/
 /platform-tools/
+/src-tauri/gen/schemas/
 /wsa/
 
 # Documentation

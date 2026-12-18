@@ -141,7 +141,7 @@ mod tests {
 
         for row in rgba.chunks_exact(width * 4) {
             assert_eq!(&row[..8], &[0, 0, 0, 255, 255, 255, 255, 255]);
-            for red in row[(width - 2) * 4..].chunks_exact(4) {
+            for red in row[(width - 2) * 4..].as_chunks::<4>().0 {
                 assert!(red[0] >= 250 && red[1] <= 2 && red[2] <= 2);
                 assert_eq!(red[3], 255);
             }

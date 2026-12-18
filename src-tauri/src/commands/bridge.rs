@@ -642,7 +642,10 @@ fn ensure_meitu_resizable(adb: &Path) {
             change,
             "com.mt.mtxx.mtxx",
         ]);
-        let result = run_command(&mut cmd, std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
+        let result = run_command(
+            &mut cmd,
+            std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS),
+        );
         if !result.success {
             diag(&format!(
                 "am compat {action} {change}: {}",
@@ -665,7 +668,10 @@ fn force_editor_fullscreen(adb: &Path, root_task: u32) {
         "374",
         "805",
     ]);
-    let result = run_command(&mut cmd, std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
+    let result = run_command(
+        &mut cmd,
+        std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS),
+    );
     diag(&format!(
         "editor window: display={} task={root_task} -> resize 374x805, {}",
         display_id().unwrap_or_default(),
@@ -1121,14 +1127,13 @@ fn run_meitu_input(
     let result = run_command(&mut command, timeout);
     let message = format!(
         "display={display} input {args:?}: exit_code={:?} stdout={:?} stderr={:?} timed_out={}",
-        result.exit_code, result.stdout.trim(), result.stderr.trim(), result.timed_out
+        result.exit_code,
+        result.stdout.trim(),
+        result.stderr.trim(),
+        result.timed_out
     );
     diag(&message);
-    if result.success {
-        Ok(())
-    } else {
-        Err(message)
-    }
+    if result.success { Ok(()) } else { Err(message) }
 }
 
 enum PointerGesture {
@@ -1143,9 +1148,8 @@ enum PointerGesture {
 impl PointerGesture {
     fn input_args(&self) -> Result<Vec<String>, String> {
         use super::meitu_video::{HEIGHT, WIDTH};
-        let valid = |[x, y]: [i32; 2]| {
-            (0..WIDTH as i32).contains(&x) && (0..HEIGHT as i32).contains(&y)
-        };
+        let valid =
+            |[x, y]: [i32; 2]| (0..WIDTH as i32).contains(&x) && (0..HEIGHT as i32).contains(&y);
         match *self {
             Self::Tap([x, y]) if valid([x, y]) => {
                 Ok(vec!["tap".into(), x.to_string(), y.to_string()])
@@ -1815,7 +1819,7 @@ pub async fn save_meitu_photo(
     let project_scenario = project_scenario.unwrap_or(false);
     use tauri::Manager;
     let diagnostic_root = app.path().app_log_dir().ok();
-    let result = tauri::async_runtime::spawn_blocking(move || {
+    tauri::async_runtime::spawn_blocking(move || {
         let _operation = MEITU_OPERATION
             .try_lock()
             .map_err(|_| "Meitu operation already in progress")?;
@@ -1850,9 +1854,7 @@ pub async fn save_meitu_photo(
         })
     })
     .await
-    .map_err(|e| e.to_string())?;
-
-    result
+    .map_err(|e| e.to_string())?
 }
 
 fn verify_macro_capture(id: Option<&str>, frame: [i32; 4]) -> Result<(), String> {

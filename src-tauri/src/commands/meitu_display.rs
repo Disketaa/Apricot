@@ -207,7 +207,10 @@ impl Drop for AndroidDisplay {
                 args.extend(["put", "global", STAY_AWAKE_SETTING, &previous]);
             }
             if let Err(error) = self.command(&args) {
-                eprintln!("[android] display={} restoring stay-awake setting: {error}", self.id);
+                eprintln!(
+                    "[android] display={} restoring stay-awake setting: {error}",
+                    self.id
+                );
             }
         }
     }

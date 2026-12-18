@@ -150,14 +150,14 @@ export const useMeituLiveCapture = (
 
   const waitForDimensions = async (width: number, height: number) => {
     const deadline = performance.now() + 8000;
-    const id = sessionId.current;
+    const captureId = sessionId.current;
     let nextRefresh = 0;
     while (performance.now() < deadline) {
       if (captureError.current) throw new Error(captureError.current);
       if (ready.current && canvas.current?.width === width && canvas.current.height === height)
         return;
       if (ready.current && performance.now() >= nextRefresh) {
-        await refreshMeituCaptureGeometry(id).catch(() => undefined);
+        await refreshMeituCaptureGeometry(captureId).catch(() => undefined);
         nextRefresh = performance.now() + 500;
       }
       await new Promise((resolve) => window.setTimeout(resolve, 25));
