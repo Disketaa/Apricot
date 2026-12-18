@@ -1,5 +1,5 @@
 import type { PhotoItem, Project } from "@shared/types";
-import { invoke } from "@tauri-apps/api/core";
+import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
 export interface MeituProgress {
@@ -138,20 +138,33 @@ export const swipeMeituPreview = (
     durationMs,
     captureSessionId,
   });
+interface ReplayStepProgress {
+  index: number;
+  completed: boolean;
+}
+
+export const cancelMeituReplay = () => loggedInvoke<void>("cancel_meitu_replay");
+
 export const replayMeituMacro = (
   steps: MeituMacroStep[],
   width: number,
   height: number,
-  captureSessionId?: string,
-  projectProgress?: ProjectReplayProgress
-) =>
-  loggedInvoke<void>("replay_meitu_macro", {
+  options: {
+    captureSessionId?: string;
+    projectProgress?: ProjectReplayProgress;
+    onStep?: (progress: ReplayStepProgress) => void;
+  } = {}
+) => {
+  const stepProgress = new Channel<ReplayStepProgress>(options.onStep);
+  return loggedInvoke<void>("replay_meitu_macro", {
     steps,
     width,
     height,
-    captureSessionId,
-    projectProgress,
+    captureSessionId: options.captureSessionId,
+    projectProgress: options.projectProgress,
+    stepProgress,
   });
+};
 
 export const getMacroReferencePhoto = () => loggedInvoke<string>("macro_reference_photo");
 export const checkBridgeStatus = () => loggedInvoke<BridgeStatus>("check_bridge_status");

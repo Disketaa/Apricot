@@ -39,6 +39,7 @@ pub fn run() {
             commands::bridge::meitu_preview_tap,
             commands::bridge::meitu_preview_swipe,
             commands::bridge::replay_meitu_macro,
+            commands::bridge::cancel_meitu_replay,
             commands::bridge::stop_meitu,
             commands::bridge::start_meitu_project_batch,
             commands::bridge::confirm_meitu_project_export,

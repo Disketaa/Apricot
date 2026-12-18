@@ -2003,10 +2003,6 @@ pub async fn open_photo_in_meitu(
     })
     .await
     .map_err(|e| e.to_string());
-    #[cfg(target_os = "windows")]
-    if project_scenario && !win32_window::focus_meitu() {
-        diag("Could not focus Meitu for project replay");
-    }
     if small
         && !project_scenario
         && let Err(error) = window.set_focus()
@@ -2277,6 +2273,50 @@ impl ProjectReplayProgress {
     }
 }
 
+#[derive(Clone, Serialize)]
+pub struct ReplayStepProgress {
+    index: usize,
+    completed: bool,
+}
+
+static ACTIVE_REPLAY: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+
+struct ActiveReplay;
+
+impl ActiveReplay {
+    fn start() -> Result<Self, String> {
+        let mut active = ACTIVE_REPLAY.lock().map_err(|e| e.to_string())?;
+        if active.is_some() {
+            return Err("Meitu уже воспроизводит сценарий".into());
+        }
+        *active = Some(false);
+        Ok(Self)
+    }
+
+    fn cancelled(&self) -> bool {
+        ACTIVE_REPLAY
+            .lock()
+            .map_or(true, |active| *active == Some(true))
+    }
+}
+
+impl Drop for ActiveReplay {
+    fn drop(&mut self) {
+        if let Ok(mut active) = ACTIVE_REPLAY.lock() {
+            *active = None;
+        }
+    }
+}
+
+#[tauri::command]
+pub fn cancel_meitu_replay() -> Result<(), String> {
+    let mut active = ACTIVE_REPLAY.lock().map_err(|e| e.to_string())?;
+    if let Some(cancelled) = active.as_mut() {
+        *cancelled = true;
+    }
+    Ok(())
+}
+
 #[tauri::command]
 pub async fn replay_meitu_macro(
     app: tauri::AppHandle,
@@ -2285,12 +2325,18 @@ pub async fn replay_meitu_macro(
     height: i32,
     capture_session_id: Option<String>,
     project_progress: Option<ProjectReplayProgress>,
+    step_progress: tauri::ipc::Channel<ReplayStepProgress>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         if steps.is_empty() || steps.len() > 200 {
             return Err("Макрос должен содержать от 1 до 200 шагов".into());
         }
         let adb = adb_path()?;
+        let replay = ActiveReplay::start()?;
+        #[cfg(target_os = "windows")]
+        if !win32_window::focus_meitu() {
+            return Err("Не удалось активировать окно Meitu для воспроизведения".into());
+        }
         let count = steps.len();
         let budget = steps.iter().map(MeituMacroStep::planned_ms).sum();
         let mut completed = 0;
@@ -2303,26 +2349,33 @@ pub async fn replay_meitu_macro(
             {
                 return Err("Некорректный шаг макроса".into());
             }
+            if project_progress.is_none() {
+                let _ = step_progress.send(ReplayStepProgress { index, completed: false });
+            }
             let delay = Duration::from_millis(step.delay_ms);
-            if let Some(progress) = &project_progress {
-                let started = Instant::now();
-                loop {
-                    let waited = started.elapsed().min(delay);
-                    progress.emit(&app, index + 1, count, completed + waited.as_millis() as u64, budget);
-                    let remaining = delay - waited;
-                    if remaining.is_zero() {
-                        break;
-                    }
-                    std::thread::sleep(remaining.min(Duration::from_millis(250)));
+            let started = Instant::now();
+            loop {
+                if replay.cancelled() {
+                    return Ok(());
                 }
-            } else {
-                std::thread::sleep(delay);
+                let waited = started.elapsed().min(delay);
+                if let Some(progress) = &project_progress {
+                    progress.emit(&app, index + 1, count, completed + waited.as_millis() as u64, budget);
+                }
+                let remaining = delay - waited;
+                if remaining.is_zero() {
+                    break;
+                }
+                std::thread::sleep(remaining.min(Duration::from_millis(250)));
             }
             let frame = get_macro_input_frame(&adb)?;
             if frame[2] - frame[0] != width || frame[3] - frame[1] != height {
                 return Err("Размер окна Meitu изменился: повторите настройку макроса".into());
             }
             verify_macro_capture(capture_session_id.as_deref(), frame)?;
+            if replay.cancelled() {
+                return Ok(());
+            }
             match step.step_type.as_deref() {
                 None | Some("tap") => {
                     let (abs_x, abs_y) = if project_progress.is_some() && index + 1 == count {
@@ -2356,6 +2409,9 @@ pub async fn replay_meitu_macro(
                     ));
                 }
                 Some(_) => return Err("Некорректный тип шага макроса".into()),
+            }
+            if project_progress.is_none() {
+                let _ = step_progress.send(ReplayStepProgress { index, completed: true });
             }
             completed += step.planned_ms();
             if let Some(progress) = &project_progress {

@@ -120,11 +120,13 @@ export async function runProjectScenarios(
             etaSeconds: Math.ceil((plannedMs - completedMs + scenario.plannedMs) / 1000),
             determinate: true,
           });
-          await replayMeituMacro(scenario.steps, scenario.width, scenario.height, undefined, {
-            stage: scenario.name,
-            startPercent,
-            endPercent,
-            remainingMs: plannedMs - completedMs,
+          await replayMeituMacro(scenario.steps, scenario.width, scenario.height, {
+            projectProgress: {
+              stage: scenario.name,
+              startPercent,
+              endPercent,
+              remainingMs: plannedMs - completedMs,
+            },
           });
         }
 

@@ -5,6 +5,7 @@ import {
 } from "@features/macro-appearance/macroAppearance";
 import { MacroAppearanceDialog } from "@features/macro-appearance/MacroAppearanceDialog";
 import {
+  cancelMeituReplay,
   getMacroReferencePhoto,
   onMeituProgress,
   openPhotoInMeitu,
@@ -217,7 +218,6 @@ export const MeituMacroPanel: React.FC = () => {
   const [replaying, setReplaying] = useState(false);
   const [openingMode, setOpeningMode] = useState<"recording" | "preview" | null>(null);
   const cancelReplay = useRef(false);
-  const wakeReplay = useRef<(() => void) | null>(null);
   const [replayCompletedIds, setReplayCompletedIds] = useState<string[] | null>(null);
   const activeReplayRow = useRef<HTMLDivElement>(null);
   const [focusedStepId, setFocusedStepId] = useState<string | null>(null);
@@ -578,46 +578,29 @@ export const MeituMacroPanel: React.FC = () => {
     setError("");
     try {
       console.log("[Apricot][scenario] запуск сценария:", steps.length, "шагов");
-      if (!cancelReplay.current) {
-        await waitPreviewSettled(liveCapture.canvas.current);
-        console.info("[Apricot][scenario] загрузчик скрыт:", Date.now());
+      await waitPreviewSettled(liveCapture.canvas.current);
+      if (cancelReplay.current) return;
+      if (!liveCapture.ready.current || !liveCapture.sessionId.current) {
+        throw new Error("Захват Meitu недоступен. Воспроизведение остановлено.");
       }
-      for (const [index, step] of steps.entries()) {
-        if (cancelReplay.current) break;
-        setReplayStepId(actionIds[index]);
-        await new Promise<void>((resolve) => {
-          const timer = window.setTimeout(resolve, step.delayMs);
-          wakeReplay.current = () => {
-            window.clearTimeout(timer);
-            resolve();
-          };
-        });
-        wakeReplay.current = null;
-        if (cancelReplay.current) break;
-        if (!liveCapture.ready.current) {
-          throw new Error("Захват Meitu недоступен. Воспроизведение остановлено.");
-        }
-        const surface = liveCapture.canvas.current;
-        if (!surface || surface.width !== macro.width || surface.height !== macro.height) {
-          throw new Error("Размер захвата Meitu изменился. Воспроизведение остановлено.");
-        }
-        if (index === 0)
-          console.info("[Apricot][scenario] первое действие отправлено:", Date.now());
-        await replayMeituMacro(
-          [{ ...step, delayMs: 0 }],
-          macro.width,
-          macro.height,
-          liveCapture.sessionId.current
-        );
-        setReplayCompletedIds((ids) => [...(ids ?? []), actionIds[index]]);
-        if (index === 0) console.info("[Apricot][scenario] первое действие выполнено:", Date.now());
-      }
+      await replayMeituMacro(steps, macro.width, macro.height, {
+        captureSessionId: liveCapture.sessionId.current,
+        onStep: ({ index, completed }) => {
+          if (cancelReplay.current) {
+            if (index === 0 && !completed) void cancelMeituReplay().catch(() => undefined);
+            return;
+          }
+          const id = actionIds[index];
+          if (!id) return;
+          if (completed) setReplayCompletedIds((ids) => [...(ids ?? []), id]);
+          else setReplayStepId(id);
+        },
+      });
     } catch (e) {
       console.error("[Apricot][scenario] сценарий не выполнился:", e);
       setError(String(e));
     } finally {
       setReplayStepId(null);
-      wakeReplay.current = null;
       try {
         await stopMeitu();
         setSessionMode(null);
@@ -1055,7 +1038,9 @@ export const MeituMacroPanel: React.FC = () => {
                         onClick={() => {
                           if (replaying) {
                             cancelReplay.current = true;
-                            wakeReplay.current?.();
+                            void cancelMeituReplay().catch((cancelError: unknown) =>
+                              setError(String(cancelError))
+                            );
                           } else if (sessionMode === "preview") void close();
                           else void run();
                         }}
