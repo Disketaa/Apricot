@@ -614,10 +614,44 @@ fn inspect_calibration_window(
 }
 
 // The scrcpy virtual display on WSA defaults to freeform windowing, so a
-// plainly launched activity gets the default freeform bounds (~220x299)
-// instead of covering the 374x806 display. `am task resize` forces the task
-// bounds to the full display; verified to be permitted to the shell user on
-// this build (unlike `am start --windowingMode 1`, which is denied).
+// plainly launched activity gets the default freeform bounds (~220x299).
+// Meitu additionally ships a FORCE_NON_RESIZE_APP compat override, so a bare
+// `am task resize` only enters size compatibility mode (window keeps its
+// 220x298 aspect and is scaled up to 374x508, breaking macro coordinates).
+// The combination below restores real resizability first, then forces the
+// task bounds to the full display. Verified on this build:
+//   am compat enable 174042936 (FORCE_RESIZE_APP)
+//   am compat disable 181136395 (FORCE_NON_RESIZE_APP)
+//   am task resize <rootTaskId> 0 0 374 805
+// unlike `am start --windowingMode 1`, which is ignored on freeform displays.
+const MEITU_COMPAT_FORCE_RESIZE: &str = "174042936";
+const MEITU_COMPAT_FORCE_NON_RESIZE: &str = "181136395";
+
+fn ensure_meitu_resizable(adb: &Path) {
+    for (change, action) in [
+        (MEITU_COMPAT_FORCE_RESIZE, "enable"),
+        (MEITU_COMPAT_FORCE_NON_RESIZE, "disable"),
+    ] {
+        let mut cmd = adb_cmd(adb);
+        cmd.args([
+            "shell",
+            "am",
+            "compat",
+            action,
+            "--no-kill",
+            change,
+            "com.mt.mtxx.mtxx",
+        ]);
+        let result = run_command(&mut cmd, std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
+        if !result.success {
+            diag(&format!(
+                "am compat {action} {change}: {}",
+                describe_result(&result)
+            ));
+        }
+    }
+}
+
 fn force_editor_fullscreen(adb: &Path, root_task: u32) {
     let mut cmd = adb_cmd(adb);
     cmd.args([
@@ -629,11 +663,11 @@ fn force_editor_fullscreen(adb: &Path, root_task: u32) {
         "0",
         "0",
         "374",
-        "806",
+        "805",
     ]);
     let result = run_command(&mut cmd, std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
     diag(&format!(
-        "freeform window: display={} task={root_task} -> resize 374x806, {}",
+        "editor window: display={} task={root_task} -> resize 374x805, {}",
         display_id().unwrap_or_default(),
         if result.success { "ok" } else { "failed" }
     ));
@@ -1477,9 +1511,12 @@ pub async fn open_photo_in_meitu(
                                     last_mismatch = Some(message);
                                 }
                                 // The editor runs in WSA freeform windowing with
-                                // default bounds; force fullscreen once per task.
+                                // default bounds and a FORCE_NON_RESIZE_APP
+                                // compat override; restore resizability once,
+                                // then force fullscreen bounds once per task.
                                 match state.editor_root_task {
                                     Some(task) if resized_tasks.insert(task) => {
+                                        ensure_meitu_resizable(&adb);
                                         force_editor_fullscreen(&adb, task);
                                     }
                                     Some(_) => {}
