@@ -769,19 +769,144 @@ fn inspect_meitu_windows(adb: &Path) -> Result<([i32; 4], Option<[i32; 4]>), Str
     ))
 }
 
-// One bounded dumpsys snapshot for calibration: editor visibility/surface,
-// its frame, and any other visible Meitu window (unknown dialog).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum EditorState {
+    EditorMissing,
+    EditorInitializing,
+    EditorGeometryMismatch,
+    EditorBlockedByDialog,
+    EditorReady,
+}
+
+struct EditorWindowInfo {
+    frame: Option<[i32; 4]>,
+    surface: bool,
+    visible: bool,
+    window: Option<String>,
+    root_task: Option<u32>,
+}
+
 struct CalibrationWindowState {
+    state: EditorState,
     editor_frame: Option<[i32; 4]>,
     editor_surface: bool,
     editor_window: Option<String>,
     editor_root_task: Option<u32>,
-    unknown_dialog: Option<String>,
+    blocking_dialog: Option<String>,
+}
+
+fn editor_activity_section(section: &str) -> bool {
+    section.lines().next().is_some_and(|first| {
+        first.contains("com.mt.mtxx.mtxx/")
+            && first.contains("com.meitu.mtxx.img.IMGMainActivity")
+    })
+}
+
+fn editor_window_info(section: &str) -> EditorWindowInfo {
+    let window = section
+        .lines()
+        .next()
+        .and_then(|first| first.split_once("Window{"))
+        .and_then(|(_, token)| token.split_whitespace().next())
+        .map(str::to_owned);
+    EditorWindowInfo {
+        frame: parse_window_frame(section),
+        surface: section.contains("mHasSurface=true"),
+        visible: section.contains("mViewVisibility=0x0"),
+        window,
+        root_task: root_task_from_section(section),
+    }
+}
+
+fn select_editor_window(dump: &str) -> Option<(usize, EditorWindowInfo)> {
+    let mut selected: Option<(usize, EditorWindowInfo, (bool, bool, i64))> = None;
+    for (index, section) in dump.split("Window #").enumerate().skip(1) {
+        if !editor_activity_section(section) {
+            continue;
+        }
+        let info = editor_window_info(section);
+        let live = info.visible && info.surface && info.frame.is_some();
+        let area = info
+            .frame
+            .map(|frame| (frame[2] - frame[0]) as i64 * (frame[3] - frame[1]) as i64)
+            .unwrap_or(0);
+        let score = (live, info.visible, area);
+        if selected.as_ref().is_none_or(|(_, _, previous)| score > *previous) {
+            selected = Some((index, info, score));
+        }
+    }
+    selected.map(|(index, info, _)| (index, info))
+}
+
+fn blocking_dialog(dump: &str, editor_index: Option<usize>) -> Option<String> {
+    dump.split("Window #")
+        .enumerate()
+        .skip(1)
+        .find_map(|(index, section)| {
+            if Some(index) == editor_index {
+                return None;
+            }
+            match classify_meitu_window(section) {
+                Some(MeituWindow::Dialog { title, .. }) => Some(title),
+                _ => None,
+            }
+        })
+}
+
+fn editor_geometry_matches(frame: [i32; 4], project_scenario: bool) -> bool {
+    frame == EDITOR_FRAME
+        || (project_scenario && frame[2] - frame[0] == 374 && frame[3] - frame[1] == 805)
+}
+
+fn editor_state_from_window(
+    editor: Option<&EditorWindowInfo>,
+    has_blocking_dialog: bool,
+    project_scenario: bool,
+) -> EditorState {
+    let Some(editor) = editor else {
+        return EditorState::EditorMissing;
+    };
+    if !editor.visible || !editor.surface || editor.frame.is_none() {
+        return EditorState::EditorInitializing;
+    }
+    if editor
+        .frame
+        .is_some_and(|frame| !editor_geometry_matches(frame, project_scenario))
+    {
+        return EditorState::EditorGeometryMismatch;
+    }
+    if has_blocking_dialog {
+        return EditorState::EditorBlockedByDialog;
+    }
+    EditorState::EditorReady
+}
+
+fn calibration_window_from_dump(
+    dump: &str,
+    display_id: u32,
+    user_id: u32,
+    project_scenario: bool,
+) -> CalibrationWindowState {
+    let display_windows = windows_for_worker(dump, display_id, user_id);
+    let (editor_index, editor) = select_editor_window(&display_windows)
+        .map(|(index, info)| (Some(index), Some(info)))
+        .unwrap_or((None, None));
+    let dialog = blocking_dialog(&display_windows, editor_index);
+    let state = editor_state_from_window(editor.as_ref(), dialog.is_some(), project_scenario);
+    CalibrationWindowState {
+        state,
+        editor_frame: editor.as_ref().and_then(|info| info.frame),
+        editor_surface: editor.as_ref().is_some_and(|info| info.surface),
+        editor_window: editor.as_ref().and_then(|info| info.window.clone()),
+        editor_root_task: editor.as_ref().and_then(|info| info.root_task),
+        blocking_dialog: dialog,
+    }
 }
 
 fn inspect_calibration_window(
     adb: &Path,
     timeout: std::time::Duration,
+    project_scenario: bool,
 ) -> Result<CalibrationWindowState, String> {
     let mut cmd = adb_cmd(adb);
     cmd.args(["shell", "dumpsys", "window", "windows"]);
@@ -793,48 +918,12 @@ fn inspect_calibration_window(
             describe_result(&result)
         ));
     }
-    // Same live-window rules as parse_meitu_windows, via the shared classifier.
-    let display_windows = windows_for_worker(
+    Ok(calibration_window_from_dump(
         &result.stdout,
         display_id()?,
         worker::user(),
-    );
-    let editor = largest_editor_window(&display_windows);
-    let editor_window = editor.and_then(|(selected, _)| {
-        display_windows
-            .split("Window #")
-            .find_map(|section| match classify_meitu_window(section) {
-                Some(MeituWindow::Editor { frame }) if frame == selected => {
-                    let (_, token) = section.lines().next()?.split_once("Window{")?;
-                    token.split_whitespace().next().map(str::to_owned)
-                }
-                _ => None,
-            })
-    });
-    let editor_root_task = editor.and_then(|(selected, _)| {
-        display_windows
-            .split("Window #")
-            .find_map(|section| match classify_meitu_window(section) {
-                Some(MeituWindow::Editor { frame }) if frame == selected => {
-                    root_task_from_section(section)
-                }
-                _ => None,
-            })
-    });
-    let mut unknown_dialog: Option<String> = None;
-    for section in display_windows.split("Window #") {
-        if let Some(MeituWindow::Dialog { title, .. }) = classify_meitu_window(section) {
-            unknown_dialog = Some(title);
-            break;
-        }
-    }
-    Ok(CalibrationWindowState {
-        editor_frame: editor.map(|(frame, _)| frame),
-        editor_surface: editor.is_some(),
-        editor_window,
-        editor_root_task,
-        unknown_dialog,
-    })
+        project_scenario,
+    ))
 }
 
 // The scrcpy virtual display on WSA defaults to freeform windowing, so a
@@ -974,9 +1063,54 @@ fn read_macro_editor_ui(adb: &Path, timeout: std::time::Duration) -> Option<Stri
         .then_some(result.stdout)
 }
 
-fn inspect_macro_editor_ui(adb: &Path, timeout: Duration) -> MacroEditorUi {
-    read_macro_editor_ui(adb, timeout)
-        .map_or(MacroEditorUi::Loading, |xml| classify_macro_editor_ui(&xml))
+fn hierarchy_ui_status(xml: Option<String>) -> Result<MacroEditorUi, String> {
+    xml.map(|xml| classify_macro_editor_ui(&xml))
+        .ok_or_else(|| "hierarchy unavailable or timed out".into())
+}
+
+fn editor_state_after_hierarchy(
+    window_state: EditorState,
+    hierarchy: &Result<MacroEditorUi, String>,
+) -> EditorState {
+    match hierarchy {
+        Ok(MacroEditorUi::RestoreDialog) => EditorState::EditorBlockedByDialog,
+        Ok(_) => window_state,
+        Err(_) if window_state == EditorState::EditorReady => EditorState::EditorInitializing,
+        Err(_) => window_state,
+    }
+}
+
+fn inspect_macro_editor_ui(adb: &Path, timeout: Duration) -> Result<MacroEditorUi, String> {
+    hierarchy_ui_status(read_macro_editor_ui(adb, timeout))
+}
+
+fn log_editor_state(
+    state: EditorState,
+    task: Option<u32>,
+    frame: Option<[i32; 4]>,
+    surface: bool,
+    blocking_dialog: Option<&str>,
+    last_message: &mut Option<String>,
+) {
+    let task = task.map(|task| task.to_string()).unwrap_or_else(|| "unknown".into());
+    let frame = frame
+        .map(|frame| format!("{frame:?}"))
+        .unwrap_or_else(|| "unknown".into());
+    let message = format!(
+        "[editor.state] worker={} user={} display={} state={:?} task={} frame={} surface={} blocking_dialog={}",
+        worker::index(),
+        worker::user(),
+        display_id().unwrap_or_default(),
+        state,
+        task,
+        frame,
+        surface,
+        blocking_dialog.unwrap_or("none")
+    );
+    if last_message.as_deref() != Some(message.as_str()) {
+        eprintln!("{message}");
+        *last_message = Some(message);
+    }
 }
 fn meitu_control_point(xml: &str, labels: &[&str], frame: [i32; 4]) -> Option<(i32, i32)> {
     meitu_node_point(xml, frame, |attrs| {
@@ -1241,7 +1375,8 @@ fn macro_photo_patch_is_ready(patch: &[u8]) -> bool {
 // - title contains `com.mt.mtxx.mtxx/com.meitu.mtxx.img.IMGMainActivity`
 // - `mViewVisibility=0x0`
 // - `mHasSurface=true`
-// - `ty=BASE_APPLICATION` (activity window, not a dialog)
+// - the title identifies `IMGMainActivity`, independently of WSA's
+//   `APPLICATION`/`BASE_APPLICATION` window type
 // plus a parseable frame. Ghost windows left after a relaunch fail the
 // surface/visibility rules and must never be tapped. In macro-recording mode
 // the caller additionally requires the 374x805 editor geometry; the legacy
@@ -1261,25 +1396,26 @@ fn classify_meitu_window(section: &str) -> Option<MeituWindow> {
     if !first.contains("com.mt.mtxx.mtxx/") {
         return None;
     }
-    // Dialogs are APPLICATION-type windows (wrapxwrap/CENTER); activities of
-    // the task stack (MainActivity, splash, editor) are BASE_APPLICATION.
-    // Window size is not used for identification.
-    let is_base = section.contains("ty=BASE_APPLICATION");
     let surface = section.contains("mHasSurface=true");
-    if !is_base && section.contains("mViewVisibility=0x0") {
-        return surface.then(|| MeituWindow::Dialog {
+    let visible = section.contains("mViewVisibility=0x0");
+    // IMGMainActivity is the editor even when WSA reports APPLICATION instead
+    // of BASE_APPLICATION. It must never become a dialog by title alone.
+    if first.contains("com.meitu.mtxx.img.IMGMainActivity") {
+        return (visible && surface)
+            .then(|| parse_window_frame(section))
+            .flatten()
+            .map(|frame| MeituWindow::Editor { frame });
+    }
+    // A blocking dialog is a different, visible window with a surface.
+    // Hidden/ghost windows and the main activity are not blocking dialogs.
+    let is_base = section.contains("ty=BASE_APPLICATION");
+    if !is_base && visible && surface {
+        return Some(MeituWindow::Dialog {
             frame: parse_window_frame(section),
             title: first.trim().to_string(),
         });
     }
-    if first.contains("com.meitu.mtxx.img.IMGMainActivity")
-        && section.contains("mViewVisibility=0x0")
-        && surface
-    {
-        parse_window_frame(section).map(|frame| MeituWindow::Editor { frame })
-    } else {
-        None
-    }
+    None
 }
 
 // `rootTaskId` from a `Window #` section of `dumpsys window windows`; the
@@ -1660,7 +1796,11 @@ pub async fn open_photo_in_meitu(
 
         emit_open_stage("Открытие редактора Meitu...", 40, 8);
         let previous_editor = if project_scenario {
-            let state = inspect_calibration_window(&adb, Duration::from_secs(COMMAND_TIMEOUT_SECS))?;
+            let state = inspect_calibration_window(
+                &adb,
+                Duration::from_secs(COMMAND_TIMEOUT_SECS),
+                project_scenario,
+            )?;
             state.editor_window
         } else { None };
         let intent_started = std::time::Instant::now();
@@ -1719,6 +1859,10 @@ pub async fn open_photo_in_meitu(
             let mut last_mismatch: Option<String> = None;
             let mut resized_tasks: std::collections::HashSet<u32> =
                 std::collections::HashSet::new();
+            let mut last_editor_log = None;
+            let mut last_confirmed_state = EditorState::EditorMissing;
+            let mut last_unmet_condition = "IMGMainActivity not observed".to_string();
+            let mut hierarchy_error = None;
             while std::time::Instant::now() < deadline {
                 // Discard the checkpoint if the exact geometry or editor readiness is lost.
                 let checkpoint = preview_checkpoint.take();
@@ -1729,24 +1873,57 @@ pub async fn open_photo_in_meitu(
                 }
                 let dump_timeout = remaining
                     .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
-                match inspect_calibration_window(&adb, dump_timeout) {
+                match inspect_calibration_window(&adb, dump_timeout, project_scenario) {
                     Ok(state) => {
-                        if previous_editor.is_some() && state.editor_window == previous_editor {
-                            previous = None;
-                            continue;
+                        last_confirmed_state = state.state;
+                        log_editor_state(
+                            state.state,
+                            state.editor_root_task,
+                            state.editor_frame,
+                            state.editor_surface,
+                            state.blocking_dialog.as_deref(),
+                            &mut last_editor_log,
+                        );
+                        last_unmet_condition = match state.state {
+                            EditorState::EditorMissing => "IMGMainActivity not observed",
+                            EditorState::EditorInitializing => "editor surface/frame is initializing",
+                            EditorState::EditorGeometryMismatch => "editor geometry is not 374x805",
+                            EditorState::EditorBlockedByDialog => "blocking dialog is visible",
+                            EditorState::EditorReady => "waiting for stable fresh editor frame",
                         }
-                        if let (Some(_), Some(dialog)) =
-                            (state.editor_frame, &state.unknown_dialog)
-                        {
-                            let remaining = deadline.saturating_duration_since(std::time::Instant::now())
-                                .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
-                            if remaining.is_zero() { break; }
+                        .to_string();
 
-                            let ui = inspect_macro_editor_ui(&adb, remaining);
-                            if ui == MacroEditorUi::RestoreDialog
-                                && last_back.is_none_or(|sent| sent.elapsed() >= std::time::Duration::from_secs(2)) {
+                        // Geometry is independent of dialogs and hierarchy. Apply the
+                        // existing compat/resize path before waiting for a dialog.
+                        if state.editor_surface
+                            && state.editor_frame.is_some_and(|frame| {
+                                !editor_geometry_matches(frame, project_scenario)
+                            })
+                        {
+                            if let Some(task) = state.editor_root_task {
+                                if resized_tasks.insert(task) {
+                                    ensure_meitu_resizable(&adb);
+                                    force_editor_fullscreen(&adb, task);
+                                }
+                            }
+                        }
+
+                        if let Some(dialog) = state.blocking_dialog.as_deref() {
+                            last_confirmed_state = EditorState::EditorBlockedByDialog;
+                            last_unmet_condition = format!("close blocking dialog: {dialog}");
+                            log_editor_state(
+                                EditorState::EditorBlockedByDialog,
+                                state.editor_root_task,
+                                state.editor_frame,
+                                state.editor_surface,
+                                Some(dialog),
+                                &mut last_editor_log,
+                            );
+                            if last_back.is_none_or(|sent| {
+                                sent.elapsed() >= std::time::Duration::from_secs(2)
+                            }) {
                                 diag(&format!(
-                                    "{} диалог восстановления Meitu, нажимаем Back: {dialog}",
+                                    "{} диалог Meitu, нажимаем Back: {dialog}",
                                     worker_context()
                                 ));
                                 let mut back = adb_cmd(&adb);
@@ -1756,12 +1933,19 @@ pub async fn open_photo_in_meitu(
                                 if remaining.is_zero() { break; }
                                 let _ = run_command(&mut back, remaining);
                                 last_back = Some(std::time::Instant::now());
-                            } else if ui != MacroEditorUi::RestoreDialog {
-                                diag(&format!(
-                                    "{} ожидаем закрытия диалога Meitu: {dialog}",
-                                    worker_context()
-                                ));
                             }
+                            previous = None;
+                            continue;
+                        }
+
+                        if previous_editor.is_some() && state.editor_window == previous_editor {
+                            previous = None;
+                            continue;
+                        }
+                        if matches!(
+                            state.state,
+                            EditorState::EditorMissing | EditorState::EditorInitializing
+                        ) {
                             previous = None;
                             continue;
                         }
@@ -1784,32 +1968,57 @@ pub async fn open_photo_in_meitu(
                                     805,
                                 ));
                                 emit_open_stage("Проверка готовности редактора...", 65, 6);
-                                let ui_timeout = deadline.saturating_duration_since(std::time::Instant::now())
-                                    .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
-                                if ui_timeout.is_zero() { break; }
-                                match inspect_macro_editor_ui(&adb, ui_timeout) {
-                                    MacroEditorUi::RestoreDialog => {
-                                        if last_back.is_none_or(|sent| sent.elapsed() >= std::time::Duration::from_secs(2)) {
-                                            diag(&format!(
-                                                "{} Meitu restore dialog detected in UI hierarchy; sending Android Back",
-                                                worker_context()
-                                            ));
-                                            let mut back = adb_cmd(&adb);
-                                            back.args(["shell", "input", "-d", &display_id()?.to_string(), "keyevent", "4"]);
-                                            let remaining = deadline.saturating_duration_since(std::time::Instant::now())
-                                                .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
-                                            if remaining.is_zero() { break; }
-                                            let _ = run_command(&mut back, remaining);
-                                            last_back = Some(std::time::Instant::now());
+                                if hierarchy_error.is_none() {
+                                    let ui_timeout = deadline.saturating_duration_since(std::time::Instant::now())
+                                        .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
+                                    if ui_timeout.is_zero() { break; }
+                                    let hierarchy = inspect_macro_editor_ui(&adb, ui_timeout);
+                                    last_confirmed_state =
+                                        editor_state_after_hierarchy(state.state, &hierarchy);
+                                    match hierarchy {
+                                        Ok(MacroEditorUi::RestoreDialog) => {
+                                            last_unmet_condition = "restore dialog is visible".into();
+                                            log_editor_state(
+                                                EditorState::EditorBlockedByDialog,
+                                                state.editor_root_task,
+                                                state.editor_frame,
+                                                state.editor_surface,
+                                                Some("restore dialog"),
+                                                &mut last_editor_log,
+                                            );
+                                            if last_back.is_none_or(|sent| {
+                                                sent.elapsed() >= std::time::Duration::from_secs(2)
+                                            }) {
+                                                diag(&format!(
+                                                    "{} Meitu restore dialog detected in UI hierarchy; sending Android Back",
+                                                    worker_context()
+                                                ));
+                                                let mut back = adb_cmd(&adb);
+                                                back.args(["shell", "input", "-d", &display_id()?.to_string(), "keyevent", "4"]);
+                                                let remaining = deadline.saturating_duration_since(std::time::Instant::now())
+                                                    .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
+                                                if remaining.is_zero() { break; }
+                                                let _ = run_command(&mut back, remaining);
+                                                last_back = Some(std::time::Instant::now());
+                                            }
+                                            previous = None;
+                                            continue;
                                         }
-                                        previous = None;
-                                        continue;
+                                        Ok(MacroEditorUi::Loading) => {
+                                            last_confirmed_state = EditorState::EditorInitializing;
+                                            last_unmet_condition = "editor UI controls are loading".into();
+                                            previous = None;
+                                            continue;
+                                        }
+                                        Ok(MacroEditorUi::Ready) => {}
+                                        Err(error) => {
+                                            // A hierarchy timeout is not a dialog. Keep the
+                                            // window/frame path, but do not retry hierarchy.
+                                            hierarchy_error = Some(error.clone());
+                                            last_unmet_condition =
+                                                "waiting for stable fresh editor frame".into();
+                                        }
                                     }
-                                    MacroEditorUi::Loading => {
-                                        previous = None;
-                                        continue;
-                                    }
-                                    MacroEditorUi::Ready => {}
                                 }
                                 emit_open_stage("Стабилизация кадра фото...", 78, 4);
                                 let remaining = deadline.saturating_duration_since(std::time::Instant::now())
@@ -1879,12 +2088,12 @@ pub async fn open_photo_in_meitu(
                                 previous = None;
                             }
                             None => {
-                                diag(&format!("{} редактор Meitu ещё не видим", worker_context()));
                                 previous = None;
                             }
                         }
                     }
                     Err(e) => {
+                        last_unmet_condition = format!("window snapshot unavailable: {e}");
                         let message = format!(
                             "{} граница окна Meitu недоступна: {e}",
                             worker_context()
@@ -1897,23 +2106,26 @@ pub async fn open_photo_in_meitu(
                     }
                 }
             }
-            let (frame, sequence) = stable_frame.ok_or_else(|| {
-                let actual = match last_actual {
-                    Some((w, h)) => format!("{w}x{h}"),
-                    None => "неизвестен".to_string(),
-                };
-                diag(&format!(
-                    "ОШИБКА: {} готовность редактора Meitu не подтверждена за 30 с: ожидался {}x{}, последний фактический размер {actual}",
-                    worker_context(),
-                    374,
-                    805
-                ));
-                format!(
-                    "Редактор Meitu не готов за 30 с (ожидалось {}x{}, фактический размер: {actual})",
-                    374,
-                    805
-                )
-            })?;
+            let (frame, sequence) = match stable_frame {
+                Some(value) => value,
+                None => {
+                    let actual = match last_actual {
+                        Some((w, h)) => format!("{w}x{h}"),
+                        None => "неизвестен".to_string(),
+                    };
+                    let hierarchy_note = hierarchy_error
+                        .as_deref()
+                        .map(|error| format!("; hierarchy error={error}"))
+                        .unwrap_or_default();
+                    diag(&format!(
+                        "ОШИБКА: {} готовность редактора Meitu не подтверждена за 30 с: последнее состояние={last_confirmed_state:?}; последний фактический размер={actual}; невыполненное условие={last_unmet_condition}{hierarchy_note}",
+                        worker_context()
+                    ));
+                    return Err(format!(
+                        "Редактор Meitu не готов за 30 с: последнее состояние={last_confirmed_state:?}; последний фактический размер={actual}; невыполненное условие={last_unmet_condition}{hierarchy_note}"
+                    ));
+                }
+            };
             emit_open_stage(if project_scenario { "Редактор готов" } else { "Синхронизация превью..." }, 92, 2);
             eprintln!(
                 "[audit] photo.editor_ready_ms={} {}",
@@ -2179,8 +2391,8 @@ fn verify_macro_capture(id: Option<&str>, frame: [i32; 4]) -> Result<(), String>
 
 fn get_macro_input_frame(adb: &Path) -> Result<[i32; 4], String> {
     let state =
-        inspect_calibration_window(adb, std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS))?;
-    if state.unknown_dialog.is_some() {
+        inspect_calibration_window(adb, std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS), false)?;
+    if state.blocking_dialog.is_some() {
         return Err(format!(
             "{} Поверх редактора Meitu открыт диалог. Закройте его перед продолжением.",
             worker_context()
@@ -2588,6 +2800,65 @@ mod meitu_window_tests {
     }
 
     #[test]
+    fn main_activity_with_application_type_is_not_a_dialog() {
+        let dump = scoped_window(0, 10, 4, ACTIVITY, "APPLICATION", "0,0,374,805");
+        let state = calibration_window_from_dump(&dump, 4, 10, true);
+        assert_eq!(state.state, EditorState::EditorReady);
+        assert!(state.blocking_dialog.is_none());
+    }
+
+    #[test]
+    fn separate_visible_dialog_blocks_editor_readiness() {
+        let editor = scoped_window(0, 10, 4, ACTIVITY, "BASE_APPLICATION", "0,0,374,805");
+        let dialog = scoped_window(
+            1,
+            10,
+            4,
+            "com.mt.mtxx.mtxx/com.meitu.mtxx.img.RestoreDialog",
+            "APPLICATION",
+            "100,100,300,300",
+        );
+        let state = calibration_window_from_dump(&format!("{editor}\n{dialog}"), 4, 10, true);
+        assert_eq!(state.state, EditorState::EditorBlockedByDialog);
+        assert!(state.blocking_dialog.is_some());
+    }
+
+    #[test]
+    fn other_user_and_display_windows_do_not_create_editor_state() {
+        let other_user = scoped_window(0, 0, 4, ACTIVITY, "BASE_APPLICATION", "0,0,374,805");
+        let other_display = scoped_window(1, 10, 8, ACTIVITY, "BASE_APPLICATION", "0,0,374,805");
+        let state = calibration_window_from_dump(
+            &format!("{other_user}\n{other_display}"),
+            4,
+            10,
+            true,
+        );
+        assert_eq!(state.state, EditorState::EditorMissing);
+    }
+
+    #[test]
+    fn hierarchy_timeout_is_not_a_blocking_dialog() {
+        let hierarchy = hierarchy_ui_status(None);
+        assert!(hierarchy.is_err());
+        assert_eq!(
+            editor_state_after_hierarchy(EditorState::EditorReady, &hierarchy),
+            EditorState::EditorInitializing
+        );
+        assert_ne!(
+            editor_state_after_hierarchy(EditorState::EditorReady, &hierarchy),
+            EditorState::EditorBlockedByDialog
+        );
+    }
+
+    #[test]
+    fn incorrect_editor_geometry_is_not_ready() {
+        let dump = scoped_window(0, 10, 4, ACTIVITY, "BASE_APPLICATION", "0,0,374,508");
+        let state = calibration_window_from_dump(&dump, 4, 10, true);
+        assert_eq!(state.state, EditorState::EditorGeometryMismatch);
+        assert_ne!(state.state, EditorState::EditorReady);
+    }
+
+    #[test]
     fn macro_editor_requires_visible_main_controls() {
         let ready = r#"<hierarchy><node package="com.mt.mtxx.mtxx" enabled="true" text="Сохранить"/><node package="com.mt.mtxx.mtxx" enabled="true" text="Эффекты"/><node package="com.mt.mtxx.mtxx" enabled="true" text="Ретушь"/></hierarchy>"#;
         assert_eq!(classify_macro_editor_ui(ready), MacroEditorUi::Ready);
@@ -2655,6 +2926,19 @@ mod meitu_window_tests {
 
     fn editor_window(index: u8, ty: &str, visibility: &str, surface: &str, frame: &str) -> String {
         window(index, ACTIVITY, ty, visibility, surface, frame)
+    }
+
+    fn scoped_window(
+        index: u8,
+        user: u32,
+        display: u32,
+        title: &str,
+        ty: &str,
+        frame: &str,
+    ) -> String {
+        format!(
+            "  Window #{index} Window{{8a2b3c u{user} {title}}}:\n   mDisplayId={display} rootTaskId=392\n   ty={ty}\n   mViewVisibility=0x0\n   mHasSurface=true\n   frame=[{frame}] mFrame=[{frame}]\n"
+        )
     }
 
     #[test]
@@ -2771,7 +3055,7 @@ mod meitu_window_tests {
         );
         let dialog = window(
             1,
-            ACTIVITY,
+            "com.mt.mtxx.mtxx/com.meitu.mtxx.img.RestoreDialog",
             "APPLICATION",
             "mViewVisibility=0x0",
             "mHasSurface=true",
@@ -2794,7 +3078,7 @@ mod meitu_window_tests {
         );
         let dialog = window(
             1,
-            ACTIVITY,
+            "com.mt.mtxx.mtxx/com.meitu.mtxx.img.RestoreDialog",
             "APPLICATION",
             "mViewVisibility=0x8",
             "mHasSurface=true",
