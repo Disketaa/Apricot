@@ -133,13 +133,24 @@ pub async fn start_meitu_project_batch() -> Result<String, String> {
         let _operation = MEITU_OPERATION
             .try_lock()
             .map_err(|_| "Meitu operation already in progress")?;
+        let batch_started = Instant::now();
         let adb = adb_path()?;
+        let phase = Instant::now();
         ensure_adb_connected(&adb)?;
+        eprintln!("[audit] batch.adb_ms={}", phase.elapsed().as_millis());
+        let phase = Instant::now();
         let before = batch_storage(&adb);
+        eprintln!("[audit] batch.storage_ms={}", phase.elapsed().as_millis());
+        let phase = Instant::now();
         force_stop_meitu()?;
+        eprintln!("[audit] batch.stop_ms={}", phase.elapsed().as_millis());
         PROJECT_BATCH.lock().map_err(|e| e.to_string())?.export = None;
+        let phase = Instant::now();
         clear_meitu_session_temp(&adb)?;
+        eprintln!("[audit] batch.clear_ms={}", phase.elapsed().as_millis());
+        let phase = Instant::now();
         ensure_meitu_running(&adb, true)?;
+        eprintln!("[audit] batch.launch_total_ms={} batch.total_ms={}", phase.elapsed().as_millis(), batch_started.elapsed().as_millis());
         Ok(before)
     })
     .await
@@ -158,7 +169,9 @@ pub async fn confirm_meitu_project_export() -> Result<(), String> {
             .export
             .as_deref()
             .ok_or("Нет экспорта Meitu для подтверждения")?;
+        let started = Instant::now();
         remove_android_file(&adb, path)?;
+        eprintln!("[audit] photo.confirm_cleanup_ms={}", started.elapsed().as_millis());
         batch.export = None;
         Ok(())
     })
@@ -245,7 +258,10 @@ pub(crate) fn stop_meitu_on_exit() {
 
 fn ensure_meitu_running(adb: &Path, _small: bool) -> Result<bool, String> {
     ensure_adb_connected(adb)?;
+    let phase = Instant::now();
     let (id, started) = ensure_display(adb)?;
+    eprintln!("[audit] display.ensure_ms={} created={started} display={id}", phase.elapsed().as_millis());
+    let phase = Instant::now();
     if started {
         let mut command = adb_cmd(adb);
         command.args([
@@ -273,6 +289,7 @@ fn ensure_meitu_running(adb: &Path, _small: bool) -> Result<bool, String> {
         }
         std::thread::sleep(Duration::from_millis(40));
     }
+    eprintln!("[audit] launch.activity_and_frame_ms={}", phase.elapsed().as_millis());
     Ok(started)
 }
 #[tauri::command]
@@ -894,7 +911,9 @@ fn recent_meitu_exports(adb: &Path) -> Result<Vec<String>, String> {
 
 fn save_project_scenario_photo(adb: &Path, logs: &mut Vec<String>) -> Result<String, String> {
     let labels = ["Сохранить", "Save"];
+    let export_all = Instant::now();
     let before = recent_meitu_exports(adb)?;
+    eprintln!("[audit] export.inventory_ms={}", export_all.elapsed().as_millis());
     let export_started = Instant::now();
     eprintln!("[export] start display={}", display_id()?);
     let (save, mut confirmed) = start_project_export(adb, logs)?;
@@ -929,6 +948,8 @@ fn save_project_scenario_photo(adb: &Path, logs: &mut Vec<String>) -> Result<Str
                     .map_err(|error| error.to_string())?
                     .as_nanos();
                 let local = directory.join(format!("scenario_{stamp}.{extension}"));
+                eprintln!("[audit] export.save_and_wait_ms={}", export_started.elapsed().as_millis());
+                let pull_started = Instant::now();
                 let mut pull = adb_cmd(adb);
                 pull.args(["pull", remote]).arg(&local);
                 let result = run_command(&mut pull, Duration::from_secs(30));
@@ -936,6 +957,7 @@ fn save_project_scenario_photo(adb: &Path, logs: &mut Vec<String>) -> Result<Str
                     && std::fs::metadata(&local).is_ok_and(|metadata| metadata.len() == size)
                     && image::open(&local).is_ok()
                 {
+                    eprintln!("[audit] export.pull_and_validate_ms={} export.total_ms={}", pull_started.elapsed().as_millis(), export_all.elapsed().as_millis());
                     let local = local.to_string_lossy().into_owned();
                     diag(&format!("Экспорт сценария получен из Android: {local}"));
                     logs.push(format!("Сохранено: {local}"));
@@ -1289,6 +1311,7 @@ pub async fn open_photo_in_meitu(
                 "Для сценария требуется активная сессия захвата Meitu",
             )?)?;
         }
+        let open_started = Instant::now();
         let mut logs = Vec::new();
         let adb = adb_path()?;
         diag(&format!(
@@ -1301,7 +1324,9 @@ pub async fn open_photo_in_meitu(
             emit_stage_progress(&app, stage, percent, eta, &mut last_percent);
         };
         emit_open_stage("Подключение к WSA и Meitu...", 10, 15);
+        let phase = Instant::now();
         ensure_adb_connected(&adb)?;
+        eprintln!("[audit] photo.adb_ms={}", phase.elapsed().as_millis());
         diag("этап: ADB подключён");
         if small && !project_scenario {
             emit_open_stage("Очистка временных данных сессии...", 14, 13);
@@ -1322,6 +1347,7 @@ pub async fn open_photo_in_meitu(
             diag("этап: Meitu уже запущен");
         }
 
+        let phase = Instant::now();
         emit_open_stage("Отправка фото в Android...", 25, 10);
         let src_path = Path::new(&path);
         let ext = src_path.extension().and_then(|e| e.to_str()).unwrap_or("jpg");
@@ -1352,6 +1378,8 @@ pub async fn open_photo_in_meitu(
             return Err(format!("ADB push: {}", describe_result(&result)));
         }        logs.push(format!("Файл отправлен: {remote_path}"));
         diag(&format!("этап: файл отправлен {remote_path}"));
+        eprintln!("[audit] photo.push_ms={} bytes={}", phase.elapsed().as_millis(), std::fs::metadata(src_path).map(|m| m.len()).unwrap_or(0));
+        let phase = Instant::now();
 
         let _ = adb_cmd(&adb)
             .args([
@@ -1396,6 +1424,8 @@ pub async fn open_photo_in_meitu(
         })?;
         let content_uri = format!("content://media/external/images/media/{id}");
         diag(&format!("этап: MediaStore id={id}, uri={content_uri}"));
+        eprintln!("[audit] photo.media_index_ms={}", phase.elapsed().as_millis());
+        let phase = Instant::now();
 
         emit_open_stage("Открытие редактора Meitu...", 40, 8);
         let previous_editor = if project_scenario {
@@ -1438,6 +1468,8 @@ pub async fn open_photo_in_meitu(
         ));
 
 
+        eprintln!("[audit] photo.editor_start_ms={}", phase.elapsed().as_millis());
+        let phase = Instant::now();
         if small {
             emit_open_stage("Ожидание редактора Meitu...", 55, 8);
             // One dumpsys per iteration; overall 30 s deadline including ADB
@@ -1635,6 +1667,8 @@ pub async fn open_photo_in_meitu(
                 )
             })?;
             emit_open_stage(if project_scenario { "Редактор готов" } else { "Синхронизация превью..." }, 92, 2);
+            eprintln!("[audit] photo.editor_ready_ms={}", phase.elapsed().as_millis());
+            let phase = Instant::now();
             eprintln!("[android] editor.ready display={} frame={frame:?}", display_id()?);
             if let Some((id, checkpoint)) = capture_session_id.as_deref().zip(preview_checkpoint) {
                 meitu_live_capture::publish_preview(id, checkpoint, sequence)?;
@@ -1647,6 +1681,7 @@ pub async fn open_photo_in_meitu(
                     batch.inputs.remove(0);
                 }
             }
+            eprintln!("[audit] photo.previous_cleanup_ms={} photo.open_total_ms={}", phase.elapsed().as_millis(), open_started.elapsed().as_millis());
             return Ok(MeituProcessResult { processed_path: None, logs });
         }
 

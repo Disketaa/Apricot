@@ -294,6 +294,7 @@ pub async fn save_project_result(
     applied_signature: Option<String>,
 ) -> Result<ProjectData, String> {
     tauri::async_runtime::spawn_blocking(move || {
+        let started = std::time::Instant::now();
         let _guard = PROJECT_IO_LOCK.lock().map_err(|e| e.to_string())?;
         let mut p = read(&project_id)?;
         let base = checked_project_dir(&project_id)?;
@@ -338,7 +339,9 @@ pub async fn save_project_result(
         if Path::new(&source).parent() == Some(root()?.join(".meitu-temp").as_path()) {
             let _ = fs::remove_file(&source);
         }
-        view(p)
+        let result = view(p);
+        eprintln!("[audit] photo.project_save_ms={}", started.elapsed().as_millis());
+        result
     })
     .await
     .map_err(|e| e.to_string())?
