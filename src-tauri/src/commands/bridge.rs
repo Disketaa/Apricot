@@ -3175,6 +3175,7 @@ pub struct ReplayStepProgress {
 struct ReplaySlot {
     active: bool,
     cancelled: bool,
+    active_run: Option<String>,
     // Cancel recorded before a replay registered: consumed by the next start
     // of the same run, so a cancel never misses a registering replay.
     pending_cancel_run: Option<String>,
@@ -3183,6 +3184,7 @@ static ACTIVE_REPLAYS: [std::sync::Mutex<ReplaySlot>; worker::MAX_WORKERS] = [co
     std::sync::Mutex::new(ReplaySlot {
         active: false,
         cancelled: false,
+        active_run: None,
         pending_cancel_run: None,
     })
 };
@@ -3199,12 +3201,19 @@ impl ActiveReplay {
         if slot.active {
             return Err("Meitu уже воспроизводит сценарий".into());
         }
-        if slot.pending_cancel_run.as_ref() == run_id.as_ref() {
+        // Only an actual recorded cancellation for this exact run rejects the
+        // start; None == None must never count as a pending cancellation.
+        let pending_matches = slot
+            .pending_cancel_run
+            .as_ref()
+            .is_some_and(|pending| Some(pending) == run_id.as_ref());
+        if pending_matches {
             slot.pending_cancel_run = None;
             return Err("Воспроизведение отменено".into());
         }
         slot.active = true;
         slot.cancelled = false;
+        slot.active_run = run_id;
         Ok(Self)
     }
 
@@ -3218,6 +3227,7 @@ impl Drop for ActiveReplay {
         if let Ok(mut slot) = active_replay().lock() {
             slot.active = false;
             slot.cancelled = false;
+            slot.active_run = None;
         }
     }
 }
@@ -3234,7 +3244,11 @@ pub fn cancel_meitu_replay(
 ) -> Result<(), String> {
     let cancel = |slot: &mut ReplaySlot, run_id: &Option<String>| {
         if slot.active {
-            slot.cancelled = true;
+            // A run-scoped cancel only affects its own active run; a blanket
+            // cancel (no run ID) stops whatever replay is running.
+            if run_id.is_none() || slot.active_run.as_ref() == run_id.as_ref() {
+                slot.cancelled = true;
+            }
         } else if let Some(run) = run_id {
             // No replay yet on this worker: remember the cancel so a replay of
             // the same run cannot register afterwards.
@@ -3847,5 +3861,93 @@ mod meitu_window_tests {
             classify_meitu_window(section),
             Some(MeituWindow::Dialog { .. })
         )));
+    }
+}
+
+#[cfg(test)]
+mod replay_slot_tests {
+    use super::*;
+
+    // Slots are global statics: serialize tests and give each its own worker.
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    #[test]
+    fn start_without_pending_cancel_succeeds_for_non_benchmark_replay() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let _scope = worker::enter(Some(7)).unwrap();
+        let replay = ActiveReplay::start(None);
+        assert!(replay.is_ok());
+        drop(replay);
+        assert!(!ACTIVE_REPLAYS[7].lock().unwrap().active);
+    }
+
+    #[test]
+    fn pending_cancel_rejects_only_the_matching_run() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let _scope = worker::enter(Some(6)).unwrap();
+        cancel_meitu_replay(Some(6), Some("run-a".into())).unwrap();
+        // A different run starts normally and keeps the pending cancel.
+        let other = ActiveReplay::start(Some("run-b".into()));
+        assert!(other.is_ok());
+        drop(other);
+        // The matching run is rejected and the pending cancel is consumed.
+        assert!(
+            ActiveReplay::start(Some("run-a".into()))
+                .err()
+                .is_some_and(|error| error.contains("отменено"))
+        );
+        assert!(
+            ACTIVE_REPLAYS[6]
+                .lock()
+                .unwrap()
+                .pending_cancel_run
+                .is_none()
+        );
+        // The next start of the same run is no longer rejected.
+        assert!(ActiveReplay::start(Some("run-a".into())).is_ok());
+    }
+
+    #[test]
+    fn run_scoped_cancel_does_not_cancel_an_unrelated_active_run() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let _scope = worker::enter(Some(5)).unwrap();
+        let replay = ActiveReplay::start(Some("run-a".into())).unwrap();
+        cancel_meitu_replay(Some(5), Some("run-b".into())).unwrap();
+        assert!(!replay.cancelled());
+        cancel_meitu_replay(Some(5), Some("run-a".into())).unwrap();
+        assert!(replay.cancelled());
+        drop(replay);
+    }
+
+    #[test]
+    fn blanket_cancel_cancels_whatever_run_is_active() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let _scope = worker::enter(Some(4)).unwrap();
+        let replay = ActiveReplay::start(Some("run-a".into())).unwrap();
+        cancel_meitu_replay(None, None).unwrap();
+        assert!(replay.cancelled());
+        drop(replay);
+    }
+
+    #[test]
+    fn pending_cancel_is_scoped_to_the_requested_worker() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        let _scope = worker::enter(Some(3)).unwrap();
+        cancel_meitu_replay(Some(2), Some("run-a".into())).unwrap();
+        assert!(
+            ACTIVE_REPLAYS[2]
+                .lock()
+                .unwrap()
+                .pending_cancel_run
+                .is_some()
+        );
+        assert!(
+            ACTIVE_REPLAYS[3]
+                .lock()
+                .unwrap()
+                .pending_cancel_run
+                .is_none()
+        );
+        assert!(ActiveReplay::start(Some("run-a".into())).is_ok());
     }
 }

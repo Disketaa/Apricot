@@ -234,12 +234,9 @@ export async function runBenchmark(
         const exported = await saveMeituPhoto(true, worker);
         exported.logs.forEach(addLog);
         if (!exported.processedPath) throw new Error("Meitu не вернула сохранённое фото.");
-        if (signal.aborted) {
-          markCancelled(worker);
-          return;
-        }
-        // A stored export is a success on its own: Android-side export
-        // confirmation problems must not erase the stored result.
+        // Once export produced a photo, always finish storing and confirming
+        // it, even if cancellation arrives: a stored export must never be
+        // discarded or left unconfirmed on the Android side.
         const stored = await storeBenchmarkExport(exported.processedPath, runId, worker);
         resultPaths.push(stored);
         completed++;
@@ -249,7 +246,6 @@ export async function runBenchmark(
           resultPath: stored,
           error: null,
         });
-        if (signal.aborted) return;
         try {
           await confirmMeituProjectExport(worker);
         } catch (confirmError: unknown) {

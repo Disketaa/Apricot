@@ -302,6 +302,20 @@ function formatElapsed(from: number, to: number): string {
 
 const PREVIEW_INTERVAL_MS = 200;
 
+// One outstanding preview request per worker, shared across effect restarts:
+// rapid monitoring off/on toggles reuse the in-flight request instead of
+// issuing a second one for the same worker.
+const pendingPreviewRequests = new Map<number, Promise<ArrayBuffer>>();
+const requestPreviewFrame = (worker: number, lastSequence: number): Promise<ArrayBuffer> => {
+  const pending = pendingPreviewRequests.get(worker);
+  if (pending) return pending;
+  const promise = getBenchmarkPreviewFrame(worker, lastSequence).finally(() => {
+    if (pendingPreviewRequests.get(worker) === promise) pendingPreviewRequests.delete(worker);
+  });
+  pendingPreviewRequests.set(worker, promise);
+  return promise;
+};
+
 function useWorkerFramePolling(worker: number, active: boolean) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [hasFrame, setHasFrame] = useState(false);
@@ -321,7 +335,7 @@ function useWorkerFramePolling(worker: number, active: boolean) {
       if (disposed || inFlight || !surface || !context) return;
       inFlight = true;
       try {
-        const frame = await getBenchmarkPreviewFrame(worker, lastSequence);
+        const frame = await requestPreviewFrame(worker, lastSequence);
         if (disposed) return;
         if (frame.byteLength >= 16) {
           const header = new DataView(frame);
