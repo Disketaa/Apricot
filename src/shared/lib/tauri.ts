@@ -198,4 +198,6 @@ export const replayMeituMacro = (
 };
 
 export const getMacroReferencePhoto = () => loggedInvoke<string>("macro_reference_photo");
+export const storeBenchmarkExport = (source: string, runId: string, worker: number) =>
+  loggedInvoke<string>("store_benchmark_export", { source, runId, worker });
 export const checkBridgeStatus = () => loggedInvoke<BridgeStatus>("check_bridge_status");

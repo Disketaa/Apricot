@@ -159,7 +159,7 @@ fn ensure_other_workers_idle() -> Result<(), String> {
 
 #[tauri::command]
 pub async fn stop_meitu() -> Result<(), String> {
-    let _ = cancel_meitu_replay();
+    let _ = cancel_meitu_replay(None);
     tauri::async_runtime::spawn_blocking(|| {
         let _operation = MEITU_OPERATION.lock().map_err(|error| error.to_string())?;
         let _system = PROJECT_SYSTEM_OPERATION
@@ -544,7 +544,7 @@ fn clear_meitu_session_temp(adb: &Path, android_user: u32) -> Result<(), String>
 }
 
 pub(crate) fn stop_meitu_on_exit() {
-    let _ = cancel_meitu_replay();
+    let _ = cancel_meitu_replay(None);
     let Ok(_system) = PROJECT_SYSTEM_OPERATION.try_write() else {
         diag("Meitu exit cleanup skipped: another operation is active");
         return;
@@ -553,7 +553,7 @@ pub(crate) fn stop_meitu_on_exit() {
         let Ok(_scope) = worker::enter(Some(worker_id)) else {
             continue;
         };
-        let _ = cancel_meitu_replay();
+        let _ = cancel_meitu_replay(None);
         if let Ok(_operation) = worker::operation(&MEITU_OPERATION).try_lock()
             && worker::user() != 0
         {
@@ -3207,10 +3207,25 @@ pub fn set_meitu_visual_trace(enabled: bool) {
 }
 
 #[tauri::command]
-pub fn cancel_meitu_replay() -> Result<(), String> {
-    let mut active = active_replay().lock().map_err(|e| e.to_string())?;
-    if let Some(cancelled) = active.as_mut() {
-        *cancelled = true;
+pub fn cancel_meitu_replay(project_worker: Option<usize>) -> Result<(), String> {
+    let cancel = |active: &mut Option<bool>| {
+        if let Some(cancelled) = active.as_mut() {
+            *cancelled = true;
+        }
+    };
+    if let Some(worker_id) = project_worker {
+        if worker_id >= worker::MAX_WORKERS {
+            return Err("Meitu: unknown project worker".into());
+        }
+        let mut active = ACTIVE_REPLAYS[worker_id].lock().map_err(|e| e.to_string())?;
+        cancel(&mut active);
+        return Ok(());
+    }
+    // Without an explicit worker, cancel every active replay (used by batch cancel).
+    for slot in ACTIVE_REPLAYS.iter() {
+        if let Ok(mut active) = slot.lock() {
+            cancel(&mut active);
+        }
     }
     Ok(())
 }

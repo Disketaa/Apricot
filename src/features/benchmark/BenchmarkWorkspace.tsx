@@ -1,12 +1,12 @@
+import { type BenchmarkRunResult,runBenchmark } from "@features/benchmark/runBenchmark";
 import { MACRO_ICONS, resolveMacroAppearance } from "@features/macro-appearance/macroAppearance";
 import { loadMacros } from "@features/meitu/macroModel";
-import { MAX_MEITU_WORKERS } from "@shared/lib/tauri";
+import { getMacroReferencePhoto, MAX_MEITU_WORKERS } from "@shared/lib/tauri";
 import { studioAccentStyle } from "@shared/tokens/studioAccent";
-import type { PhotoItem } from "@shared/types";
 import { StudioButton, StudioSection, StudioSlider } from "@shared/ui";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { Play, Smartphone, Square } from "lucide-react";
-import { useEffect, useState } from "react";
+import { ImageOff, Play, Square } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
 
@@ -29,32 +29,82 @@ const saveWorkerCount = (value: number): void => {
   }
 };
 
+const referenceFileName = (path: string): string => {
+  const normalized = path.split("\\").join("/");
+  return normalized.slice(normalized.lastIndexOf("/") + 1) || normalized;
+};
+
+const formatSummary = (result: BenchmarkRunResult): string => {
+  const parts = [`Завершено воркеров: ${result.completed} из ${result.workers}`];
+  if (result.cancelled) parts.push("замер отменён");
+  if (result.failures.length) parts.push(`ошибок: ${result.failures.length}`);
+  if (result.resultPaths[0])
+    parts.push(`результаты: ${referenceFileName(result.resultPaths[0])} и другие в папке запуска`);
+  return parts.join(" · ");
+};
+
 export function BenchmarkWorkspace() {
-  const photos = useEditorStore((state) => state.photos);
   const processing = useEditorStore((state) => state.isProcessing);
   const [scenarios] = useState(loadMacros);
   const [scenarioId, setScenarioId] = useState<string | null>(null);
-  const [referencePhotoId, setReferencePhotoId] = useState<string | null>(null);
+  const [referencePath, setReferencePath] = useState<string | null>(null);
+  const [referenceError, setReferenceError] = useState("");
   const [workerCount, setWorkerCount] = useState(loadWorkerCount);
   const [running, setRunning] = useState(false);
+  const [activeWorkers, setActiveWorkers] = useState(0);
+  const [summary, setSummary] = useState("");
+  const abortRef = useRef<AbortController | null>(null);
+
+  const start = () => {
+    const scenario = scenarios.find((item) => item.id === scenarioId);
+    if (!scenario || !referencePath || abortRef.current) return;
+    const controller = new AbortController();
+    abortRef.current = controller;
+    setRunning(true);
+    setSummary("");
+    setActiveWorkers(0);
+    void runBenchmark(scenario, referencePath, workerCount, controller.signal, setActiveWorkers)
+      .then((result) => setSummary(formatSummary(result)))
+      .catch((error: unknown) =>
+        setSummary(`Ошибка замера: ${error instanceof Error ? error.message : String(error)}`)
+      )
+      .finally(() => {
+        abortRef.current = null;
+        setRunning(false);
+        setActiveWorkers(0);
+      });
+  };
+
+  const cancel = () => {
+    abortRef.current?.abort();
+  };
 
   useEffect(() => {
     saveWorkerCount(workerCount);
   }, [workerCount]);
 
   useEffect(() => {
-    if (referencePhotoId && !photos.some((photo) => photo.id === referencePhotoId))
-      setReferencePhotoId(null);
-  }, [photos, referencePhotoId]);
+    let active = true;
+    getMacroReferencePhoto()
+      .then((path) => {
+        if (active) setReferencePath(path);
+      })
+      .catch((e: unknown) => {
+        if (active) setReferenceError(String(e));
+      });
+    return () => {
+      active = false;
+    };
+  }, []);
 
   useEffect(() => {
     if (scenarioId && !scenarios.some((scenario) => scenario.id === scenarioId))
       setScenarioId(null);
   }, [scenarios, scenarioId]);
 
-  const referencePhoto = photos.find((photo) => photo.id === referencePhotoId) ?? null;
-  const canStart = Boolean(scenarioId && referencePhoto) && !processing && !running;
+  const canStart = Boolean(scenarioId && referencePath) && !processing && !running;
   const controlsDisabled = processing || running;
+  const referenceSrc = referencePath ? convertFileSrc(referencePath) : null;
 
   return (
     <div className="mx-auto flex w-full max-w-4xl flex-col gap-6">
@@ -62,7 +112,7 @@ export function BenchmarkWorkspace() {
         <span className="text-xs font-medium tracking-wide text-white/40">APRICOT / БЕНЧМАРК</span>
         <h1 className="text-2xl font-semibold text-white">Замер сценария</h1>
         <p className="text-sm text-white/60">
-          Выберите сценарий и эталонное фото, затем запустите замер на нескольких профилях Meitu.
+          Выберите сценарий и запустите замер на эталонном фото с несколькими профилями Meitu.
         </p>
       </header>
 
@@ -104,22 +154,27 @@ export function BenchmarkWorkspace() {
 
         <div className="flex flex-col gap-6">
           <StudioSection title="Эталонное фото" defaultOpen>
-            {photos.length === 0 ? (
-              <p className="px-1 py-2 text-xs text-white/50">В открытом проекте нет фотографий.</p>
-            ) : (
-              <div className="grid max-h-64 grid-cols-[repeat(auto-fill,minmax(72px,1fr))] gap-2 overflow-y-auto">
-                {photos.map((photo) => (
-                  <PhotoReferenceTile
-                    key={photo.id}
-                    photo={photo}
-                    selected={photo.id === referencePhotoId}
-                    disabled={controlsDisabled}
-                    onSelect={() =>
-                      setReferencePhotoId(photo.id === referencePhotoId ? null : photo.id)
-                    }
-                  />
-                ))}
+            {referenceError ? (
+              <p className="px-1 py-2 text-xs text-red-400" role="alert">
+                {referenceError}
+              </p>
+            ) : referenceSrc ? (
+              <div className="flex items-center gap-3">
+                <img
+                  src={referenceSrc}
+                  alt=""
+                  draggable={false}
+                  className="h-16 w-12 shrink-0 rounded-[8px] object-cover ring-1 ring-inset ring-white/[0.08]"
+                />
+                <span
+                  className="min-w-0 truncate text-xs text-white/80"
+                  title={referencePath ?? ""}
+                >
+                  {referencePath ? referenceFileName(referencePath) : ""}
+                </span>
               </div>
+            ) : (
+              <p className="px-1 py-2 text-xs text-white/50">Загрузка эталонного фото…</p>
             )}
           </StudioSection>
 
@@ -139,21 +194,26 @@ export function BenchmarkWorkspace() {
                 icon={Play}
                 variant="primary"
                 disabled={!canStart}
-                onClick={() => setRunning(true)}
+                onClick={start}
               />
               <StudioButton
                 label="Отмена"
                 icon={Square}
                 variant="destructive"
                 disabled={!running}
-                onClick={() => setRunning(false)}
+                onClick={cancel}
               />
             </div>
             <p className="text-xs text-white/50 tabular-nums" role="status">
               {running
-                ? `Замер идёт: ${workerCount} ${workerCount === 1 ? "воркер" : "воркеров"}`
+                ? `Замер идёт: активных воркеров ${activeWorkers} из ${workerCount}`
                 : "Ожидание запуска"}
             </p>
+            {summary ? (
+              <p className="text-xs text-white/70" role="status">
+                {summary}
+              </p>
+            ) : null}
           </StudioSection>
         </div>
       </div>
@@ -165,9 +225,7 @@ export function BenchmarkWorkspace() {
               key={index}
               index={index + 1}
               running={running}
-              referenceThumbnailSrc={
-                referencePhoto?.thumbnailPath ? convertFileSrc(referencePhoto.thumbnailPath) : null
-              }
+              referenceSrc={referenceSrc}
             />
           ))}
         </div>
@@ -176,39 +234,14 @@ export function BenchmarkWorkspace() {
   );
 }
 
-function PhotoReferenceTile({
-  photo,
-  selected,
-  disabled,
-  onSelect,
-}: {
-  photo: PhotoItem;
-  selected: boolean;
-  disabled: boolean;
-  onSelect: () => void;
-}) {
-  return (
-    <StudioButton
-      label={photo.name}
-      pressed={selected}
-      active={selected}
-      muted={!selected}
-      variant="secondary"
-      tile
-      disabled={disabled}
-      onClick={onSelect}
-    />
-  );
-}
-
 function WorkerPortraitPlaceholder({
   index,
   running,
-  referenceThumbnailSrc,
+  referenceSrc,
 }: {
   index: number;
   running: boolean;
-  referenceThumbnailSrc: string | null;
+  referenceSrc: string | null;
 }) {
   return (
     <div className="flex min-w-0 flex-col gap-2">
@@ -217,16 +250,16 @@ function WorkerPortraitPlaceholder({
           running ? "ring-[#FB9F3A]/60" : "ring-white/[0.08]"
         }`}
       >
-        {referenceThumbnailSrc ? (
+        {referenceSrc ? (
           <img
-            src={referenceThumbnailSrc}
+            src={referenceSrc}
             alt=""
             draggable={false}
             className="h-full w-full object-cover opacity-50"
           />
         ) : (
-          <div className="flex h-full w-full flex-col items-center justify-center gap-2 text-white/30">
-            <Smartphone size={32} strokeWidth={1.5} />
+          <div className="flex h-full w-full items-center justify-center text-white/30">
+            <ImageOff size={28} strokeWidth={1.5} />
           </div>
         )}
         <span className="absolute top-2 left-2 rounded-full bg-black/60 px-2 py-0.5 text-[11px] font-medium text-white/80 tabular-nums">

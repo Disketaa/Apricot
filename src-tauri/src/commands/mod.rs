@@ -1,4 +1,5 @@
 pub mod adb_connection;
+pub mod benchmark;
 pub mod bridge;
 pub mod fs_io;
 pub mod meitu_live_capture;
