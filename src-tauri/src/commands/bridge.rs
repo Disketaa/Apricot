@@ -176,7 +176,10 @@ pub async fn start_meitu_project_batch(project_worker: Option<usize>) -> Result<
         clear_meitu_session_temp(&adb, worker::user())?;
         eprintln!("[audit] batch.clear_ms={}", phase.elapsed().as_millis());
         let phase = Instant::now();
-        ensure_meitu_running(&adb, true)?;
+        // The project editor is opened with the first photo after session
+        // cleanup. WSA does not always compose the empty launcher display.
+        let (display, _) = ensure_display(&adb)?;
+        eprintln!("[audit] batch.display_ready user={} display={display}", worker::user());
         eprintln!("[audit] batch.launch_total_ms={} batch.total_ms={}", phase.elapsed().as_millis(), batch_started.elapsed().as_millis());
         Ok(before)
     })
@@ -312,7 +315,7 @@ pub(crate) fn stop_meitu_on_exit() {
     }
 }
 
-fn ensure_meitu_running(adb: &Path, _small: bool) -> Result<bool, String> {
+fn ensure_meitu_running(adb: &Path) -> Result<bool, String> {
     worker::require_profile()?;
     ensure_adb_connected(adb)?;
     let phase = Instant::now();
@@ -338,19 +341,15 @@ fn ensure_meitu_running(adb: &Path, _small: bool) -> Result<bool, String> {
             return Err(format!("display={id}: {}", describe_result(&result)));
         }
     }
-    // The managed profile's launcher can stay blank. The project photo
-    // opener verifies fresh editor pixels before it permits replay.
-    if worker::index() == 0 {
-        let deadline = Instant::now() + Duration::from_secs(8);
-        while pixels().is_none() {
-            if Instant::now() >= deadline {
-                stop_display();
-                return Err(format!(
-                    "display={id}: no decoded frame after starting Meitu"
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(40));
+    let deadline = Instant::now() + Duration::from_secs(8);
+    while pixels().is_none() {
+        if Instant::now() >= deadline {
+            stop_display();
+            return Err(format!(
+                "display={id}: no decoded frame after starting Meitu"
+            ));
         }
+        std::thread::sleep(Duration::from_millis(40));
     }
     eprintln!("[audit] launch.activity_and_frame_ms={}", phase.elapsed().as_millis());
     Ok(started)
@@ -363,7 +362,7 @@ pub async fn ensure_meitu_launched() -> Result<bool, String> {
             .map_err(|_| "Meitu operation already in progress")?;
         let adb = adb_path()?;
         ensure_adb_connected(&adb)?;
-        let launched = ensure_meitu_running(&adb, false)?;
+        let launched = ensure_meitu_running(&adb)?;
 
         Ok(launched)
     })
@@ -1418,7 +1417,7 @@ pub async fn open_photo_in_meitu(
             ));
         }
         emit_open_stage("Проверка процесса Meitu...", 18, 12);
-        if !project_scenario && ensure_meitu_running(&adb, small)? {
+        if !project_scenario && ensure_meitu_running(&adb)? {
             logs.push("Meitu был закрыт — выполнен автозапуск".to_string());
             diag("этап: Meitu был не запущен, выполнен автозапуск");
         } else {
