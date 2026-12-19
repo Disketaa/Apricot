@@ -24,6 +24,56 @@ public final class ApricotDisplay {
     // continuously, but converted only for the initial frame and while a
     // capture or preview request is armed.
     private static final DemandTracker tracker = new DemandTracker();
+    private static volatile long diagnosticRequest;
+    private static volatile int diagnosticDisplay;
+    private static volatile String diagnosticContext = "";
+    private static volatile long publishedAt;
+    private static volatile long commandStartedAt;
+    private static volatile int payloadTransferred;
+    private static volatile int payloadExpected;
+    private static final java.util.ArrayDeque<String> diagnosticEvents = new java.util.ArrayDeque<String>();
+
+    private static void diagnostic(String stage, String detail) {
+        String event = "[display.diag] " + diagnosticContext + " display_id=" + diagnosticDisplay
+                + " request_id=" + diagnosticRequest + " ns=" + System.nanoTime()
+                + " stage=" + stage + " " + detail;
+        synchronized (diagnosticEvents) {
+            if (diagnosticEvents.size() == 128) {
+                diagnosticEvents.removeFirst();
+            }
+            diagnosticEvents.addLast(event);
+        }
+    }
+
+    private static void dumpDiagnostics() {
+        String[] snapshot;
+        synchronized (diagnosticEvents) {
+            snapshot = diagnosticEvents.toArray(new String[0]);
+        }
+        for (String event : snapshot) {
+            System.err.println(event);
+        }
+    }
+
+    private static void writePayload(DataOutputStream output, byte[] frame) throws Exception {
+        int transferred = 0;
+        payloadExpected = frame.length;
+        payloadTransferred = 0;
+        try {
+            while (transferred < frame.length) {
+                int count = Math.min(65536, frame.length - transferred);
+                output.write(frame, transferred, count);
+                transferred += count;
+                payloadTransferred = transferred;
+            }
+            output.flush();
+            diagnostic("payload_write_done", "transferred=" + transferred);
+        } catch (Exception error) {
+            diagnostic("payload_write_failure", "expected=" + frame.length
+                    + " transferred_at_least=" + transferred + " error=" + error);
+            throw error;
+        }
+    }
 
     private static int flag(Class<?> type, String name) throws Exception {
         try {
@@ -113,9 +163,11 @@ public final class ApricotDisplay {
                 }
                 long sequence;
                 boolean convert;
+                boolean pending;
                 synchronized (ApricotDisplay.class) {
                     sequence = tracker.onAcquired();
                     convert = tracker.shouldConvert();
+                    pending = tracker.isArmed();
                     ApricotDisplay.class.notifyAll();
                 }
                 if (!convert) {
@@ -125,6 +177,7 @@ public final class ApricotDisplay {
                     continue;
                 }
                 long start = System.nanoTime();
+                diagnostic("conversion_start", "sequence=" + sequence + " pending=" + pending);
                 byte[] rgba;
                 try {
                     rgba = toRgba(image);
@@ -132,13 +185,17 @@ public final class ApricotDisplay {
                     image.getClass().getMethod("close").invoke(image);
                 }
                 long conversionNanos = System.nanoTime() - start;
+                diagnostic("conversion_done", "sequence=" + sequence + " elapsed_ns=" + conversionNanos);
                 synchronized (ApricotDisplay.class) {
                     tracker.onPublished(sequence, conversionNanos);
                     latestFrame = rgba;
+                    publishedAt = System.nanoTime();
                     ApricotDisplay.class.notifyAll();
                 }
             } catch (Exception error) {
                 if (running) {
+                    diagnostic("drain_failure", "error=" + error);
+                    dumpDiagnostics();
                     drainError = error.toString();
                     synchronized (ApricotDisplay.class) {
                         ApricotDisplay.class.notifyAll();
@@ -158,9 +215,12 @@ public final class ApricotDisplay {
     }
 
     public static void main(String[] args) throws Exception {
-        if (args.length != 1) {
+        if (args.length < 1) {
             throw new IllegalArgumentException("Expected one local socket name");
         }
+        diagnosticContext = "worker_id=" + (args.length > 1 ? args[1] : "?")
+                + " user_id=" + (args.length > 2 ? args[2] : "?");
+        diagnostic("channel_start", "socket=" + args[0]);
         Class.forName("android.os.Looper").getMethod("prepare").invoke(null);
         Class<?> readerClass = Class.forName("android.media.ImageReader");
         Object reader = readerClass.getMethod("newInstance", int.class, int.class, int.class, int.class)
@@ -193,6 +253,29 @@ public final class ApricotDisplay {
             virtualDisplay = create.invoke(manager, "ApricotProject", WIDTH, HEIGHT, 160, surface, flags);
             Object display = virtualDisplay.getClass().getMethod("getDisplay").invoke(virtualDisplay);
             int id = ((Integer) display.getClass().getMethod("getDisplayId").invoke(display)).intValue();
+            diagnosticDisplay = id;
+
+            Thread watchdog = new Thread(new Runnable() {
+                public void run() {
+                    long reported = 0;
+                    while (running) {
+                        try {
+                            Thread.sleep(500);
+                        } catch (InterruptedException error) {
+                            return;
+                        }
+                        long started = commandStartedAt;
+                        if (started != 0 && started != reported && System.nanoTime() - started >= 1_000_000_000L) {
+                            reported = started;
+                            diagnostic("command_stalled", "elapsed_ns=" + (System.nanoTime() - started)
+                                    + " payload_expected=" + payloadExpected + " payload_transferred_at_least=" + payloadTransferred);
+                            dumpDiagnostics();
+                        }
+                    }
+                }
+            }, "apricot-diagnostic-watchdog");
+            watchdog.setDaemon(true);
+            watchdog.start();
 
             Method acquire = readerClass.getMethod("acquireLatestImage");
             Thread drain = new Thread(new Runnable() {
@@ -220,9 +303,17 @@ public final class ApricotDisplay {
             BufferedReader commands = new BufferedReader(new InputStreamReader(input, "UTF-8"));
             String command;
             while ((command = commands.readLine()) != null) {
+                diagnosticRequest++;
+                payloadExpected = 0;
+                payloadTransferred = 0;
+                commandStartedAt = System.nanoTime();
+                diagnostic("command_received", "command=" + command);
                 try {
                     handleCommand(command, output);
+                    diagnostic("command_done", "command=" + command);
                 } catch (Throwable error) {
+                    diagnostic("command_failure", "command=" + command + " error=" + error);
+                    dumpDiagnostics();
                     // Report failures on the channel instead of silently
                     // killing the session with no diagnostic on stderr.
                     error.printStackTrace();
@@ -231,9 +322,13 @@ public final class ApricotDisplay {
                         output.flush();
                     } catch (Exception ignored) {
                     }
+                } finally {
+                    commandStartedAt = 0;
                 }
             }
         } finally {
+            diagnostic("channel_close", "drain_error=" + drainError);
+            dumpDiagnostics();
             running = false;
             if (client != null) {
                 try {
@@ -326,9 +421,12 @@ public final class ApricotDisplay {
                     }
                 }
             }
+            diagnostic("frame_selected", "sequence=" + sequence + " age_ns=" + (System.nanoTime() - publishedAt));
+            diagnostic("header_write_start", "expected=" + frame.length);
             output.writeBytes("FRAME " + sequence + " " + WIDTH + " " + HEIGHT + " " + frame.length + "\n");
-            output.write(frame);
-            output.flush();
+            diagnostic("header_write_done", "sequence=" + sequence);
+            diagnostic("payload_write_start", "expected=" + frame.length);
+            writePayload(output, frame);
             return;
         }
         if ("stats".equals(command)) {
@@ -384,9 +482,12 @@ public final class ApricotDisplay {
             }
             frame = latestFrame;
         }
+        diagnostic("frame_selected", "sequence=" + sequence + " age_ns=" + (System.nanoTime() - publishedAt));
+        diagnostic("header_write_start", "expected=" + frame.length);
         output.writeBytes("FRAME " + sequence + " " + WIDTH + " " + HEIGHT + " " + frame.length + "\n");
-        output.write(frame);
-        output.flush();
+        diagnostic("header_write_done", "sequence=" + sequence);
+        diagnostic("payload_write_start", "expected=" + frame.length);
+        writePayload(output, frame);
     }
 }
 
@@ -413,6 +514,10 @@ final class DemandTracker {
         // The initial frame is always converted so the first consumer sees
         // content immediately; afterwards only armed requests convert.
         return publishedSequence == 0 || armed;
+    }
+
+    boolean isArmed() {
+        return armed;
     }
 
     long onAcquired() {

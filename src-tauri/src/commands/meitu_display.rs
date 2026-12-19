@@ -73,9 +73,53 @@ struct ProjectChannel {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
     broken: bool,
+    request_id: u64,
 }
 
 impl ProjectChannel {
+    fn trace(&self, stage: &str, detail: &str) {
+        if self.request_id <= 32 {
+            eprintln!(
+                "[display.host.stage] local={:?} request_id={} instant={:?} stage={stage} {detail}",
+                self.writer.local_addr(),
+                self.request_id,
+                Instant::now()
+            );
+        }
+    }
+
+    fn read_payload(&mut self, length: usize, sequence: u64) -> Result<Vec<u8>, String> {
+        self.trace(
+            "payload_read_start",
+            &format!("sequence={sequence} expected={length}"),
+        );
+        let mut rgba = vec![0; length];
+        let mut transferred = 0;
+        while transferred < length {
+            match self.reader.read(&mut rgba[transferred..]) {
+                Ok(0) => {
+                    self.broken = true;
+                    return Err(format!(
+                        "ImageReader payload read: unexpected EOF sequence={sequence} transferred={transferred} expected={length}"
+                    ));
+                }
+                Ok(count) => transferred += count,
+                Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                Err(error) => {
+                    self.broken = true;
+                    return Err(format!(
+                        "ImageReader payload read: {error} sequence={sequence} transferred={transferred} expected={length}"
+                    ));
+                }
+            }
+        }
+        self.trace(
+            "payload_read_done",
+            &format!("sequence={sequence} transferred={transferred}"),
+        );
+        Ok(rgba)
+    }
+
     // Reads the current cached frame without waiting for fresh content.
     // `last_sequence` is the consumer's last seen sequence: the device answers
     // with a lightweight UNCHANGED header when its cached sequence is not
@@ -85,6 +129,7 @@ impl ProjectChannel {
         if self.broken {
             return Err("ImageReader capture channel is closed".into());
         }
+        self.trace("command_write_start", "type=latest");
         self.writer
             .write_all(format!("latest {last_sequence}\n").as_bytes())
             .and_then(|_| self.writer.flush())
@@ -92,15 +137,18 @@ impl ProjectChannel {
                 self.broken = true;
                 format!("ImageReader latest write: {error}")
             })?;
+        self.trace("command_write_done", "type=latest");
         self.reader
             .get_ref()
             .set_read_timeout(Some(Duration::from_millis(1000)))
             .map_err(|error| format!("ImageReader latest timeout: {error}"))?;
         let mut header = String::new();
+        self.trace("header_read_start", "type=latest");
         let read = self.reader.read_line(&mut header).map_err(|error| {
             self.broken = true;
             format!("ImageReader latest read: {error}")
         })?;
+        self.trace("header_read_done", "type=latest");
         if read == 0 {
             self.broken = true;
             return Err("ImageReader latest channel closed".into());
@@ -142,11 +190,7 @@ impl ProjectChannel {
         if length > 16 * 1024 * 1024 {
             return Err(format!("ImageReader payload is too large: {length}"));
         }
-        let mut rgba = vec![0; length];
-        self.reader.read_exact(&mut rgba).map_err(|error| {
-            self.broken = true;
-            format!("ImageReader payload read: {error}")
-        })?;
+        let rgba = self.read_payload(length, sequence)?;
         Ok(LatestSnapshot::Frame((width, height, rgba, sequence)))
     }
 
@@ -154,6 +198,7 @@ impl ProjectChannel {
         if self.broken {
             return Err("ImageReader capture channel is closed".into());
         }
+        self.trace("command_write_start", "type=capture");
         self.writer
             .write_all(b"capture\n")
             .and_then(|_| self.writer.flush())
@@ -161,15 +206,18 @@ impl ProjectChannel {
                 self.broken = true;
                 format!("ImageReader capture write: {error}")
             })?;
+        self.trace("command_write_done", "type=capture");
         self.reader
             .get_ref()
             .set_read_timeout(Some(timeout))
             .map_err(|error| format!("ImageReader capture timeout: {error}"))?;
         let mut header = String::new();
+        self.trace("header_read_start", "type=capture");
         let read = self.reader.read_line(&mut header).map_err(|error| {
             self.broken = true;
             format!("ImageReader capture read: {error}")
         })?;
+        self.trace("header_read_done", "type=capture");
         if read == 0 {
             self.broken = true;
             return Err("ImageReader capture channel closed".into());
@@ -205,11 +253,7 @@ impl ProjectChannel {
         if length > 16 * 1024 * 1024 {
             return Err(format!("ImageReader payload is too large: {length}"));
         }
-        let mut rgba = vec![0; length];
-        self.reader.read_exact(&mut rgba).map_err(|error| {
-            self.broken = true;
-            format!("ImageReader payload read: {error}")
-        })?;
+        let rgba = self.read_payload(length, sequence)?;
         Ok((width, height, rgba, sequence))
     }
 
@@ -219,6 +263,7 @@ impl ProjectChannel {
         if self.broken {
             return Err("ImageReader capture channel is closed".into());
         }
+        self.trace("command_write_start", "type=stats");
         self.writer
             .write_all(b"stats\n")
             .and_then(|_| self.writer.flush())
@@ -226,15 +271,18 @@ impl ProjectChannel {
                 self.broken = true;
                 format!("ImageReader stats write: {error}")
             })?;
+        self.trace("command_write_done", "type=stats");
         self.reader
             .get_ref()
             .set_read_timeout(Some(Duration::from_millis(1000)))
             .map_err(|error| format!("ImageReader stats timeout: {error}"))?;
         let mut header = String::new();
+        self.trace("header_read_start", "type=stats");
         let read = self.reader.read_line(&mut header).map_err(|error| {
             self.broken = true;
             format!("ImageReader stats read: {error}")
         })?;
+        self.trace("header_read_done", "type=stats");
         if read == 0 {
             self.broken = true;
             return Err("ImageReader stats channel closed".into());
@@ -262,6 +310,29 @@ pub(super) struct AndroidDisplay {
 }
 
 impl AndroidDisplay {
+    #[cfg(test)]
+    pub(super) fn test_project_display(id: u32, user_id: u32, error: Option<&str>) -> Self {
+        let latest = Arc::new(Mutex::new(LatestFrame::default()));
+        latest.lock().unwrap().error = error.map(str::to_owned);
+        Self {
+            id,
+            user_id,
+            latest,
+            adb: PathBuf::new(),
+            remote: String::new(),
+            port: None,
+            server: None,
+            socket: None,
+            control: None,
+            threads: Vec::new(),
+            keeps_device_awake: false,
+            started: Instant::now(),
+            drop_reason: "test",
+            project: true,
+            project_channel: None,
+        }
+    }
+
     pub fn start(adb: &Path, user_id: u32) -> Result<Self, String> {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
@@ -484,6 +555,8 @@ impl AndroidDisplay {
                     "/",
                     "ApricotDisplay",
                     &socket_name,
+                    &super::meitu_worker::index().to_string(),
+                    &user_id.to_string(),
                 ])
                 .stdin(Stdio::null())
                 .stdout(Stdio::null())
@@ -530,6 +603,7 @@ impl AndroidDisplay {
                 reader,
                 writer,
                 broken: false,
+                request_id: 0,
             }));
             display.keep_awake()?;
             Ok(())
@@ -559,8 +633,25 @@ impl AndroidDisplay {
         last_sequence: u64,
     ) -> Option<Result<Option<TimedPixels>, String>> {
         let channel = self.project_channel.as_ref()?;
+        let lock_started = Instant::now();
         let mut guard = channel.try_lock().ok()?;
+        guard.request_id += 1;
+        let request_id = guard.request_id;
+        let started = Instant::now();
         let result = guard.latest(last_sequence);
+        if request_id <= 32 || result.is_err() {
+            eprintln!(
+                "[display.host] local={:?} user_id={} display_id={} request_id={} type=latest lock_us={} elapsed_ms={} start={started:?} sequence={} error={:?}",
+                guard.writer.local_addr(),
+                self.user_id,
+                self.id,
+                request_id,
+                started.duration_since(lock_started).as_micros(),
+                started.elapsed().as_millis(),
+                last_sequence,
+                result.as_ref().err()
+            );
+        }
         Some(match result {
             Ok(LatestSnapshot::Empty) => Ok(None),
             Ok(LatestSnapshot::Unchanged) => {
@@ -590,7 +681,7 @@ impl AndroidDisplay {
             }
             Err(error) => {
                 if let Ok(mut latest) = self.latest.lock() {
-                    latest.error = Some(error.clone());
+                    latest.error.get_or_insert_with(|| error.clone());
                 }
                 Err(format!("display={} latest: {error}", self.id))
             }
@@ -601,13 +692,30 @@ impl AndroidDisplay {
         if !self.project {
             return Err("Live display does not use ImageReader capture".into());
         }
-        let result = self
+        let lock_started = Instant::now();
+        let mut channel = self
             .project_channel
             .as_ref()
             .ok_or("ImageReader capture channel is unavailable")?
             .lock()
-            .map_err(|error| error.to_string())?
-            .capture(timeout);
+            .map_err(|error| error.to_string())?;
+        channel.request_id += 1;
+        let request_id = channel.request_id;
+        let started = Instant::now();
+        let result = channel.capture(timeout);
+        if request_id <= 32 || result.is_err() {
+            eprintln!(
+                "[display.host] local={:?} user_id={} display_id={} request_id={} type=capture lock_us={} elapsed_ms={} start={started:?} error={:?}",
+                channel.writer.local_addr(),
+                self.user_id,
+                self.id,
+                request_id,
+                started.duration_since(lock_started).as_micros(),
+                started.elapsed().as_millis(),
+                result.as_ref().err()
+            );
+        }
+        drop(channel);
         match result {
             Ok((width, height, rgba, sequence)) => {
                 if let Ok(mut frame) = self.latest.lock() {
@@ -629,7 +737,7 @@ impl AndroidDisplay {
                     return Err(format!("display={} capture: {error}", self.id));
                 }
                 if let Ok(mut frame) = self.latest.lock() {
-                    frame.error = Some(error.clone());
+                    frame.error.get_or_insert_with(|| error.clone());
                 }
                 Err(format!("display={} capture: {error}", self.id))
             }
@@ -644,8 +752,25 @@ impl AndroidDisplay {
     // is not a project display.
     pub fn project_counters(&self) -> Option<Result<DisplayCounters, String>> {
         let channel = self.project_channel.as_ref()?;
+        let lock_started = Instant::now();
         let mut guard = channel.lock().ok()?;
-        Some(guard.stats())
+        guard.request_id += 1;
+        let request_id = guard.request_id;
+        let started = Instant::now();
+        let result = guard.stats();
+        if request_id <= 32 || result.is_err() {
+            eprintln!(
+                "[display.host] local={:?} user_id={} display_id={} request_id={} type=stats lock_us={} elapsed_ms={} start={started:?} error={:?}",
+                guard.writer.local_addr(),
+                self.user_id,
+                self.id,
+                request_id,
+                started.duration_since(lock_started).as_micros(),
+                started.elapsed().as_millis(),
+                result.as_ref().err()
+            );
+        }
+        Some(result)
     }
 
     pub fn touch(&self, action: TouchAction, point: (i32, i32)) -> Result<(), String> {
@@ -813,6 +938,7 @@ mod tests {
                 reader: BufReader::new(client.try_clone().unwrap()),
                 writer: client,
                 broken: false,
+                request_id: 0,
             })),
         });
 
@@ -859,6 +985,59 @@ mod tests {
         assert!(received.is_some());
         assert_eq!(cached.sequence, 42);
         assert_eq!(cached.rgba, rgba);
+    }
+
+    #[test]
+    fn latest_partial_payload_reports_transfer_progress() {
+        let (result, _) = probe_latest(
+            |stream, _| {
+                stream.write_all(b"FRAME 42 2 3 24\n1234567").unwrap();
+            },
+            41,
+        );
+        let Some(Err(error)) = result else {
+            panic!("expected a payload error");
+        };
+        assert!(error.contains("transferred=7 expected=24"), "{error}");
+        assert!(error.contains("sequence=42"), "{error}");
+    }
+
+    #[test]
+    fn broken_channel_preserves_first_payload_error() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut command = String::new();
+            BufReader::new(stream.try_clone().unwrap())
+                .read_line(&mut command)
+                .unwrap();
+            stream.write_all(b"FRAME 42 2 3 24\n1234567").unwrap();
+        });
+        let client = TcpStream::connect(address).unwrap();
+        let mut display =
+            std::mem::ManuallyDrop::new(AndroidDisplay::test_project_display(88, 10, None));
+        display.project_channel = Some(Mutex::new(ProjectChannel {
+            reader: BufReader::new(client.try_clone().unwrap()),
+            writer: client,
+            broken: false,
+            request_id: 0,
+        }));
+        let first = display.try_latest_frame(0).unwrap().unwrap_err();
+        assert!(first.contains("transferred=7 expected=24"), "{first}");
+        let second = display.try_latest_frame(0).unwrap().unwrap_err();
+        assert!(second.contains("channel is closed"));
+        assert!(
+            display
+                .latest
+                .lock()
+                .unwrap()
+                .error
+                .as_deref()
+                .unwrap()
+                .contains("transferred=7 expected=24")
+        );
+        server.join().unwrap();
     }
 
     #[test]
@@ -928,6 +1107,7 @@ mod tests {
                 reader: BufReader::new(client.try_clone().unwrap()),
                 writer: client,
                 broken: false,
+                request_id: 0,
             })),
         });
 
@@ -979,6 +1159,7 @@ mod tests {
             reader: BufReader::new(client.try_clone().unwrap()),
             writer: client,
             broken: false,
+            request_id: 0,
         };
         assert_eq!(channel.stats().unwrap().acquired_frames, 0);
         assert_eq!(channel.stats().unwrap().acquired_frames, 42);
@@ -1019,6 +1200,7 @@ mod tests {
                 reader: BufReader::new(client.try_clone().unwrap()),
                 writer: client,
                 broken: false,
+                request_id: 0,
             })),
         });
 

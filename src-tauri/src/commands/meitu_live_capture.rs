@@ -197,15 +197,15 @@ fn display_video_error(
 }
 
 pub(super) fn project_video_error() -> Option<String> {
-    for worker_id in 0..super::meitu_worker::MAX_WORKERS {
-        if let Some(error) = display_video_error(live_display_slot(worker_id), worker_id, false) {
-            return Some(error);
-        }
-        if let Some(error) = display_video_error(project_display_slot(worker_id), worker_id, true) {
-            return Some(error);
-        }
-    }
-    None
+    let worker_id = super::meitu_worker::index();
+    project_video_error_for(&PROJECT_DISPLAYS, worker_id)
+}
+
+fn project_video_error_for(
+    slots: &[Mutex<Option<AndroidDisplay>>],
+    worker_id: usize,
+) -> Option<String> {
+    display_video_error(slots.get(worker_id)?, worker_id, true)
 }
 
 pub(super) fn hierarchy_target() -> Option<(u32, u32, String)> {
@@ -577,6 +577,29 @@ pub async fn stop_meitu_live_capture(id: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn project_video_error_is_confined_to_its_worker() {
+        let slots = [
+            Mutex::new(Some(AndroidDisplay::test_project_display(87, 0, None))),
+            Mutex::new(Some(AndroidDisplay::test_project_display(
+                88,
+                10,
+                Some("read timeout"),
+            ))),
+            Mutex::new(Some(AndroidDisplay::test_project_display(89, 11, None))),
+        ];
+        assert_eq!(project_video_error_for(&slots, 0), None);
+        let error = project_video_error_for(&slots, 1).unwrap();
+        assert!(error.contains("worker_id=1 user_id=10 display_id=88"));
+        assert!(error.contains("read timeout"));
+        assert_eq!(project_video_error_for(&slots, 2), None);
+        for slot in slots {
+            if let Some(display) = slot.into_inner().unwrap() {
+                std::mem::forget(display);
+            }
+        }
+    }
 
     #[test]
     fn preview_waits_for_a_frame_after_geometry_confirmation() {

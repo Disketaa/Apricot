@@ -47,6 +47,12 @@ public final class ApricotHierarchy {
 
     public static void main(String[] args) throws Exception {
         int display = Integer.parseInt(args[0]);
+        String context = "display_id=" + display + " worker_id=" + (args.length > 1 ? args[1] : "?")
+            + " user_id=" + (args.length > 2 ? args[2] : "?")
+            + " request_id=" + (args.length > 3 ? args[3] : "?")
+            + " pid=" + Class.forName("android.os.Process").getMethod("myPid").invoke(null);
+        long start = System.nanoTime();
+        String stage = "setup";
         Class<?> handlerThread = Class.forName("android.os.HandlerThread");
         Thread thread = (Thread) handlerThread.getConstructor(String.class).newInstance("apricot-ui");
         thread.start();
@@ -58,7 +64,11 @@ public final class ApricotHierarchy {
             automation = type.getConstructor(Class.forName("android.os.Looper"),
                 Class.forName("android.app.IUiAutomationConnection"))
                 .newInstance(call(thread, "getLooper"), connection);
+            stage = "connect";
+            System.err.println("[hierarchy.diag] " + context + " stage=connect_start ns=" + System.nanoTime());
             call(automation, "connect");
+            System.err.println("[hierarchy.diag] " + context + " stage=connect_done ns=" + System.nanoTime());
+            stage = "dump";
             Object info = call(automation, "getServiceInfo");
             Field flags = info.getClass().getField("flags");
             flags.setInt(info, flags.getInt(info) | 0x40 | 0x10);
@@ -77,13 +87,17 @@ public final class ApricotHierarchy {
                 }
             }
             System.out.print(xml.append("</hierarchy>\n"));
+            System.err.println("[hierarchy.diag] " + context + " stage=dump_done ns=" + System.nanoTime());
         } finally {
+            System.err.println("[hierarchy.diag] " + context + " stage=" + stage
+                + " elapsed_ns=" + (System.nanoTime() - start) + " disconnect_start_ns=" + System.nanoTime());
             try {
                 if (automation != null) {
                     call(automation, "disconnect");
                 }
             } finally {
                 call(thread, "quitSafely");
+                System.err.println("[hierarchy.diag] " + context + " stage=disconnect_done ns=" + System.nanoTime());
             }
         }
     }

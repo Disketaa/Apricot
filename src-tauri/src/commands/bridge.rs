@@ -127,7 +127,7 @@ fn check_project_runtime() -> Result<(), String> {
         return Err(error);
     }
     if let Some(error) = meitu_live_capture::project_video_error() {
-        return Err(fail_project_runtime(error));
+        return Err(error);
     }
     Ok(())
 }
@@ -1315,12 +1315,19 @@ fn read_macro_editor_ui_result(adb: &Path, timeout: Duration) -> Result<String, 
     read_macro_editor_ui_for_target(adb, timeout, worker::index(), target)
 }
 
+static HIERARCHY_REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+static HIERARCHY_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
 fn read_macro_editor_ui_for_target(
     adb: &Path,
     timeout: Duration,
     worker_id: usize,
     (id, user_id, path): (u32, u32, String),
 ) -> Result<String, String> {
+    use std::sync::atomic::Ordering;
+    let request_id = HIERARCHY_REQUEST_ID.fetch_add(1, Ordering::Relaxed) + 1;
+    let concurrent = HIERARCHY_IN_FLIGHT.fetch_add(1, Ordering::SeqCst) + 1;
+    let started = Instant::now();
     let mut cmd = adb_cmd(adb);
     cmd.args([
         "shell",
@@ -1329,8 +1336,21 @@ fn read_macro_editor_ui_for_target(
         "/",
         super::meitu_display::HIERARCHY_CLASS,
         &id.to_string(),
+        &worker_id.to_string(),
+        &user_id.to_string(),
+        &request_id.to_string(),
     ]);
     let result = run_command(&mut cmd, timeout);
+    HIERARCHY_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
+    if request_id <= 128 || !result.success {
+        eprintln!(
+            "[hierarchy.diag] worker_id={worker_id} user_id={user_id} display_id={id} request_id={request_id} concurrent={concurrent} elapsed_ms={} timed_out={} exit={:?} stderr={:?}",
+            started.elapsed().as_millis(),
+            result.timed_out,
+            result.exit_code,
+            result.stderr
+        );
+    }
     if !result.success {
         let error = format!(
             "worker_id={} user_id={user_id} display_id={id} hierarchy timed_out={} duration_ms={} exit={:?}: {}",
@@ -1381,19 +1401,15 @@ fn frame_is_newer(
     sequence > baseline && received.is_some_and(|time| time >= intent_started)
 }
 
-// The scope joins the request before returning, so no response can escape into
-// another photo session. The target is captured on the originating worker.
-fn parallel_hierarchy_and_frame<H: Send, F>(
+// Finish the hierarchy request on the current worker before capturing a frame.
+fn synchronous_hierarchy_and_frame<H, F>(
     worker_id: usize,
     target: Option<(u32, u32, String)>,
-    inspect: impl FnOnce(usize, Option<(u32, u32, String)>) -> H + Send,
+    inspect: impl FnOnce(usize, Option<(u32, u32, String)>) -> H,
     capture: impl FnOnce() -> F,
 ) -> (H, F) {
-    std::thread::scope(|scope| {
-        let pending = scope.spawn(move || inspect(worker_id, target));
-        let frame = capture();
-        (pending.join().expect("hierarchy thread panicked"), frame)
-    })
+    let hierarchy = inspect(worker_id, target);
+    (hierarchy, capture())
 }
 
 fn inspect_macro_editor_ui(
@@ -2665,7 +2681,7 @@ pub async fn open_photo_in_meitu(
                                 if ui_timeout.is_zero() { break; }
                                 let hierarchy_started = Instant::now();
                                 let (inspected, sample) = if hierarchy_error.is_none() {
-                                    let (hierarchy, sample) = parallel_hierarchy_and_frame(
+                                    let (hierarchy, sample) = synchronous_hierarchy_and_frame(
                                         worker_id, target,
                                         |worker_id, target| inspect_macro_editor_ui(&adb, ui_timeout, worker_id, target),
                                         capture_sample,
@@ -3878,26 +3894,23 @@ mod meitu_window_tests {
     }
 
     #[test]
-    fn parallel_hierarchy_keeps_worker_target_and_joins_each_session() {
-        let (started_tx, started_rx) = std::sync::mpsc::channel();
-        let (release_tx, release_rx) = std::sync::mpsc::channel();
-        let (result, frame) = parallel_hierarchy_and_frame(
+    fn synchronous_hierarchy_keeps_worker_target_and_finishes_before_capture() {
+        let inspected = std::cell::Cell::new(false);
+        let (result, frame) = synchronous_hierarchy_and_frame(
             2,
             Some((14, 11, "worker-2.jar".into())),
-            move |worker, target| {
-                started_tx.send(()).unwrap();
-                release_rx.recv().unwrap();
+            |worker, target| {
+                inspected.set(true);
                 (worker, target)
             },
             || {
-                started_rx.recv().unwrap();
-                release_tx.send(()).unwrap();
+                assert!(inspected.get());
                 42
             },
         );
         assert_eq!(frame, 42);
         assert_eq!(result, (2, Some((14, 11, "worker-2.jar".into()))));
-        let (next, _) = parallel_hierarchy_and_frame(
+        let (next, _) = synchronous_hierarchy_and_frame(
             3,
             Some((15, 12, "worker-3.jar".into())),
             |worker, target| (worker, target),
