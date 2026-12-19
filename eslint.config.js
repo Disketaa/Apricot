@@ -33,6 +33,20 @@ export default tseslint.config(
         },
       },
     },
+  },
+  {
+    files: ["src/features/**/*.{ts,tsx}"],
+    rules: {
+      "no-restricted-syntax": [
+        "error",
+        {
+          selector: "JSXOpeningElement[name.name=/^(input|button|select|textarea)$/]",
+          message: "Use a primitive from @shared/ui.",
+        },
+      ],
+    },
+  },
+  {
     rules: {
       "apricot/english-comments": "error",
       "@typescript-eslint/no-explicit-any": "error",
