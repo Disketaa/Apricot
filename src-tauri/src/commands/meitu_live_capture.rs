@@ -7,7 +7,12 @@ use super::meitu_display::AndroidDisplay;
 use super::meitu_video::{HEIGHT, WIDTH};
 
 static DISPLAY: Mutex<Option<AndroidDisplay>> = Mutex::new(None);
+static SECOND_DISPLAY: Mutex<Option<AndroidDisplay>> = Mutex::new(None);
 static PREVIEW: Mutex<Option<Preview>> = Mutex::new(None);
+
+fn display_slot() -> &'static Mutex<Option<AndroidDisplay>> {
+    if super::meitu_worker::index() == 0 { &DISPLAY } else { &SECOND_DISPLAY }
+}
 
 pub(super) const EDITOR_FRAME: [i32; 4] = [0, 0, WIDTH as i32, HEIGHT as i32 - 1];
 
@@ -116,7 +121,7 @@ pub(super) fn preview_sequence(id: &str) -> Result<u64, String> {
 }
 
 pub(super) fn ensure_display(adb: &std::path::Path) -> Result<(u32, bool), String> {
-    let mut slot = DISPLAY.lock().map_err(|e| e.to_string())?;
+    let mut slot = display_slot().lock().map_err(|e| e.to_string())?;
     if let Some(display) = slot.as_ref() {
         let frame = display.latest.lock().map_err(|e| e.to_string())?;
         if let Some(error) = &frame.error {
@@ -131,7 +136,7 @@ pub(super) fn ensure_display(adb: &std::path::Path) -> Result<(u32, bool), Strin
 }
 
 pub(super) fn display_id() -> Result<u32, String> {
-    DISPLAY
+    display_slot()
         .lock()
         .map_err(|e| e.to_string())?
         .as_ref()
@@ -140,13 +145,13 @@ pub(super) fn display_id() -> Result<u32, String> {
 }
 
 pub(super) fn hierarchy_target() -> Option<(u32, String)> {
-    let slot = DISPLAY.lock().ok()?;
+    let slot = display_slot().lock().ok()?;
     let display = slot.as_ref()?;
     Some((display.id, display.hierarchy_path()))
 }
 
 pub(super) fn stop_display() -> bool {
-    DISPLAY
+    display_slot()
         .lock()
         .ok()
         .and_then(|mut slot| slot.take())
@@ -154,7 +159,7 @@ pub(super) fn stop_display() -> bool {
 }
 
 pub(super) fn pixels() -> Option<(i32, i32, Vec<u8>)> {
-    let slot = DISPLAY.lock().ok()?;
+    let slot = display_slot().lock().ok()?;
     let latest = slot.as_ref()?.latest.lock().ok()?;
     (!latest.rgba.is_empty()).then(|| (WIDTH as i32, HEIGHT as i32, latest.rgba.clone()))
 }

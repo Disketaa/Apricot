@@ -61,6 +61,7 @@ static MEITU_OPERATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 use super::meitu_live_capture::{
     self, EDITOR_FRAME, display_id, ensure_display, hierarchy_target, pixels, stop_display,
 };
+use super::meitu_worker as worker;
 #[tauri::command]
 pub async fn stop_meitu() -> Result<(), String> {
     let _ = cancel_meitu_replay();
@@ -76,17 +77,15 @@ fn force_stop_meitu() -> Result<(), String> {
     stop_display();
 
     let adb = adb_path()?;
-    force_stop_meitu_for_user(&adb, PROJECT_ANDROID_USER)?;
-    let mut batch = PROJECT_BATCH.lock().map_err(|error| error.to_string())?;
+    worker::require_profile()?;
+    force_stop_meitu_for_user(&adb, worker::user())?;
+    let mut batch = project_batch().lock().map_err(|error| error.to_string())?;
     while let Some(path) = batch.inputs.last() {
         remove_android_file(&adb, path)?;
         batch.inputs.pop();
     }
     Ok(())
 }
-
-const PROJECT_ANDROID_USER: u32 = 0;
-const PROJECT_INPUT_DIR: &str = "/storage/emulated/0/Pictures/Apricot";
 
 fn force_stop_meitu_for_user(adb: &Path, android_user: u32) -> Result<(), String> {
     let mut command = adb_cmd(adb);
@@ -112,12 +111,21 @@ struct ProjectBatch {
     export: Option<String>,
 }
 
-static PROJECT_BATCH: std::sync::Mutex<ProjectBatch> = std::sync::Mutex::new(ProjectBatch {
-    inputs: Vec::new(),
-    export: None,
-});
+const fn empty_batch() -> std::sync::Mutex<ProjectBatch> {
+    std::sync::Mutex::new(ProjectBatch {
+        inputs: Vec::new(),
+        export: None,
+    })
+}
+static PROJECT_BATCHES: [std::sync::Mutex<ProjectBatch>; 2] = [empty_batch(), empty_batch()];
+fn project_batch() -> &'static std::sync::Mutex<ProjectBatch> {
+    &PROJECT_BATCHES[worker::index()]
+}
 
 fn remove_android_file(adb: &Path, path: &str) -> Result<(), String> {
+    if worker::index() == 1 {
+        return worker::root(adb, &format!("rm -f -- {}", worker::quote(path))).map(|_| ());
+    }
     let quoted = format!("'{}'", path.replace('\'', "'\\''"));
     let mut command = adb_cmd(adb);
     command.args(["shell", &format!("rm -f -- {quoted}")]);
@@ -130,6 +138,9 @@ fn remove_android_file(adb: &Path, path: &str) -> Result<(), String> {
 }
 
 fn batch_storage(adb: &Path) -> String {
+    if worker::index() == 1 {
+        return format!("Профиль Android: {}", worker::user());
+    }
     let mut command = adb_cmd(adb);
     command.args(["shell", r#"for dir in /sdcard/Pictures/Apricot /sdcard/Android/data/com.mt.mtxx.mtxx/files/pic_temp /sdcard/Android/data/com.mt.mtxx.mtxx/files/tool /sdcard/Android/data/com.mt.mtxx.mtxx/files/video_edit; do if [ -d "$dir" ]; then du -sk "$dir"; else echo "0 $dir (absent)"; fi; done"#]);
     let result = run_command(&mut command, Duration::from_secs(COMMAND_TIMEOUT_SECS));
@@ -142,15 +153,17 @@ fn batch_storage(adb: &Path) -> String {
 }
 
 #[tauri::command]
-pub async fn start_meitu_project_batch() -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let _operation = MEITU_OPERATION
+pub async fn start_meitu_project_batch(project_worker: Option<usize>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _scope = worker::enter(project_worker)?;
+        let _operation = worker::operation(&MEITU_OPERATION)
             .try_lock()
             .map_err(|_| "Meitu operation already in progress")?;
         let batch_started = Instant::now();
         let adb = adb_path()?;
         let phase = Instant::now();
         ensure_adb_connected(&adb)?;
+        worker::create_profile(&adb)?;
         eprintln!("[audit] batch.adb_ms={}", phase.elapsed().as_millis());
         let phase = Instant::now();
         let before = batch_storage(&adb);
@@ -158,9 +171,9 @@ pub async fn start_meitu_project_batch() -> Result<String, String> {
         let phase = Instant::now();
         force_stop_meitu()?;
         eprintln!("[audit] batch.stop_ms={}", phase.elapsed().as_millis());
-        PROJECT_BATCH.lock().map_err(|e| e.to_string())?.export = None;
+        project_batch().lock().map_err(|e| e.to_string())?.export = None;
         let phase = Instant::now();
-        clear_meitu_session_temp(&adb, PROJECT_ANDROID_USER)?;
+        clear_meitu_session_temp(&adb, worker::user())?;
         eprintln!("[audit] batch.clear_ms={}", phase.elapsed().as_millis());
         let phase = Instant::now();
         ensure_meitu_running(&adb, true)?;
@@ -172,13 +185,15 @@ pub async fn start_meitu_project_batch() -> Result<String, String> {
 }
 
 #[tauri::command]
-pub async fn confirm_meitu_project_export() -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let _operation = MEITU_OPERATION
+pub async fn confirm_meitu_project_export(project_worker: Option<usize>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _scope = worker::enter(project_worker)?;
+        let _operation = worker::operation(&MEITU_OPERATION)
             .try_lock()
             .map_err(|_| "Meitu operation already in progress")?;
         let adb = adb_path()?;
-        let mut batch = PROJECT_BATCH.lock().map_err(|e| e.to_string())?;
+        worker::require_profile()?;
+        let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
         let path = batch
             .export
             .as_deref()
@@ -194,16 +209,25 @@ pub async fn confirm_meitu_project_export() -> Result<(), String> {
 }
 
 #[tauri::command]
-pub async fn finish_meitu_project_batch() -> Result<String, String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let _operation = MEITU_OPERATION
+pub async fn finish_meitu_project_batch(project_worker: Option<usize>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _scope = worker::enter(project_worker)?;
+        let _operation = worker::operation(&MEITU_OPERATION)
             .try_lock()
             .map_err(|_| "Meitu operation already in progress")?;
-        force_stop_meitu()?;
         let adb = adb_path()?;
+        if worker::index() == 1 && worker::user() == 0 { return Ok(String::new()); }
+        let storage = batch_storage(&adb);
+        let stopped = force_stop_meitu();
+        let removed = worker::remove_profile(&adb);
+        if worker::index() == 1 && worker::user() == 0 {
+            *project_batch().lock().map_err(|e| e.to_string())? = ProjectBatch::default();
+        }
+        stopped?;
+        removed?;
         // Preserve any unconfirmed Android export for recovery.
-        PROJECT_BATCH.lock().map_err(|e| e.to_string())?.export = None;
-        Ok(batch_storage(&adb))
+        project_batch().lock().map_err(|e| e.to_string())?.export = None;
+        Ok(if worker::index() == 0 { batch_storage(&adb) } else { storage })
     })
     .await
     .map_err(|e| e.to_string())?
@@ -265,6 +289,17 @@ fn clear_meitu_session_temp(adb: &Path, android_user: u32) -> Result<(), String>
 
 pub(crate) fn stop_meitu_on_exit() {
     let _ = cancel_meitu_replay();
+    if let Ok(_secondary) = worker::enter(Some(1)) {
+        let _ = cancel_meitu_replay();
+        if let Ok(_operation) = worker::operation(&MEITU_OPERATION).lock()
+            && worker::user() != 0
+        {
+            let _ = force_stop_meitu();
+            if let Err(error) = adb_path().and_then(|adb| worker::remove_profile(&adb)) {
+                diag(&format!("Meitu test profile cleanup on exit failed: {error}"));
+            }
+        }
+    }
     let Ok(_operation) = MEITU_OPERATION.lock() else {
         return;
     };
@@ -278,6 +313,7 @@ pub(crate) fn stop_meitu_on_exit() {
 }
 
 fn ensure_meitu_running(adb: &Path, _small: bool) -> Result<bool, String> {
+    worker::require_profile()?;
     ensure_adb_connected(adb)?;
     let phase = Instant::now();
     let (id, started) = ensure_display(adb)?;
@@ -290,7 +326,7 @@ fn ensure_meitu_running(adb: &Path, _small: bool) -> Result<bool, String> {
             "am",
             "start",
             "--user",
-            &PROJECT_ANDROID_USER.to_string(),
+            &worker::user().to_string(),
             "--display",
             &id.to_string(),
             "-n",
@@ -917,19 +953,19 @@ fn start_project_export(adb: &Path, logs: &mut Vec<String>) -> Result<((i32, i32
 }
 
 fn recent_meitu_exports(adb: &Path) -> Result<Vec<String>, String> {
-    let mut command = adb_cmd(adb);
-    command.args([
-        "shell",
-        "find /sdcard/DCIM /sdcard/Pictures /sdcard/MTXX -maxdepth 3 -type f \
+    let storage = worker::storage();
+    let script = format!(
+        "find {storage}/DCIM {storage}/Pictures {storage}/MTXX -maxdepth 3 -type f \
          \\( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.webp' \\) \
-         ! -name '.*' ! -path '*/Apricot/*' -exec stat -c '%Y|%s|%n' {} + 2>/dev/null \
-         | sort -t '|' -k1,1nr | head -n 16",
-    ]);
-    let result = run_command(&mut command, Duration::from_secs(COMMAND_TIMEOUT_SECS));
-    if !result.success {
-        return Err(describe_result(&result));
-    }
-    Ok(result.stdout.lines().map(str::to_owned).collect())
+         ! -name '.*' ! -path '*/Apricot/*' -exec stat -c '%Y|%s|%n' {{}} + 2>/dev/null"
+    );
+    let script = format!("{script} || true");
+    let output = if worker::index() == 0 {
+        worker::command(adb, &["shell", &script])?
+    } else {
+        worker::root(adb, &script)?
+    };
+    Ok(output.lines().map(str::to_owned).collect())
 }
 
 fn save_project_scenario_photo(adb: &Path, logs: &mut Vec<String>) -> Result<String, String> {
@@ -946,9 +982,13 @@ fn save_project_scenario_photo(adb: &Path, logs: &mut Vec<String>) -> Result<Str
     let mut previous = None;
     while started.elapsed() < Duration::from_secs(14) {
         std::thread::sleep(Duration::from_millis(450));
-        let current = recent_meitu_exports(adb)?
+        let mut candidates = recent_meitu_exports(adb)?
             .into_iter()
-            .find(|file| !before.contains(file));
+            .filter(|file| !before.contains(file));
+        let current = candidates.next();
+        if candidates.next().is_some() {
+            return Err("Meitu создала несколько файлов. Экспорт нельзя однозначно связать с кадром.".into());
+        }
         if let Some(file) = current.as_deref()
             && previous.as_deref() == Some(file)
         {
@@ -973,9 +1013,17 @@ fn save_project_scenario_photo(adb: &Path, logs: &mut Vec<String>) -> Result<Str
                 let local = directory.join(format!("scenario_{stamp}.{extension}"));
                 eprintln!("[audit] export.save_and_wait_ms={}", export_started.elapsed().as_millis());
                 let pull_started = Instant::now();
+                let staged = if worker::index() == 1 {
+                    let stage = format!("/data/local/tmp/apricot-export-{stamp}");
+                    worker::root(adb, &format!("cp -- {} {stage} && chown 2000:2000 {stage} && chmod 600 {stage}", worker::quote(remote)))?;
+                    Some(stage)
+                } else { None };
                 let mut pull = adb_cmd(adb);
-                pull.args(["pull", remote]).arg(&local);
+                pull.args(["pull", staged.as_deref().unwrap_or(remote)]).arg(&local);
                 let result = run_command(&mut pull, Duration::from_secs(30));
+                if let Some(stage) = staged {
+                    remove_android_file(adb, &stage)?;
+                }
                 if result.success
                     && std::fs::metadata(&local).is_ok_and(|metadata| metadata.len() == size)
                     && image::open(&local).is_ok()
@@ -984,7 +1032,7 @@ fn save_project_scenario_photo(adb: &Path, logs: &mut Vec<String>) -> Result<Str
                     let local = local.to_string_lossy().into_owned();
                     diag(&format!("Экспорт сценария получен из Android: {local}"));
                     logs.push(format!("Сохранено: {local}"));
-                    PROJECT_BATCH.lock().map_err(|e| e.to_string())?.export =
+                    project_batch().lock().map_err(|e| e.to_string())?.export =
                         Some(remote.to_owned());
                     eprintln!(
                         "[export] complete elapsed_ms={}",
@@ -1319,6 +1367,7 @@ pub async fn open_photo_in_meitu(
     calibration: Option<bool>,
     capture_session_id: Option<String>,
     project_scenario: Option<bool>,
+    project_worker: Option<usize>,
 ) -> Result<MeituProcessResult, String> {
     let project_scenario = project_scenario.unwrap_or(false);
     let small = calibration.unwrap_or(false) || project_scenario;
@@ -1328,7 +1377,9 @@ pub async fn open_photo_in_meitu(
         None
     };
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let _operation = MEITU_OPERATION.try_lock().map_err(|_| "Meitu operation already in progress")?;
+        let _scope = worker::enter(project_worker.filter(|_| project_scenario))?;
+        let _operation = worker::operation(&MEITU_OPERATION).try_lock().map_err(|_| "Meitu operation already in progress")?;
+        worker::require_profile()?;
         if small && !project_scenario {
             meitu_live_capture::reset_preview(capture_session_id.as_deref().ok_or(
                 "Для сценария требуется активная сессия захвата Meitu",
@@ -1355,7 +1406,7 @@ pub async fn open_photo_in_meitu(
             emit_open_stage("Очистка временных данных сессии...", 14, 13);
             force_stop_meitu().map_err(|e| format!("Не удалось остановить Meitu перед очисткой: {e}"))?;
             let started = std::time::Instant::now();
-            clear_meitu_session_temp(&adb, PROJECT_ANDROID_USER)
+            clear_meitu_session_temp(&adb, worker::user())
                 .map_err(|e| format!("Не удалось очистить временные файлы сессии Meitu: {e}"))?;
             diag(&format!(
                 "этап: временные файлы сессии Meitu очищены ({:?})",
@@ -1375,28 +1426,39 @@ pub async fn open_photo_in_meitu(
         let src_path = Path::new(&path);
         let ext = src_path.extension().and_then(|e| e.to_str()).unwrap_or("jpg");
         let file_name = format!(
-            "apricot_{}.{}",
+            "apricot_{}_{}.{}",
+            worker::index(),
             std::time::SystemTime::now()
                 .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_millis())
+                .map(|d| d.as_nanos())
                 .unwrap_or(0),
             ext
         );
-        let remote_dir = PROJECT_INPUT_DIR;
+        let logical_dir = format!("/storage/emulated/{}/Pictures/Apricot", worker::user());
+        let remote_dir = if worker::index() == 0 { logical_dir.clone() } else { format!("{}/Pictures/Apricot", worker::storage()) };
         let remote_path = format!("{remote_dir}/{file_name}");
         if !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
             return Err("Недопустимое расширение входного файла".into());
         }
-        let mut mkdir = adb_cmd(&adb);
-        mkdir.args(["shell", "mkdir", "-p", remote_dir]);
-        let result = run_command(&mut mkdir, Duration::from_secs(COMMAND_TIMEOUT_SECS));
-        if !result.success {
-            return Err(describe_result(&result));
-        }
-        PROJECT_BATCH.lock().map_err(|e| e.to_string())?.inputs.push(remote_path.clone());
+        let staged = if worker::index() == 1 {
+            worker::root(&adb, &format!("mkdir -p {remote_dir} && chown 1023:1023 {remote_dir} && chmod 775 {remote_dir}"))?;
+            Some(format!("/data/local/tmp/{file_name}"))
+        } else {
+            worker::command(&adb, &["shell", "mkdir", "-p", &remote_dir])?;
+            None
+        };
+        project_batch().lock().map_err(|e| e.to_string())?.inputs.push(remote_path.clone());
         let mut push = adb_cmd(&adb);
-        push.args(["push", &path, &remote_path]);
+        push.args(["push", &path, staged.as_deref().unwrap_or(&remote_path)]);
         let result = run_command(&mut push, Duration::from_secs(30));
+        if let Some(stage) = staged {
+            let copied = if result.success {
+                worker::root(&adb, &format!("cp -- {stage} {remote_path} && chown 1023:1023 {remote_path} && chmod 664 {remote_path}")).map(|_| ())
+            } else { Ok(()) };
+            let removed = remove_android_file(&adb, &stage);
+            copied?;
+            removed?;
+        }
         if !result.success {
             return Err(format!("ADB push: {}", describe_result(&result)));
         }        logs.push(format!("Файл отправлен: {remote_path}"));
@@ -1404,27 +1466,21 @@ pub async fn open_photo_in_meitu(
         eprintln!("[audit] photo.push_ms={} bytes={}", phase.elapsed().as_millis(), std::fs::metadata(src_path).map(|m| m.len()).unwrap_or(0));
         let phase = Instant::now();
 
-        let _ = adb_cmd(&adb)
-            .args([
-                "shell",
-                &format!(
-                    "content call --uri content://media/external --method scan_file --arg {remote_path}"
-                ),
-            ])
-            .output();
+        let user = worker::user();
+        let scan = format!("content call --user {user} --uri content://media/external --method scan_file --arg {logical_dir}/{file_name}");
+        let query = format!("content query --user {user} --uri content://media/external/images/media --projection _id:_display_name");
+        let run_content = |script: &str| {
+            if user == 0 { worker::command(&adb, &["shell", script]) } else { worker::root(&adb, script) }
+        };
+        // The profile provider can report a volume error while its asynchronous scan succeeds.
+        // Require an exact MediaStore row before opening the editor.
+        let _ = run_content(&scan);
 
         let mut media_id: Option<String> = None;
         for _ in 0..8 {
-            if let Ok(out) = adb_cmd(&adb)
-                .args([
-                    "shell",
-                    "content query --uri content://media/external/images/media --projection _id:_display_name",
-                ])
-                .output()
-            {
-                let text = String::from_utf8_lossy(&out.stdout);
+            if let Ok(text) = run_content(&query) {
                 for line in text.lines() {
-                    if line.contains(&file_name)
+                    if line.trim_end().ends_with(&format!("_display_name={file_name}"))
                         && let Some(id_part) = line.split("_id=").nth(1)
                     {
                         let id: String = id_part.chars().take_while(|c| c.is_ascii_digit()).collect();
@@ -1438,7 +1494,7 @@ pub async fn open_photo_in_meitu(
             if media_id.is_some() {
                 break;
             }
-            std::thread::sleep(std::time::Duration::from_millis(200));
+            std::thread::sleep(std::time::Duration::from_millis(250));
         }
 
         let id = media_id.ok_or_else(|| {
@@ -1461,7 +1517,7 @@ pub async fn open_photo_in_meitu(
                 "shell",
                 "am",
                 "start",
-                "--user", &PROJECT_ANDROID_USER.to_string(),
+                "--user", &worker::user().to_string(),
                 "--display", &display_id()?.to_string(), "-a",
                 "android.intent.action.EDIT",
                 "-n",
@@ -1699,7 +1755,7 @@ pub async fn open_photo_in_meitu(
             }
             if project_scenario {
                 // CLEAR_TASK replaced the old editor and the new one has rendered its photo.
-                let mut batch = PROJECT_BATCH.lock().map_err(|e| e.to_string())?;
+                let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
                 while batch.inputs.len() > 1 {
                     remove_android_file(&adb, &batch.inputs[0])?;
                     batch.inputs.remove(0);
@@ -1874,12 +1930,15 @@ pub async fn apply_meitu_auto(
 pub async fn save_meitu_photo(
     app: tauri::AppHandle,
     project_scenario: Option<bool>,
+    project_worker: Option<usize>,
 ) -> Result<MeituProcessResult, String> {
     let project_scenario = project_scenario.unwrap_or(false);
     use tauri::Manager;
     let diagnostic_root = app.path().app_log_dir().ok();
     tauri::async_runtime::spawn_blocking(move || {
-        let _operation = MEITU_OPERATION
+        let _scope = worker::enter(project_worker.filter(|_| project_scenario))?;
+        worker::require_profile()?;
+        let _operation = worker::operation(&MEITU_OPERATION)
             .try_lock()
             .map_err(|_| "Meitu operation already in progress")?;
         let mut logs = Vec::new();
@@ -2065,13 +2124,17 @@ pub struct ReplayStepProgress {
     completed: bool,
 }
 
-static ACTIVE_REPLAY: std::sync::Mutex<Option<bool>> = std::sync::Mutex::new(None);
+static ACTIVE_REPLAYS: [std::sync::Mutex<Option<bool>>; 2] =
+    [std::sync::Mutex::new(None), std::sync::Mutex::new(None)];
+fn active_replay() -> &'static std::sync::Mutex<Option<bool>> {
+    &ACTIVE_REPLAYS[worker::index()]
+}
 
 struct ActiveReplay;
 
 impl ActiveReplay {
     fn start() -> Result<Self, String> {
-        let mut active = ACTIVE_REPLAY.lock().map_err(|e| e.to_string())?;
+        let mut active = active_replay().lock().map_err(|e| e.to_string())?;
         if active.is_some() {
             return Err("Meitu уже воспроизводит сценарий".into());
         }
@@ -2080,7 +2143,7 @@ impl ActiveReplay {
     }
 
     fn cancelled(&self) -> bool {
-        ACTIVE_REPLAY
+        active_replay()
             .lock()
             .map_or(true, |active| *active == Some(true))
     }
@@ -2088,7 +2151,7 @@ impl ActiveReplay {
 
 impl Drop for ActiveReplay {
     fn drop(&mut self) {
-        if let Ok(mut active) = ACTIVE_REPLAY.lock() {
+        if let Ok(mut active) = active_replay().lock() {
             *active = None;
         }
     }
@@ -2096,7 +2159,7 @@ impl Drop for ActiveReplay {
 
 #[tauri::command]
 pub fn cancel_meitu_replay() -> Result<(), String> {
-    let mut active = ACTIVE_REPLAY.lock().map_err(|e| e.to_string())?;
+    let mut active = active_replay().lock().map_err(|e| e.to_string())?;
     if let Some(cancelled) = active.as_mut() {
         *cancelled = true;
     }
@@ -2112,9 +2175,12 @@ pub async fn replay_meitu_macro(
     capture_session_id: Option<String>,
     project_progress: Option<ProjectReplayProgress>,
     step_progress: tauri::ipc::Channel<ReplayStepProgress>,
+    project_worker: Option<usize>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let _operation = MEITU_OPERATION.try_lock().map_err(|_| "Meitu operation already in progress")?;
+        let _scope = worker::enter(project_worker)?;
+        worker::require_profile()?;
+        let _operation = worker::operation(&MEITU_OPERATION).try_lock().map_err(|_| "Meitu operation already in progress")?;
         if steps.is_empty() || steps.len() > 200 {
             return Err("Макрос должен содержать от 1 до 200 шагов".into());
         }

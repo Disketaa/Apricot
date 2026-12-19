@@ -7,4 +7,5 @@ pub mod thumbnails;
 mod meitu_control;
 mod meitu_display;
 mod meitu_video;
+mod meitu_worker;
 pub mod projects;

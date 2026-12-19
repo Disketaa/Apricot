@@ -30,7 +30,9 @@ function errorMessage(error: unknown): string {
 
 export async function runProjectScenarios(
   sourcePhotoId: string,
-  signal?: AbortSignal
+  workerCount: number,
+  signal: AbortSignal,
+  reportActiveWorkers: (count: number) => void
 ): Promise<ProjectRunResult> {
   const {
     project,
@@ -89,10 +91,16 @@ export async function runProjectScenarios(
   const total = targets.length;
   const plannedMs = scenarios.reduce((sum, scenario) => sum + scenario.plannedMs, 0);
   // Opening Meitu and exporting each result also take time outside the macro.
-  const estimatedEndAt = Date.now() + total * (plannedMs + 23_000);
+  const workerLimit = Math.min(workerCount === 2 ? 2 : 1, total);
+  const estimatedEndAt = Date.now() + Math.ceil(total / workerLimit) * (plannedMs + 23_000);
   const targetIds = targets.map((photo) => photo.id);
+  const pendingIds = new Set(targetIds);
   const failures: string[] = [];
   let saved = 0;
+  let next = 0;
+  let activeWorkers = 0;
+  let commit = Promise.resolve();
+  const startedWorkers: number[] = [];
   setViewMode("after");
   const startedAt = performance.now();
   try {
@@ -103,85 +111,102 @@ export async function runProjectScenarios(
       { current: 1, total, estimatedEndAt },
       targetIds.slice(1)
     );
-    addLog(`До обработки: ${await startMeituProjectBatch()}`);
-    for (const [index, photo] of targets.entries()) {
-      if (signal?.aborted) break;
-      setProcessing(
-        true,
-        { stage: "Открытие фото в Meitu…", percent: 2, etaSeconds: 0 },
-        photo.id,
-        { current: index + 1, total, estimatedEndAt },
-        targetIds.slice(index + 1)
-      );
-      setActivePhotoId(photo.id);
-      try {
-        const opened = await openProjectPhotoInMeitu(photo.path);
-        opened.logs.forEach(addLog);
-
-        let completedMs = 0;
-        for (const scenario of scenarios) {
-          const startPercent = 48 + Math.floor((44 * completedMs) / plannedMs);
-          completedMs += scenario.plannedMs;
-          const endPercent = 48 + Math.floor((44 * completedMs) / plannedMs);
-          setProgress({
-            stage: scenario.name,
-            percent: startPercent,
-            etaSeconds: Math.ceil((plannedMs - completedMs + scenario.plannedMs) / 1000),
-            determinate: true,
-          });
-          await replayMeituMacro(scenario.steps, scenario.width, scenario.height, {
-            projectProgress: {
-              stage: scenario.name,
-              startPercent,
-              endPercent,
-              remainingMs: plannedMs - completedMs,
-            },
-          });
-        }
-
-        setProgress({
-          stage: "Сохранение результата…",
-          percent: 94,
-          etaSeconds: 0,
-          determinate: true,
-        });
-        const exported = await saveMeituPhoto(true);
-        exported.logs.forEach(addLog);
-        if (!exported.processedPath) throw new Error("Meitu не вернула сохранённое фото.");
-        const updatedProject = await saveProjectResult(
-          project.id,
-          photo.id,
-          exported.processedPath,
-          signature
-        );
-        syncProjectPhotos(updatedProject, false, [photo.id]);
-        saved++;
-        await confirmMeituProjectExport();
+    for (let worker = 0; worker < workerLimit && !signal.aborted; worker++) {
+      startedWorkers.push(worker);
+      addLog(`Обработчик ${worker + 1}: ${await startMeituProjectBatch(worker)}`);
+    }
+    const processQueue = async (worker: number) => {
+      while (!signal.aborted && !failures.length && next < total) {
+        const index = next++;
+        const photo = targets[index];
+        reportActiveWorkers(++activeWorkers);
         setProcessing(
           true,
-          { stage: "Результат сохранён", percent: 100, etaSeconds: 0 },
-          null,
+          { stage: "Открытие фото в Meitu…", percent: 2, etaSeconds: 0 },
+          photo.id,
           { current: index + 1, total, estimatedEndAt },
-          targetIds.slice(index + 1)
+          [...pendingIds]
         );
+        setActivePhotoId(photo.id);
+        try {
+          const opened = await openProjectPhotoInMeitu(photo.path, worker);
+          opened.logs.forEach(addLog);
+
+          let completedMs = 0;
+          for (const scenario of scenarios) {
+            const startPercent = 48 + Math.floor((44 * completedMs) / plannedMs);
+            completedMs += scenario.plannedMs;
+            const endPercent = 48 + Math.floor((44 * completedMs) / plannedMs);
+            setProgress({
+              stage: scenario.name,
+              percent: startPercent,
+              etaSeconds: Math.ceil((plannedMs - completedMs + scenario.plannedMs) / 1000),
+              determinate: true,
+            });
+            await replayMeituMacro(scenario.steps, scenario.width, scenario.height, {
+              projectWorker: worker,
+              projectProgress: {
+                stage: scenario.name,
+                startPercent,
+                endPercent,
+                remainingMs: plannedMs - completedMs,
+              },
+            });
+          }
+
+          setProgress({
+            stage: "Сохранение результата…",
+            percent: 94,
+            etaSeconds: 0,
+            determinate: true,
+          });
+          const exported = await saveMeituPhoto(true, worker);
+          exported.logs.forEach(addLog);
+          if (!exported.processedPath) throw new Error("Meitu не вернула сохранённое фото.");
+          const exportedPath = exported.processedPath;
+          const savedResult = commit.then(async () => {
+            const updatedProject = await saveProjectResult(
+              project.id,
+              photo.id,
+              exportedPath,
+              signature
+            );
+            syncProjectPhotos(updatedProject, false, [photo.id]);
+            saved++;
+            pendingIds.delete(photo.id);
+          });
+          commit = savedResult.catch(() => {});
+          await savedResult;
+          await confirmMeituProjectExport(worker);
+          setProcessing(
+            true,
+            { stage: "Результат сохранён", percent: 100, etaSeconds: 0 },
+            null,
+            { current: saved, total, estimatedEndAt },
+            [...pendingIds]
+          );
+        } catch (error) {
+          const failure = `${photo.name}: ${errorMessage(error)}`;
+          failures.push(failure);
+          addLog(failure);
+        } finally {
+          reportActiveWorkers(--activeWorkers);
+        }
+      }
+    };
+    await Promise.all(startedWorkers.map(processQueue));
+  } finally {
+    for (const worker of startedWorkers.reverse()) {
+      try {
+        addLog(`Обработчик ${worker + 1} завершён: ${await finishMeituProjectBatch(worker)}`);
       } catch (error) {
-        const failure = `${photo.name}: ${errorMessage(error)}`;
+        const failure = `Не удалось завершить сессию Meitu: ${errorMessage(error)}`;
         failures.push(failure);
         addLog(failure);
-        break;
       }
     }
-  } finally {
-    try {
-      addLog(`После обработки: ${await finishMeituProjectBatch()}`);
-    } catch (error) {
-      const failure = `Не удалось завершить сессию Meitu: ${errorMessage(error)}`;
-      failures.push(failure);
-      addLog(failure);
-    } finally {
-      addLog(`Время обработки: ${Math.round((performance.now() - startedAt) / 1000)} сек`);
-      setProcessing(false);
-    }
+    addLog(`Время обработки: ${Math.round((performance.now() - startedAt) / 1000)} сек`);
+    setProcessing(false);
   }
   return { total, saved, failures, cancelled: signal?.aborted === true && saved < total };
 }

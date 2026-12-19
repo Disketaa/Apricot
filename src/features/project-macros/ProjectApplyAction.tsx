@@ -14,6 +14,7 @@ export function ProjectApplyAction() {
   const batchAbort = useRef<AbortController | null>(null);
   const [cancelling, setCancelling] = useState(false);
   const [resultMessage, setResultMessage] = useState("");
+  const [activeWorkers, setActiveWorkers] = useState(0);
   const [workerCount, setWorkerCount] = useState(() =>
     localStorage.getItem("apricot.projectMacroWorkers") === "2" ? 2 : 1
   );
@@ -30,7 +31,6 @@ export function ProjectApplyAction() {
     (photo) => selectedIds.includes(photo.id) && canApplyProjectMacroChain(photo, signature)
   );
   const canApply =
-    workerCount === 1 &&
     activePhotoId !== null &&
     chain.length > 0 &&
     hasEligiblePhoto &&
@@ -53,9 +53,9 @@ export function ProjectApplyAction() {
           }}
         />
       </div>
-      {workerCount === 2 && (
-        <span role="status" className="max-w-48 text-xs">
-          Очередь для двух обработчиков пока недоступна.
+      {isProcessing && batchAbort.current && (
+        <span role="status" className="shrink-0 text-xs tabular-nums">
+          Активно: {activeWorkers}
         </span>
       )}
       {resultMessage && (
@@ -79,11 +79,9 @@ export function ProjectApplyAction() {
                   : "Применить"
           }
           description={
-            workerCount === 2
-              ? "Для текущей очереди выберите одного обработчика"
-              : hasEligiblePhoto
-                ? "Запустить выбранные сценарии и сохранить результаты"
-                : "Сценарии уже применены к выбранным фото"
+            hasEligiblePhoto
+              ? "Запустить выбранные сценарии и сохранить результаты"
+              : "Сценарии уже применены к выбранным фото"
           }
           variant="secondary"
           accent="apricot"
@@ -99,7 +97,12 @@ export function ProjectApplyAction() {
             batchAbort.current = controller;
             setResultMessage("");
             try {
-              const result = await runProjectScenarios(activePhotoId, controller.signal);
+              const result = await runProjectScenarios(
+                activePhotoId,
+                workerCount,
+                controller.signal,
+                setActiveWorkers
+              );
               const summary = `${result.cancelled ? "Обработка остановлена. " : ""}Сохранено фото: ${result.saved} из ${result.total}`;
               setResultMessage(
                 result.failures.length ? `${summary}. ${result.failures[0]}` : summary

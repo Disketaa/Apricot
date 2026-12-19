@@ -161,7 +161,9 @@ impl AndroidDisplay {
         display
             .threads
             .push(thread::spawn(move || meitu_video::receive(socket, latest)));
-        display.keep_awake()?;
+        if super::meitu_worker::index() == 0 {
+            display.keep_awake()?;
+        }
         Ok(display)
     }
 

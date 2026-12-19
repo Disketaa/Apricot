@@ -64,19 +64,29 @@ export async function openPhotoInMeitu(
   });
 }
 
-export const startMeituProjectBatch = () => loggedInvoke<string>("start_meitu_project_batch");
-export const confirmMeituProjectExport = () => loggedInvoke<void>("confirm_meitu_project_export");
-export const finishMeituProjectBatch = () => loggedInvoke<string>("finish_meitu_project_batch");
+export const startMeituProjectBatch = (projectWorker: number) =>
+  loggedInvoke<string>("start_meitu_project_batch", { projectWorker });
+export const confirmMeituProjectExport = (projectWorker: number) =>
+  loggedInvoke<void>("confirm_meitu_project_export", { projectWorker });
+export const finishMeituProjectBatch = (projectWorker: number) =>
+  loggedInvoke<string>("finish_meitu_project_batch", { projectWorker });
 
-export const openProjectPhotoInMeitu = (path: string) =>
-  loggedInvoke<MeituProcessResult>("open_photo_in_meitu", { path, projectScenario: true });
+export const openProjectPhotoInMeitu = (path: string, projectWorker: number) =>
+  loggedInvoke<MeituProcessResult>("open_photo_in_meitu", {
+    path,
+    projectScenario: true,
+    projectWorker,
+  });
 
 export async function applyMeituAuto(params: MeituAutoParams): Promise<MeituProcessResult> {
   return loggedInvoke<MeituProcessResult>("apply_meitu_auto", { ...params });
 }
 
-export async function saveMeituPhoto(projectScenario = false): Promise<MeituProcessResult> {
-  return loggedInvoke<MeituProcessResult>("save_meitu_photo", { projectScenario });
+export async function saveMeituPhoto(
+  projectScenario = false,
+  projectWorker?: number
+): Promise<MeituProcessResult> {
+  return loggedInvoke<MeituProcessResult>("save_meitu_photo", { projectScenario, projectWorker });
 }
 
 export function onMeituProgress(handler: (progress: MeituProgress) => void): Promise<UnlistenFn> {
@@ -162,6 +172,7 @@ export const replayMeituMacro = (
   options: {
     captureSessionId?: string;
     projectProgress?: ProjectReplayProgress;
+    projectWorker?: number;
     onStep?: (progress: ReplayStepProgress) => void;
   } = {}
 ) => {
@@ -172,6 +183,7 @@ export const replayMeituMacro = (
     height,
     captureSessionId: options.captureSessionId,
     projectProgress: options.projectProgress,
+    projectWorker: options.projectWorker,
     stepProgress,
   });
 };
