@@ -12,6 +12,7 @@ export interface MeituProgress {
 export interface MeituProcessResult {
   processedPath: string | null;
   logs: string[];
+  readinessMs: number | null;
 }
 
 export interface MeituAutoParams {

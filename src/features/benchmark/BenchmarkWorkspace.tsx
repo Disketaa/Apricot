@@ -88,6 +88,8 @@ export function BenchmarkWorkspace() {
   const [activeWorkers, setActiveWorkers] = useState(0);
   const [workerStates, setWorkerStates] = useState<BenchmarkWorkerState[]>([]);
   const [summary, setSummary] = useState("");
+  const [report, setReport] = useState("");
+  const [copyStatus, setCopyStatus] = useState("");
   const [monitoring, setMonitoring] = useState(true);
   const [telemetry, setTelemetry] = useState<BenchmarkTelemetry | null>(null);
   const [runKey, setRunKey] = useState(0);
@@ -104,6 +106,8 @@ export function BenchmarkWorkspace() {
     abortRef.current = controller;
     setRunning(true);
     setSummary("");
+    setReport("");
+    setCopyStatus("");
     setTelemetry(null);
     setActiveWorkers(0);
     setWorkerStates([]);
@@ -117,7 +121,8 @@ export function BenchmarkWorkspace() {
       setActiveWorkers,
       setWorkerStates,
       monitoring,
-      setTelemetry
+      setTelemetry,
+      setReport
     )
       .then((result) => setSummary(formatSummary(result)))
       .catch((error: unknown) =>
@@ -132,6 +137,16 @@ export function BenchmarkWorkspace() {
 
   const cancel = () => {
     abortRef.current?.abort();
+  };
+
+  const copyReport = () => {
+    void navigator.clipboard.writeText(report).then(
+      () => {
+        setCopyStatus("Скопировано");
+        window.setTimeout(() => setCopyStatus(""), 2000);
+      },
+      () => setCopyStatus("Не удалось скопировать")
+    );
   };
 
   useEffect(() => {
@@ -296,6 +311,13 @@ export function BenchmarkWorkspace() {
                 {summary}
               </p>
             ) : null}
+            <StudioButton
+              label="Копировать отчёт"
+              variant="secondary"
+              disabled={!report}
+              onClick={copyReport}
+            />
+            {copyStatus ? <p role="status">{copyStatus}</p> : null}
           </StudioSection>
         </div>
       </div>

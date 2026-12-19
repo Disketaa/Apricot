@@ -73,26 +73,10 @@ struct ProjectChannel {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
     broken: bool,
-    request_id: u64,
 }
 
 impl ProjectChannel {
-    fn trace(&self, stage: &str, detail: &str) {
-        if self.request_id <= 32 {
-            eprintln!(
-                "[display.host.stage] local={:?} request_id={} instant={:?} stage={stage} {detail}",
-                self.writer.local_addr(),
-                self.request_id,
-                Instant::now()
-            );
-        }
-    }
-
     fn read_payload(&mut self, length: usize, sequence: u64) -> Result<Vec<u8>, String> {
-        self.trace(
-            "payload_read_start",
-            &format!("sequence={sequence} expected={length}"),
-        );
         let mut rgba = vec![0; length];
         let mut transferred = 0;
         while transferred < length {
@@ -113,10 +97,6 @@ impl ProjectChannel {
                 }
             }
         }
-        self.trace(
-            "payload_read_done",
-            &format!("sequence={sequence} transferred={transferred}"),
-        );
         Ok(rgba)
     }
 
@@ -129,7 +109,6 @@ impl ProjectChannel {
         if self.broken {
             return Err("ImageReader capture channel is closed".into());
         }
-        self.trace("command_write_start", "type=latest");
         self.writer
             .write_all(format!("latest {last_sequence}\n").as_bytes())
             .and_then(|_| self.writer.flush())
@@ -137,18 +116,15 @@ impl ProjectChannel {
                 self.broken = true;
                 format!("ImageReader latest write: {error}")
             })?;
-        self.trace("command_write_done", "type=latest");
         self.reader
             .get_ref()
             .set_read_timeout(Some(Duration::from_millis(1000)))
             .map_err(|error| format!("ImageReader latest timeout: {error}"))?;
         let mut header = String::new();
-        self.trace("header_read_start", "type=latest");
         let read = self.reader.read_line(&mut header).map_err(|error| {
             self.broken = true;
             format!("ImageReader latest read: {error}")
         })?;
-        self.trace("header_read_done", "type=latest");
         if read == 0 {
             self.broken = true;
             return Err("ImageReader latest channel closed".into());
@@ -198,7 +174,6 @@ impl ProjectChannel {
         if self.broken {
             return Err("ImageReader capture channel is closed".into());
         }
-        self.trace("command_write_start", "type=capture");
         self.writer
             .write_all(b"capture\n")
             .and_then(|_| self.writer.flush())
@@ -206,18 +181,15 @@ impl ProjectChannel {
                 self.broken = true;
                 format!("ImageReader capture write: {error}")
             })?;
-        self.trace("command_write_done", "type=capture");
         self.reader
             .get_ref()
             .set_read_timeout(Some(timeout))
             .map_err(|error| format!("ImageReader capture timeout: {error}"))?;
         let mut header = String::new();
-        self.trace("header_read_start", "type=capture");
         let read = self.reader.read_line(&mut header).map_err(|error| {
             self.broken = true;
             format!("ImageReader capture read: {error}")
         })?;
-        self.trace("header_read_done", "type=capture");
         if read == 0 {
             self.broken = true;
             return Err("ImageReader capture channel closed".into());
@@ -263,7 +235,6 @@ impl ProjectChannel {
         if self.broken {
             return Err("ImageReader capture channel is closed".into());
         }
-        self.trace("command_write_start", "type=stats");
         self.writer
             .write_all(b"stats\n")
             .and_then(|_| self.writer.flush())
@@ -271,18 +242,15 @@ impl ProjectChannel {
                 self.broken = true;
                 format!("ImageReader stats write: {error}")
             })?;
-        self.trace("command_write_done", "type=stats");
         self.reader
             .get_ref()
             .set_read_timeout(Some(Duration::from_millis(1000)))
             .map_err(|error| format!("ImageReader stats timeout: {error}"))?;
         let mut header = String::new();
-        self.trace("header_read_start", "type=stats");
         let read = self.reader.read_line(&mut header).map_err(|error| {
             self.broken = true;
             format!("ImageReader stats read: {error}")
         })?;
-        self.trace("header_read_done", "type=stats");
         if read == 0 {
             self.broken = true;
             return Err("ImageReader stats channel closed".into());
@@ -294,6 +262,7 @@ impl ProjectChannel {
 pub(super) struct AndroidDisplay {
     pub id: u32,
     pub user_id: u32,
+    worker_id: usize,
     pub latest: Arc<Mutex<LatestFrame>>,
     adb: PathBuf,
     remote: String,
@@ -328,6 +297,7 @@ impl AndroidDisplay {
             keeps_device_awake: false,
             started: Instant::now(),
             drop_reason: "test",
+            worker_id: crate::commands::meitu_worker::index(),
             project: true,
             project_channel: None,
         }
@@ -354,6 +324,7 @@ impl AndroidDisplay {
             keeps_device_awake: false,
             started: Instant::now(),
             drop_reason: "initialization_incomplete",
+            worker_id: crate::commands::meitu_worker::index(),
             project: false,
             project_channel: None,
         };
@@ -512,6 +483,7 @@ impl AndroidDisplay {
             keeps_device_awake: false,
             started: Instant::now(),
             drop_reason: "initialization_incomplete",
+            worker_id: crate::commands::meitu_worker::index(),
             project: true,
             project_channel: None,
         };
@@ -603,7 +575,6 @@ impl AndroidDisplay {
                 reader,
                 writer,
                 broken: false,
-                request_id: 0,
             }));
             display.keep_awake()?;
             Ok(())
@@ -633,23 +604,16 @@ impl AndroidDisplay {
         last_sequence: u64,
     ) -> Option<Result<Option<TimedPixels>, String>> {
         let channel = self.project_channel.as_ref()?;
-        let lock_started = Instant::now();
         let mut guard = channel.try_lock().ok()?;
-        guard.request_id += 1;
-        let request_id = guard.request_id;
         let started = Instant::now();
         let result = guard.latest(last_sequence);
-        if request_id <= 32 || result.is_err() {
+        if let Err(error) = &result {
             eprintln!(
-                "[display.host] local={:?} user_id={} display_id={} request_id={} type=latest lock_us={} elapsed_ms={} start={started:?} sequence={} error={:?}",
-                guard.writer.local_addr(),
+                "[display.error] worker_id={} user_id={} display_id={} stage=latest elapsed_ms={} error={error}",
+                self.worker_id,
                 self.user_id,
                 self.id,
-                request_id,
-                started.duration_since(lock_started).as_micros(),
-                started.elapsed().as_millis(),
-                last_sequence,
-                result.as_ref().err()
+                started.elapsed().as_millis()
             );
         }
         Some(match result {
@@ -692,27 +656,21 @@ impl AndroidDisplay {
         if !self.project {
             return Err("Live display does not use ImageReader capture".into());
         }
-        let lock_started = Instant::now();
         let mut channel = self
             .project_channel
             .as_ref()
             .ok_or("ImageReader capture channel is unavailable")?
             .lock()
             .map_err(|error| error.to_string())?;
-        channel.request_id += 1;
-        let request_id = channel.request_id;
         let started = Instant::now();
         let result = channel.capture(timeout);
-        if request_id <= 32 || result.is_err() {
+        if let Err(error) = &result {
             eprintln!(
-                "[display.host] local={:?} user_id={} display_id={} request_id={} type=capture lock_us={} elapsed_ms={} start={started:?} error={:?}",
-                channel.writer.local_addr(),
+                "[display.error] worker_id={} user_id={} display_id={} stage=capture elapsed_ms={} error={error}",
+                self.worker_id,
                 self.user_id,
                 self.id,
-                request_id,
-                started.duration_since(lock_started).as_micros(),
-                started.elapsed().as_millis(),
-                result.as_ref().err()
+                started.elapsed().as_millis()
             );
         }
         drop(channel);
@@ -752,22 +710,16 @@ impl AndroidDisplay {
     // is not a project display.
     pub fn project_counters(&self) -> Option<Result<DisplayCounters, String>> {
         let channel = self.project_channel.as_ref()?;
-        let lock_started = Instant::now();
         let mut guard = channel.lock().ok()?;
-        guard.request_id += 1;
-        let request_id = guard.request_id;
         let started = Instant::now();
         let result = guard.stats();
-        if request_id <= 32 || result.is_err() {
+        if let Err(error) = &result {
             eprintln!(
-                "[display.host] local={:?} user_id={} display_id={} request_id={} type=stats lock_us={} elapsed_ms={} start={started:?} error={:?}",
-                guard.writer.local_addr(),
+                "[display.error] worker_id={} user_id={} display_id={} stage=stats elapsed_ms={} error={error}",
+                self.worker_id,
                 self.user_id,
                 self.id,
-                request_id,
-                started.duration_since(lock_started).as_micros(),
-                started.elapsed().as_millis(),
-                result.as_ref().err()
+                started.elapsed().as_millis()
             );
         }
         Some(result)
@@ -933,12 +885,12 @@ mod tests {
             keeps_device_awake: false,
             started: Instant::now(),
             drop_reason: "test",
+            worker_id: crate::commands::meitu_worker::index(),
             project: true,
             project_channel: Some(Mutex::new(ProjectChannel {
                 reader: BufReader::new(client.try_clone().unwrap()),
                 writer: client,
                 broken: false,
-                request_id: 0,
             })),
         });
 
@@ -1021,7 +973,6 @@ mod tests {
             reader: BufReader::new(client.try_clone().unwrap()),
             writer: client,
             broken: false,
-            request_id: 0,
         }));
         let first = display.try_latest_frame(0).unwrap().unwrap_err();
         assert!(first.contains("transferred=7 expected=24"), "{first}");
@@ -1102,12 +1053,12 @@ mod tests {
             keeps_device_awake: false,
             started: Instant::now(),
             drop_reason: "test",
+            worker_id: crate::commands::meitu_worker::index(),
             project: true,
             project_channel: Some(Mutex::new(ProjectChannel {
                 reader: BufReader::new(client.try_clone().unwrap()),
                 writer: client,
                 broken: false,
-                request_id: 0,
             })),
         });
 
@@ -1159,7 +1110,6 @@ mod tests {
             reader: BufReader::new(client.try_clone().unwrap()),
             writer: client,
             broken: false,
-            request_id: 0,
         };
         assert_eq!(channel.stats().unwrap().acquired_frames, 0);
         assert_eq!(channel.stats().unwrap().acquired_frames, 42);
@@ -1195,12 +1145,12 @@ mod tests {
             keeps_device_awake: false,
             started: Instant::now(),
             drop_reason: "test",
+            worker_id: crate::commands::meitu_worker::index(),
             project: true,
             project_channel: Some(Mutex::new(ProjectChannel {
                 reader: BufReader::new(client.try_clone().unwrap()),
                 writer: client,
                 broken: false,
-                request_id: 0,
             })),
         });
 
@@ -1227,6 +1177,7 @@ mod tests {
             keeps_device_awake: false,
             started: Instant::now(),
             drop_reason: "test",
+            worker_id: crate::commands::meitu_worker::index(),
             project: false,
             project_channel: None,
         });

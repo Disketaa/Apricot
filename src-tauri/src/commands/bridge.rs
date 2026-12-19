@@ -22,6 +22,7 @@ pub struct MeituProgress {
 pub struct MeituProcessResult {
     pub processed_path: Option<String>,
     pub logs: Vec<String>,
+    pub readiness_ms: Option<u64>,
 }
 
 fn emit_progress(app: &tauri::AppHandle, stage: &str, percent: u8, eta_seconds: u8) {
@@ -1315,18 +1316,12 @@ fn read_macro_editor_ui_result(adb: &Path, timeout: Duration) -> Result<String, 
     read_macro_editor_ui_for_target(adb, timeout, worker::index(), target)
 }
 
-static HIERARCHY_REQUEST_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-static HIERARCHY_IN_FLIGHT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
-
 fn read_macro_editor_ui_for_target(
     adb: &Path,
     timeout: Duration,
     worker_id: usize,
     (id, user_id, path): (u32, u32, String),
 ) -> Result<String, String> {
-    use std::sync::atomic::Ordering;
-    let request_id = HIERARCHY_REQUEST_ID.fetch_add(1, Ordering::Relaxed) + 1;
-    let concurrent = HIERARCHY_IN_FLIGHT.fetch_add(1, Ordering::SeqCst) + 1;
     let started = Instant::now();
     let mut cmd = adb_cmd(adb);
     cmd.args([
@@ -1338,13 +1333,11 @@ fn read_macro_editor_ui_for_target(
         &id.to_string(),
         &worker_id.to_string(),
         &user_id.to_string(),
-        &request_id.to_string(),
     ]);
     let result = run_command(&mut cmd, timeout);
-    HIERARCHY_IN_FLIGHT.fetch_sub(1, Ordering::SeqCst);
-    if request_id <= 128 || !result.success {
+    if !result.success {
         eprintln!(
-            "[hierarchy.diag] worker_id={worker_id} user_id={user_id} display_id={id} request_id={request_id} concurrent={concurrent} elapsed_ms={} timed_out={} exit={:?} stderr={:?}",
+            "[hierarchy.error] worker_id={worker_id} user_id={user_id} display_id={id} stage=process elapsed_ms={} timed_out={} exit={:?} stderr={:?}",
             started.elapsed().as_millis(),
             result.timed_out,
             result.exit_code,
@@ -2931,6 +2924,7 @@ pub async fn open_photo_in_meitu(
                 phase.elapsed().as_millis(),
                 worker_context()
             );
+            let readiness_ms = phase.elapsed().as_millis() as u64;
             let phase = Instant::now();
             eprintln!(
                 "[android] editor.ready {} frame={frame:?}",
@@ -2948,7 +2942,7 @@ pub async fn open_photo_in_meitu(
                 }
             }
             eprintln!("[audit] photo.previous_cleanup_ms={} photo.open_total_ms={}", phase.elapsed().as_millis(), open_started.elapsed().as_millis());
-            return Ok(MeituProcessResult { processed_path: None, logs });
+            return Ok(MeituProcessResult { processed_path: None, logs, readiness_ms: Some(readiness_ms) });
         }
 
         let mut frame = None;
@@ -3055,6 +3049,7 @@ pub async fn open_photo_in_meitu(
         Ok(MeituProcessResult {
             processed_path,
             logs,
+            readiness_ms: None,
         })
     })
     .await
@@ -3123,6 +3118,7 @@ pub async fn apply_meitu_auto(
         Ok(MeituProcessResult {
             processed_path,
             logs,
+            readiness_ms: None,
         })
     })
     .await
@@ -3189,6 +3185,7 @@ pub async fn save_meitu_photo(
             Ok(MeituProcessResult {
                 processed_path,
                 logs,
+                readiness_ms: None,
             })
         })();
         result.map_err(|error| {
