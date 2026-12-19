@@ -1,0 +1,202 @@
+// Desktop-JVM harness for ApricotDisplay.toRgba(): conversion correctness and
+// benchmarking on representative 374x806 frames. Not bundled into apricot-ui.jar.
+//
+//   javac -d target/android-tools-test android-tools/ApricotDisplay.java android-tools/ApricotDisplayConversionTest.java
+//   java -cp target/android-tools-test ApricotDisplayConversionTest
+import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+import java.util.Arrays;
+import java.util.Random;
+
+public final class ApricotDisplayConversionTest {
+    private static final int WIDTH = 374;
+    private static final int HEIGHT = 806;
+
+    public static final class FakePlane {
+        private final ByteBuffer buffer;
+        private final int pixelStride;
+        private final int rowStride;
+
+        public FakePlane(ByteBuffer buffer, int pixelStride, int rowStride) {
+            this.buffer = buffer;
+            this.pixelStride = pixelStride;
+            this.rowStride = rowStride;
+        }
+
+        public ByteBuffer getBuffer() {
+            return buffer;
+        }
+
+        public int getPixelStride() {
+            return pixelStride;
+        }
+
+        public int getRowStride() {
+            return rowStride;
+        }
+    }
+
+    public static final class FakeImage {
+        private final int width;
+        private final int height;
+        private final FakePlane[] planes;
+        private final int dataPosition;
+
+        public FakeImage(int width, int height, FakePlane[] planes, int dataPosition) {
+            this.width = width;
+            this.height = height;
+            this.planes = planes;
+            this.dataPosition = dataPosition;
+        }
+
+        public int getWidth() {
+            return width;
+        }
+
+        public int getHeight() {
+            return height;
+        }
+
+        public FakePlane[] getPlanes() {
+            return planes;
+        }
+
+        // A real ImageReader hands out a fresh buffer per acquired image; the
+        // harness reuses frames, so rewind to simulate a fresh acquire.
+        public void rewind() {
+            planes[0].buffer.position(dataPosition);
+        }
+    }
+
+    // Verbatim copy of the pre-optimization conversion, as the equivalence oracle.
+    private static byte[] legacyToRgba(Object image) throws Exception {
+        int width = ((Integer) image.getClass().getMethod("getWidth").invoke(image)).intValue();
+        int height = ((Integer) image.getClass().getMethod("getHeight").invoke(image)).intValue();
+        Object planes = image.getClass().getMethod("getPlanes").invoke(image);
+        Object plane = java.lang.reflect.Array.get(planes, 0);
+        ByteBuffer buffer = (ByteBuffer) plane.getClass().getMethod("getBuffer").invoke(plane);
+        int pixelStride = ((Integer) plane.getClass().getMethod("getPixelStride").invoke(plane)).intValue();
+        int rowStride = ((Integer) plane.getClass().getMethod("getRowStride").invoke(plane)).intValue();
+        if (pixelStride < 4) {
+            throw new IllegalStateException("Unexpected ImageReader pixel stride: " + pixelStride);
+        }
+        byte[] rgba = new byte[width * height * 4];
+        for (int y = 0; y < height; y++) {
+            int source = y * rowStride;
+            int destination = y * width * 4;
+            for (int x = 0; x < width; x++) {
+                int input = source + x * pixelStride;
+                int output = destination + x * 4;
+                rgba[output] = buffer.get(input);
+                rgba[output + 1] = buffer.get(input + 1);
+                rgba[output + 2] = buffer.get(input + 2);
+                rgba[output + 3] = buffer.get(input + 3);
+            }
+        }
+        return rgba;
+    }
+
+    // Builds a plane whose backing buffer starts at dataPosition; rowStride may
+    // add padding per row. The limit ends right after the final row, so no
+    // trailing padding beyond the last row's pixels is assumed.
+    private static FakeImage image(byte[] data, int rowStride, int lastRowBytes,
+            int pixelStride, int dataPosition) {
+        int rows = rowStride * (HEIGHT - 1) + lastRowBytes;
+        ByteBuffer buffer = ByteBuffer.allocate(dataPosition + rows);
+        buffer.position(dataPosition);
+        buffer.put(data, 0, rows);
+        buffer.position(dataPosition);
+        return new FakeImage(WIDTH, HEIGHT, new FakePlane[] {
+                new FakePlane(buffer, pixelStride, rowStride),
+        }, dataPosition);
+    }
+
+    private static byte[] sampleData(int rows, long seed) {
+        Random random = new Random(seed);
+        byte[] data = new byte[rows];
+        for (int i = 0; i < data.length; i++) {
+            data[i] = (byte) random.nextInt(256);
+        }
+        return data;
+    }
+
+    private interface Conversion {
+        byte[] convert(Object image) throws Exception;
+    }
+
+    private static void check(String name, Conversion legacy, Conversion current) throws Exception {
+        // Representative stride shapes: tightly packed rows, padded rows and a
+        // 6-byte-per-pixel non-standard stride. Position zero keeps the legacy
+        // oracle comparable; shifted positions are covered separately below.
+        int[] pixelStrides = {4, 6};
+        long seed = 0;
+        for (int pixelStride : pixelStrides) {
+            int rowBytes = WIDTH * pixelStride;
+            int[] rowStrides = {rowBytes, rowBytes + 8};
+            for (int rowStride : rowStrides) {
+                byte[] data = sampleData(rowStride * (HEIGHT - 1) + rowBytes, seed++);
+                Object frame = image(data, rowStride, rowBytes, pixelStride, 0);
+                byte[] expected = legacy.convert(frame);
+                byte[] actual = current.convert(frame);
+                if (!Arrays.equals(expected, actual)) {
+                    throw new AssertionError("Conversion mismatch: " + name
+                            + " rowStride=" + rowStride
+                            + " pixelStride=" + pixelStride);
+                }
+            }
+        }
+        System.out.println("ok " + name);
+    }
+
+    private static void benchmark(String name, Conversion conversion) throws Exception {
+        int rowBytes = WIDTH * 4;
+        int[] shapes = {rowBytes, rowBytes + 8};
+        FakeImage[] frames = new FakeImage[shapes.length];
+        for (int i = 0; i < shapes.length; i++) {
+            frames[i] = image(sampleData(shapes[i] * (HEIGHT - 1) + rowBytes, 1000 + i),
+                    shapes[i], rowBytes, 4, 0);
+        }
+        for (int warmup = 0; warmup < 50; warmup++) {
+            frames[warmup % frames.length].rewind();
+            conversion.convert(frames[warmup % frames.length]);
+        }
+        int iterations = 300;
+        long best = Long.MAX_VALUE;
+        for (int round = 0; round < 5; round++) {
+            long start = System.nanoTime();
+            for (int i = 0; i < iterations; i++) {
+                FakeImage frame = frames[i % frames.length];
+                frame.rewind();
+                conversion.convert(frame);
+            }
+            best = Math.min(best, (System.nanoTime() - start) / iterations);
+        }
+        System.out.printf("%s: %d us/frame (best of 5 rounds x %d frames)%n",
+                name, best / 1000, iterations);
+    }
+
+    public static void main(String[] args) throws Exception {
+        Conversion legacy = ApricotDisplayConversionTest::legacyToRgba;
+        Conversion current = ApricotDisplay::toRgba;
+
+        check("legacy vs current equivalence", legacy, current);
+
+        // The current implementation honors a non-zero buffer position; the
+        // legacy oracle read from absolute index zero.
+        int rowBytes = WIDTH * 4;
+        byte[] data = sampleData(rowBytes * HEIGHT, 42);
+        byte[] shifted = current.convert(image(data, rowBytes, rowBytes, 4, 32));
+        if (shifted.length != data.length) {
+            throw new AssertionError("Unexpected output size");
+        }
+        for (int i = 0; i < data.length; i++) {
+            if (shifted[i] != data[i]) {
+                throw new AssertionError("Shifted buffer position read the wrong bytes at " + i);
+            }
+        }
+        System.out.println("ok non-zero buffer position is honored");
+
+        benchmark("legacy conversion", legacy);
+        benchmark("current conversion", current);
+    }
+}

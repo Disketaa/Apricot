@@ -26,21 +26,64 @@ public final class ApricotDisplay {
         }
     }
 
-    private static byte[] toRgba(Object image) throws Exception {
-        int width = ((Integer) image.getClass().getMethod("getWidth").invoke(image)).intValue();
-        int height = ((Integer) image.getClass().getMethod("getHeight").invoke(image)).intValue();
-        Object planes = image.getClass().getMethod("getPlanes").invoke(image);
+    private static final java.util.HashMap<String, Method> METHODS = new java.util.HashMap<>();
+
+    // toRgba runs once per acquired frame; caching the reflection lookups keeps
+    // the conversion path free of repeated getMethod() scans.
+    private static Method method(Class<?> type, String name, Class<?>... parameters)
+            throws Exception {
+        String key = type.getName() + "#" + name;
+        Method cached;
+        synchronized (METHODS) {
+            cached = METHODS.get(key);
+        }
+        if (cached != null) {
+            return cached;
+        }
+        Method found = type.getMethod(name, parameters);
+        synchronized (METHODS) {
+            METHODS.put(key, found);
+        }
+        return found;
+    }
+
+    static byte[] toRgba(Object image) throws Exception {
+        int width = ((Integer) method(image.getClass(), "getWidth").invoke(image)).intValue();
+        int height = ((Integer) method(image.getClass(), "getHeight").invoke(image)).intValue();
+        Object planes = method(image.getClass(), "getPlanes").invoke(image);
         Object plane = Array.get(planes, 0);
-        ByteBuffer buffer = (ByteBuffer) plane.getClass().getMethod("getBuffer").invoke(plane);
-        int pixelStride = ((Integer) plane.getClass().getMethod("getPixelStride").invoke(plane)).intValue();
-        int rowStride = ((Integer) plane.getClass().getMethod("getRowStride").invoke(plane)).intValue();
+        ByteBuffer buffer = (ByteBuffer) method(plane.getClass(), "getBuffer").invoke(plane);
+        int pixelStride = ((Integer) method(plane.getClass(), "getPixelStride").invoke(plane))
+                .intValue();
+        int rowStride = ((Integer) method(plane.getClass(), "getRowStride").invoke(plane))
+                .intValue();
         if (pixelStride < 4) {
             throw new IllegalStateException("Unexpected ImageReader pixel stride: " + pixelStride);
         }
         byte[] rgba = new byte[width * height * 4];
+        int rowBytes = width * 4;
+        int start = buffer.position();
+        if (pixelStride == 4) {
+            if (rowStride == rowBytes && buffer.limit() - start >= rgba.length) {
+                // Tightly packed plane: one bulk copy for the whole frame.
+                buffer.position(start);
+                buffer.get(rgba, 0, rgba.length);
+                return rgba;
+            }
+            if (rowStride >= rowBytes) {
+                // Padded rows: bulk copy each row, skipping row padding. The
+                // final row needs no trailing padding beyond its own pixels.
+                for (int y = 0; y < height; y++) {
+                    buffer.position(start + y * rowStride);
+                    buffer.get(rgba, y * rowBytes, rowBytes);
+                }
+                return rgba;
+            }
+        }
+        // Non-standard pixel stride: copy channel by channel per pixel.
         for (int y = 0; y < height; y++) {
-            int source = y * rowStride;
-            int destination = y * width * 4;
+            int source = start + y * rowStride;
+            int destination = y * rowBytes;
             for (int x = 0; x < width; x++) {
                 int input = source + x * pixelStride;
                 int output = destination + x * 4;

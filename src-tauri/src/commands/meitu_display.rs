@@ -501,12 +501,11 @@ impl AndroidDisplay {
         let result = guard.latest(last_sequence);
         Some(match result {
             Ok(LatestSnapshot::Empty) => Ok(None),
-            Ok(LatestSnapshot::Unchanged(sequence)) => {
+            Ok(LatestSnapshot::Unchanged(_)) => {
+                // An unchanged response carries no pixels or timestamp, so the
+                // cached frame (sequence, rgba, received) must stay as-is.
                 if let Ok(mut latest) = self.latest.lock() {
                     latest.error = None;
-                    if latest.sequence < sequence {
-                        latest.sequence = sequence;
-                    }
                 }
                 Ok(None)
             }
@@ -764,8 +763,10 @@ mod tests {
         );
         // Unchanged is not an error and not an initial empty state: no pixels.
         assert!(matches!(result, Some(Ok(None))));
-        assert_eq!(cached.sequence, 42);
+        // The cached frame must not advance without pixels and a timestamp.
+        assert_eq!(cached.sequence, 0);
         assert!(cached.rgba.is_empty());
+        assert!(cached.received.is_none());
         assert!(cached.error.is_none());
     }
 
