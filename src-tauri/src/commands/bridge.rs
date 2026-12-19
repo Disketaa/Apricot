@@ -59,6 +59,30 @@ fn diag(message: &str) {
 static MEITU_OPERATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 // System operations are exclusive; macro replays share the read side.
 static PROJECT_SYSTEM_OPERATION: std::sync::RwLock<()> = std::sync::RwLock::new(());
+
+/// The system lock excludes global system operations (batch preparation,
+/// force-stop, cleanup) from per-worker work. Per-worker work itself only
+/// needs the read side: project workers run on their own Android user,
+/// virtual display and `MEITU_OPERATION` slot, so opening one photo must not
+/// block another worker's open or replay.
+// Guards are held only for their Drop side effect.
+#[allow(dead_code)]
+enum SystemOperationGuard {
+    Read(std::sync::RwLockReadGuard<'static, ()>),
+    Write(std::sync::RwLockWriteGuard<'static, ()>),
+}
+
+fn lock_system_operation(write: bool) -> Result<SystemOperationGuard, String> {
+    if write {
+        Ok(SystemOperationGuard::Write(
+            PROJECT_SYSTEM_OPERATION.write().map_err(|error| error.to_string())?,
+        ))
+    } else {
+        Ok(SystemOperationGuard::Read(
+            PROJECT_SYSTEM_OPERATION.read().map_err(|error| error.to_string())?,
+        ))
+    }
+}
 static PROJECT_RUNTIME_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 fn android_runtime_lost(error: &str) -> bool {
@@ -2103,9 +2127,11 @@ pub async fn open_photo_in_meitu(
             worker::enter(project_worker.filter(|_| project_scenario))?
         };
         let _operation = worker::operation(&MEITU_OPERATION).try_lock().map_err(|_| "Meitu operation already in progress")?;
-        let _system = PROJECT_SYSTEM_OPERATION
-            .write()
-            .map_err(|error| error.to_string())?;
+        // Calibration and non-project runs perform system-wide cleanup (Meitu
+        // force-stop, shared temp dirs) and keep the write side. Project
+        // scenario opens only touch the worker's own user/display/batch, so
+        // the read side is enough and concurrent opens/replays can overlap.
+        let _system = lock_system_operation(small && !project_scenario)?;
         worker::require_profile()?;
         if small && !project_scenario {
             meitu_live_capture::reset_preview(capture_session_id.as_deref().ok_or(

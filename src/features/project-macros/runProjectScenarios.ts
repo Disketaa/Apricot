@@ -3,7 +3,6 @@ import {
   confirmMeituProjectExport,
   finishMeituProjectBatch,
   MAX_MEITU_WORKERS,
-  type MeituProcessResult,
   openProjectPhotoInMeitu,
   prepareMeituProjectBatch,
   replayMeituMacro,
@@ -25,12 +24,6 @@ interface ProjectRunResult {
   saved: number;
   failures: string[];
   cancelled: boolean;
-}
-
-interface FirstPhoto {
-  index: number;
-  photo: PhotoItem;
-  opened: MeituProcessResult;
 }
 
 function errorMessage(error: unknown): string {
@@ -112,8 +105,6 @@ export async function runProjectScenarios(
   let runtimeFailed = false;
   let commit = Promise.resolve();
   const startedWorkers: number[] = [];
-  const firstPhotos = new Map<number, FirstPhoto>();
-  const failedWorkers = new Set<number>();
   const workerContexts = new Map<number, string>();
   setViewMode("after");
   const startedAt = performance.now();
@@ -140,30 +131,18 @@ export async function runProjectScenarios(
     activePhotos.set(worker, photo.id);
     updateProcessingPhotos();
   };
-  let openChain: Promise<void> = Promise.resolve();
-  const openSerialized = (path: string, worker: number): Promise<MeituProcessResult> => {
-    const result = openChain.then(() => {
-      if (runtimeFailed) throw new Error("Пакет остановлен после сбоя Android.");
-      return openProjectPhotoInMeitu(path, worker);
-    });
-    openChain = result.then(
-      () => undefined,
-      () => undefined
-    );
-    return result;
-  };
 
   const processPhoto = async (
     worker: number,
     _index: number,
-    photo: PhotoItem,
-    preopened?: MeituProcessResult
+    photo: PhotoItem
   ): Promise<boolean> => {
     let stage = "open";
     reportActiveWorkers(++activeWorkers);
     assignWorkerPhoto(worker, photo);
     try {
-      const opened = preopened ?? (await openSerialized(photo.path, worker));
+      if (runtimeFailed) throw new Error("Пакет остановлен после сбоя Android.");
+      const opened = await openProjectPhotoInMeitu(photo.path, worker);
       opened.logs.forEach(addLog);
 
       let completedMs = 0;
@@ -234,13 +213,7 @@ export async function runProjectScenarios(
   };
 
   const processQueue = async (worker: number) => {
-    if (failedWorkers.has(worker) || signal.aborted || runtimeFailed) return;
-    const first = firstPhotos.get(worker);
-    if (first) {
-      firstPhotos.delete(worker);
-      const completed = await processPhoto(worker, first.index, first.photo, first.opened);
-      if (!completed) return;
-    }
+    if (signal.aborted || runtimeFailed) return;
     while (!signal.aborted && next < total) {
       if (runtimeFailed) break;
       const index = next++;
@@ -252,9 +225,6 @@ export async function runProjectScenarios(
 
   try {
     const workerIds = Array.from({ length: workerLimit }, (_, worker) => worker);
-    for (const worker of workerIds) {
-      activePhotos.set(worker, targets[worker].id);
-    }
     setProcessing(
       true,
       { stage: "Запуск Meitu…", percent: 2, etaSeconds: 0 },
@@ -283,32 +253,11 @@ export async function runProjectScenarios(
       }
     }
 
-    // The first photo of each worker is opened sequentially. openProjectPhotoInMeitu
-    // returns only after the editor.ready barrier, so no macro starts before all workers are ready.
-    for (const worker of preparedWorkers) {
-      if (signal.aborted || runtimeFailed || next >= total) break;
-      const index = next++;
-      const photo = targets[index];
-      reportActiveWorkers(++activeWorkers);
-      assignWorkerPhoto(worker, photo);
-      try {
-        const opened = await openProjectPhotoInMeitu(photo.path, worker);
-        firstPhotos.set(worker, { index, photo, opened });
-      } catch (error) {
-        failedWorkers.add(worker);
-        activePhotos.delete(worker);
-        pendingIds.delete(photo.id);
-        updateProcessingPhotos();
-        recordFailure(`${photo.name}: ${errorMessage(error)}`);
-      } finally {
-        reportActiveWorkers(--activeWorkers);
-      }
-    }
-
+    // Independent per-worker pipelines: each worker opens its first queued
+    // photo concurrently and starts replaying as soon as its own editor is
+    // ready — no global first-open barrier.
     const workerResults = await Promise.allSettled(
-      preparedWorkers
-        .filter((worker) => !failedWorkers.has(worker))
-        .map((worker) => processQueue(worker))
+      preparedWorkers.map((worker) => processQueue(worker))
     );
     for (const result of workerResults) {
       if (result.status === "rejected") {

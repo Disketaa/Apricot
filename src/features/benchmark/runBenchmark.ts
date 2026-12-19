@@ -5,7 +5,6 @@ import {
   finishMeituProjectBatch,
   MAX_MEITU_WORKERS,
   type MeituMacroStep,
-  type MeituProcessResult,
   openProjectPhotoInMeitu,
   prepareMeituProjectBatch,
   replayMeituMacro,
@@ -171,35 +170,10 @@ export async function runBenchmark(
       };
     }
 
-    // Open the same reference photo in every worker sequentially; each open
-    // returns only after the editor.ready barrier, so no replay starts early.
-    const opened = new Map<number, MeituProcessResult>();
-    for (const worker of preparedWorkers) {
-      if (signal.aborted) {
-        markCancelled(worker);
-        continue;
-      }
-      setWorkerState(worker, { stage: "opening" });
-      try {
-        const result = await openProjectPhotoInMeitu(referencePath, worker);
-        result.logs.forEach(addLog);
-        opened.set(worker, result);
-        if (signal.aborted) {
-          markCancelled(worker);
-          continue;
-        }
-        setWorkerState(worker, { stage: "ready" });
-      } catch (error) {
-        failures.push(`Воркер ${worker + 1}: ${errorMessage(error)}`);
-        setWorkerState(worker, {
-          stage: "failed",
-          finishedAt: Date.now(),
-          error: errorMessage(error),
-        });
-      }
-    }
-    const readyWorkers = preparedWorkers.filter((worker) => opened.has(worker));
-    setStage(`Выполнение сценария: воркеров ${readyWorkers.length}…`, 40);
+    // Independent per-worker pipelines: each worker opens its photo, waits
+    // only for its own editor readiness, then replays and exports. No global
+    // opened/ready barrier — a ready worker starts replaying immediately.
+    setStage(`Выполнение сценария: воркеров ${preparedWorkers.length}…`, 40);
 
     const runWorker = async (worker: number): Promise<void> => {
       reportActiveWorkers(++activeWorkers);
@@ -208,6 +182,14 @@ export async function runBenchmark(
           markCancelled(worker);
           return;
         }
+        setWorkerState(worker, { stage: "opening" });
+        const opened = await openProjectPhotoInMeitu(referencePath, worker);
+        opened.logs.forEach(addLog);
+        if (signal.aborted) {
+          markCancelled(worker);
+          return;
+        }
+        setWorkerState(worker, { stage: "ready" });
         setWorkerState(worker, { stage: "running", startedAt: Date.now(), actionIndex: 0 });
         await replayMeituMacro(snapshot.steps, snapshot.width, snapshot.height, {
           projectWorker: worker,
@@ -265,9 +247,9 @@ export async function runBenchmark(
       }
     };
     // Wait for every started worker task to settle before shared cleanup runs.
-    await Promise.all(readyWorkers.map(runWorker));
+    await Promise.all(preparedWorkers.map(runWorker));
     if (signal.aborted) {
-      for (const worker of readyWorkers) {
+      for (const worker of preparedWorkers) {
         const state = workerStates.get(worker);
         if (state && !["completed", "failed", "cancelled"].includes(state.stage))
           markCancelled(worker);

@@ -19,6 +19,9 @@ pub(super) const HIERARCHY_CLASS: &str = "ApricotHierarchy";
 const STAY_AWAKE_SETTING: &str = "stay_on_while_plugged_in";
 static STAY_AWAKE: Mutex<Option<(usize, String)>> = Mutex::new(None);
 
+// Cached project frame: (width, height, rgba, sequence).
+type CachedFrame = (u32, u32, Vec<u8>, u64);
+
 struct ProjectChannel {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -28,7 +31,7 @@ struct ProjectChannel {
 impl ProjectChannel {
     // Reads the current cached frame without waiting for fresh content.
     // Returns Ok(None) while the display has not produced any frame yet.
-    fn latest(&mut self) -> Result<Option<(u32, u32, Vec<u8>, u64)>, String> {
+    fn latest(&mut self) -> Result<Option<CachedFrame>, String> {
         if self.broken {
             return Err("ImageReader capture channel is closed".into());
         }
