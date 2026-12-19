@@ -5,7 +5,7 @@ use tauri::Emitter;
 
 use crate::commands::adb_connection::{
     ADB_TARGET, COMMAND_TIMEOUT_SECS, adb_cmd, adb_connect_probe, adb_path, describe_result,
-    ensure_adb_connected, is_adb_device_ready, run_command, wsa_running,
+    ensure_adb_connected, ensure_adb_device_ready, is_adb_device_ready, run_command, wsa_running,
 };
 
 #[derive(Clone, Serialize)]
@@ -57,16 +57,38 @@ fn diag(message: &str) {
 }
 
 static MEITU_OPERATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+// System operations are exclusive; macro replays share the read side.
+static PROJECT_SYSTEM_OPERATION: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
 use super::meitu_live_capture::{
     self, EDITOR_FRAME, display_id, ensure_display, hierarchy_target, pixels, stop_display,
 };
 use super::meitu_worker as worker;
+
+fn worker_context() -> String {
+    let display = display_id()
+        .map(|id| id.to_string())
+        .unwrap_or_else(|_| "unknown".into());
+    format!(
+        "worker_id={} user_id={} display_id={display}",
+        worker::index(),
+        worker::user()
+    )
+}
+
+fn ensure_other_worker_idle() -> Result<(), String> {
+    worker::ensure_operation_idle(&MEITU_OPERATION, 1 - worker::index())
+}
+
 #[tauri::command]
 pub async fn stop_meitu() -> Result<(), String> {
     let _ = cancel_meitu_replay();
     tauri::async_runtime::spawn_blocking(|| {
         let _operation = MEITU_OPERATION.lock().map_err(|error| error.to_string())?;
+        let _system = PROJECT_SYSTEM_OPERATION
+            .write()
+            .map_err(|error| error.to_string())?;
+        ensure_other_worker_idle()?;
         force_stop_meitu()
     })
     .await
@@ -152,6 +174,37 @@ fn batch_storage(adb: &Path) -> String {
     format!("Временные папки Android (КиБ): {samples}")
 }
 
+fn prepare_project_session(adb: &Path) -> Result<String, String> {
+    let phase = Instant::now();
+    let before = batch_storage(adb);
+    eprintln!("[audit] batch.storage_ms={}", phase.elapsed().as_millis());
+    let phase = Instant::now();
+    force_stop_meitu()?;
+    eprintln!("[audit] batch.stop_ms={}", phase.elapsed().as_millis());
+    project_batch().lock().map_err(|e| e.to_string())?.export = None;
+    let phase = Instant::now();
+    clear_meitu_session_temp(adb, worker::user())?;
+    eprintln!("[audit] batch.clear_ms={}", phase.elapsed().as_millis());
+    Ok(before)
+}
+
+fn prepare_project_display(adb: &Path) -> Result<(u32, bool), String> {
+    // The project editor is opened with the first photo after session cleanup.
+    // WSA does not always compose the empty launcher display.
+    ensure_display(adb)
+}
+
+fn project_worker_phase<T>(
+    worker_id: usize,
+    phase: impl FnOnce() -> Result<T, String>,
+) -> Result<T, String> {
+    let _scope = worker::enter(Some(worker_id))?;
+    let _operation = worker::operation(&MEITU_OPERATION)
+        .try_lock()
+        .map_err(|_| "Meitu operation already in progress")?;
+    phase()
+}
+
 #[tauri::command]
 pub async fn start_meitu_project_batch(project_worker: Option<usize>) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -159,29 +212,81 @@ pub async fn start_meitu_project_batch(project_worker: Option<usize>) -> Result<
         let _operation = worker::operation(&MEITU_OPERATION)
             .try_lock()
             .map_err(|_| "Meitu operation already in progress")?;
+        let _system = PROJECT_SYSTEM_OPERATION
+            .write()
+            .map_err(|error| error.to_string())?;
         let batch_started = Instant::now();
         let adb = adb_path()?;
         let phase = Instant::now();
         ensure_adb_connected(&adb)?;
         worker::create_profile(&adb)?;
         eprintln!("[audit] batch.adb_ms={}", phase.elapsed().as_millis());
+        let before = prepare_project_session(&adb)?;
         let phase = Instant::now();
-        let before = batch_storage(&adb);
-        eprintln!("[audit] batch.storage_ms={}", phase.elapsed().as_millis());
-        let phase = Instant::now();
-        force_stop_meitu()?;
-        eprintln!("[audit] batch.stop_ms={}", phase.elapsed().as_millis());
-        project_batch().lock().map_err(|e| e.to_string())?.export = None;
-        let phase = Instant::now();
-        clear_meitu_session_temp(&adb, worker::user())?;
-        eprintln!("[audit] batch.clear_ms={}", phase.elapsed().as_millis());
-        let phase = Instant::now();
-        // The project editor is opened with the first photo after session
-        // cleanup. WSA does not always compose the empty launcher display.
-        let (display, _) = ensure_display(&adb)?;
+        let (display, _) = prepare_project_display(&adb)?;
         eprintln!("[audit] batch.display_ready user={} display={display}", worker::user());
         eprintln!("[audit] batch.launch_total_ms={} batch.total_ms={}", phase.elapsed().as_millis(), batch_started.elapsed().as_millis());
         Ok(before)
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Prepares all project workers in phase order. No worker can enter the next
+/// phase while another worker is still performing system operations.
+#[tauri::command]
+pub async fn prepare_meitu_project_batch(
+    project_workers: Vec<usize>,
+) -> Result<Vec<String>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut workers = project_workers;
+        workers.sort_unstable();
+        workers.dedup();
+        if workers.is_empty() || workers.len() > 2 || workers.iter().any(|id| *id > 1) {
+            return Err("Meitu: expected one or two valid workers".into());
+        }
+        let _system = PROJECT_SYSTEM_OPERATION
+            .write()
+            .map_err(|error| error.to_string())?;
+        let adb = adb_path()?;
+        let mut messages = Vec::new();
+
+        // ADB readiness is shared; firewall verification happens after profiles.
+        ensure_adb_device_ready(&adb)?;
+        for worker_id in &workers {
+            messages.push(project_worker_phase(*worker_id, || {
+                worker::create_profile(&adb)?;
+                Ok(format!(
+                    "worker_id={} user_id={} profile=ready",
+                    worker::index(),
+                    worker::user()
+                ))
+            })?);
+        }
+
+        ensure_adb_connected(&adb)?;
+        for worker_id in &workers {
+            messages.push(project_worker_phase(*worker_id, || {
+                let before = prepare_project_session(&adb)?;
+                Ok(format!(
+                    "worker_id={} user_id={} {before}",
+                    worker::index(),
+                    worker::user()
+                ))
+            })?);
+        }
+
+        for worker_id in &workers {
+            messages.push(project_worker_phase(*worker_id, || {
+                let (display, created) = prepare_project_display(&adb)?;
+                Ok(format!(
+                    "worker_id={} user_id={} display_id={display} created={created}",
+                    worker::index(),
+                    worker::user()
+                ))
+            })?);
+        }
+        Ok(messages)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -194,6 +299,9 @@ pub async fn confirm_meitu_project_export(project_worker: Option<usize>) -> Resu
         let _operation = worker::operation(&MEITU_OPERATION)
             .try_lock()
             .map_err(|_| "Meitu operation already in progress")?;
+        let _system = PROJECT_SYSTEM_OPERATION
+            .write()
+            .map_err(|error| error.to_string())?;
         let adb = adb_path()?;
         worker::require_profile()?;
         let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
@@ -218,6 +326,10 @@ pub async fn finish_meitu_project_batch(project_worker: Option<usize>) -> Result
         let _operation = worker::operation(&MEITU_OPERATION)
             .try_lock()
             .map_err(|_| "Meitu operation already in progress")?;
+        ensure_other_worker_idle()?;
+        let _system = PROJECT_SYSTEM_OPERATION.try_write().map_err(|_| {
+            "Cannot finish Meitu batch while another operation is active".to_string()
+        })?;
         let adb = adb_path()?;
         if worker::index() == 1 && worker::user() == 0 { return Ok(String::new()); }
         let storage = batch_storage(&adb);
@@ -292,21 +404,29 @@ fn clear_meitu_session_temp(adb: &Path, android_user: u32) -> Result<(), String>
 
 pub(crate) fn stop_meitu_on_exit() {
     let _ = cancel_meitu_replay();
+    let Ok(_system) = PROJECT_SYSTEM_OPERATION.try_write() else {
+        diag("Meitu exit cleanup skipped: another operation is active");
+        return;
+    };
     if let Ok(_secondary) = worker::enter(Some(1)) {
         let _ = cancel_meitu_replay();
-        if let Ok(_operation) = worker::operation(&MEITU_OPERATION).lock()
+        if let Ok(_operation) = worker::operation(&MEITU_OPERATION).try_lock()
             && worker::user() != 0
         {
+            if ensure_other_worker_idle().is_err() {
+                diag("Meitu exit profile cleanup skipped: primary worker is active");
+                return;
+            }
             let _ = force_stop_meitu();
             if let Err(error) = adb_path().and_then(|adb| worker::remove_profile(&adb)) {
                 diag(&format!("Meitu test profile cleanup on exit failed: {error}"));
             }
         }
     }
-    let Ok(_operation) = MEITU_OPERATION.lock() else {
+    let Ok(_operation) = MEITU_OPERATION.try_lock() else {
         return;
     };
-    if display_id().is_err() {
+    if ensure_other_worker_idle().is_err() || display_id().is_err() {
         return;
     }
     match force_stop_meitu() {
@@ -360,6 +480,9 @@ pub async fn ensure_meitu_launched() -> Result<bool, String> {
         let _operation = MEITU_OPERATION
             .try_lock()
             .map_err(|_| "Meitu operation already in progress")?;
+        let _system = PROJECT_SYSTEM_OPERATION
+            .write()
+            .map_err(|error| error.to_string())?;
         let adb = adb_path()?;
         ensure_adb_connected(&adb)?;
         let launched = ensure_meitu_running(&adb)?;
@@ -595,16 +718,28 @@ fn parse_window_frame(section: &str) -> Option<[i32; 4]> {
     }
 }
 
-fn windows_on_display(dump: &str, id: u32) -> String {
+fn window_user_id(section: &str) -> Option<u32> {
+    let header = section.lines().next()?;
+    let window = header.split("Window{").nth(1)?;
+    window
+        .split_whitespace()
+        .nth(1)?
+        .strip_prefix('u')?
+        .parse()
+        .ok()
+}
+
+fn windows_for_worker(dump: &str, display_id: u32, user_id: u32) -> String {
     dump.split("Window #")
         .skip(1)
         .filter(|section| {
-            section.split_whitespace().any(|token| {
-                token
-                    .strip_prefix("mDisplayId=")
-                    .and_then(|value| value.parse::<u32>().ok())
-                    == Some(id)
-            })
+            window_user_id(section) == Some(user_id)
+                && section.split_whitespace().any(|token| {
+                    token
+                        .strip_prefix("mDisplayId=")
+                        .and_then(|value| value.parse::<u32>().ok())
+                        == Some(display_id)
+                })
         })
         .fold(String::new(), |mut dump, section| {
             dump.push_str("Window #");
@@ -622,11 +757,16 @@ fn inspect_meitu_windows(adb: &Path) -> Result<([i32; 4], Option<[i32; 4]>), Str
     );
     if !windows.success {
         return Err(format!(
-            "Cannot read Android window bounds: {}",
+            "{} Cannot read Android window bounds: {}",
+            worker_context(),
             describe_result(&windows)
         ));
     }
-    parse_meitu_windows(&windows_on_display(&windows.stdout, display_id()?))
+    parse_meitu_windows(&windows_for_worker(
+        &windows.stdout,
+        display_id()?,
+        worker::user(),
+    ))
 }
 
 // One bounded dumpsys snapshot for calibration: editor visibility/surface,
@@ -648,12 +788,17 @@ fn inspect_calibration_window(
     let result = run_command(&mut cmd, timeout);
     if !result.success {
         return Err(format!(
-            "Cannot read Android window bounds: {}",
+            "{} Cannot read Android window bounds: {}",
+            worker_context(),
             describe_result(&result)
         ));
     }
     // Same live-window rules as parse_meitu_windows, via the shared classifier.
-    let display_windows = windows_on_display(&result.stdout, display_id()?);
+    let display_windows = windows_for_worker(
+        &result.stdout,
+        display_id()?,
+        worker::user(),
+    );
     let editor = largest_editor_window(&display_windows);
     let editor_window = editor.and_then(|(selected, _)| {
         display_windows
@@ -752,8 +897,8 @@ fn force_editor_fullscreen(adb: &Path, root_task: u32) {
         std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS),
     );
     diag(&format!(
-        "editor window: display={} task={root_task} -> resize 374x805, {}",
-        display_id().unwrap_or_default(),
+        "editor window: {} task={root_task} -> resize 374x805, {}",
+        worker_context(),
         if result.success { "ok" } else { "failed" }
     ));
 }
@@ -805,7 +950,7 @@ fn classify_macro_editor_ui(xml: &str) -> MacroEditorUi {
 
 fn read_macro_editor_ui(adb: &Path, timeout: std::time::Duration) -> Option<String> {
     let mut cmd = adb_cmd(adb);
-    let (id, path) = hierarchy_target()?;
+    let (id, user_id, path) = hierarchy_target()?;
     cmd.args([
         "shell",
         &format!("CLASSPATH={path}"),
@@ -817,7 +962,8 @@ fn read_macro_editor_ui(adb: &Path, timeout: std::time::Duration) -> Option<Stri
     let result = run_command(&mut cmd, timeout);
     if !result.success {
         diag(&format!(
-            "display={id} hierarchy: {}",
+            "worker_id={} user_id={user_id} display_id={id} hierarchy: {}",
+            worker::index(),
             describe_result(&result)
         ));
         return None;
@@ -1382,6 +1528,9 @@ pub async fn open_photo_in_meitu(
     let result = tauri::async_runtime::spawn_blocking(move || {
         let _scope = worker::enter(project_worker.filter(|_| project_scenario))?;
         let _operation = worker::operation(&MEITU_OPERATION).try_lock().map_err(|_| "Meitu operation already in progress")?;
+        let _system = PROJECT_SYSTEM_OPERATION
+            .write()
+            .map_err(|error| error.to_string())?;
         worker::require_profile()?;
         if small && !project_scenario {
             meitu_live_capture::reset_preview(capture_session_id.as_deref().ok_or(
@@ -1596,7 +1745,10 @@ pub async fn open_photo_in_meitu(
                             let ui = inspect_macro_editor_ui(&adb, remaining);
                             if ui == MacroEditorUi::RestoreDialog
                                 && last_back.is_none_or(|sent| sent.elapsed() >= std::time::Duration::from_secs(2)) {
-                                diag(&format!("диалог восстановления Meitu, нажимаем Back: {dialog}"));
+                                diag(&format!(
+                                    "{} диалог восстановления Meitu, нажимаем Back: {dialog}",
+                                    worker_context()
+                                ));
                                 let mut back = adb_cmd(&adb);
                                 back.args(["shell", "input", "-d", &display_id()?.to_string(), "keyevent", "4"]);
                                 let remaining = deadline.saturating_duration_since(std::time::Instant::now())
@@ -1605,7 +1757,10 @@ pub async fn open_photo_in_meitu(
                                 let _ = run_command(&mut back, remaining);
                                 last_back = Some(std::time::Instant::now());
                             } else if ui != MacroEditorUi::RestoreDialog {
-                                diag(&format!("ожидаем закрытия диалога Meitu: {dialog}"));
+                                diag(&format!(
+                                    "{} ожидаем закрытия диалога Meitu: {dialog}",
+                                    worker_context()
+                                ));
                             }
                             previous = None;
                             continue;
@@ -1635,7 +1790,10 @@ pub async fn open_photo_in_meitu(
                                 match inspect_macro_editor_ui(&adb, ui_timeout) {
                                     MacroEditorUi::RestoreDialog => {
                                         if last_back.is_none_or(|sent| sent.elapsed() >= std::time::Duration::from_secs(2)) {
-                                            diag("Meitu restore dialog detected in UI hierarchy; sending Android Back");
+                                            diag(&format!(
+                                                "{} Meitu restore dialog detected in UI hierarchy; sending Android Back",
+                                                worker_context()
+                                            ));
                                             let mut back = adb_cmd(&adb);
                                             back.args(["shell", "input", "-d", &display_id()?.to_string(), "keyevent", "4"]);
                                             let remaining = deadline.saturating_duration_since(std::time::Instant::now())
@@ -1683,7 +1841,8 @@ pub async fn open_photo_in_meitu(
                             Some(f) => {
                                 last_actual = Some((f[2] - f[0], f[3] - f[1]));
                                 let message = format!(
-                                    "размер Android-области Meitu: ожидался {}x{}, фактический {}x{}, surface={}, frame={f:?}",
+                                    "{} размер Android-области Meitu: ожидался {}x{}, фактический {}x{}, surface={}, frame={f:?}",
+                                    worker_context(),
                                     374,
                                     805,
                                     f[2] - f[0],
@@ -1707,8 +1866,10 @@ pub async fn open_photo_in_meitu(
                                     }
                                     Some(_) => {}
                                     None => {
-                                        let message =
-                                            "у окна редактора Meitu нет rootTaskId: resize в fullscreen невозможен".to_string();
+                                        let message = format!(
+                                            "{} у окна редактора Meitu нет rootTaskId: resize в fullscreen невозможен",
+                                            worker_context()
+                                        );
                                         if last_mismatch.as_deref() != Some(message.as_str()) {
                                             diag(&message);
                                             last_mismatch = Some(message);
@@ -1718,13 +1879,16 @@ pub async fn open_photo_in_meitu(
                                 previous = None;
                             }
                             None => {
-                                diag("редактор Meitu ещё не видим");
+                                diag(&format!("{} редактор Meitu ещё не видим", worker_context()));
                                 previous = None;
                             }
                         }
                     }
                     Err(e) => {
-                        let message = format!("граница окна Meitu недоступна: {e}");
+                        let message = format!(
+                            "{} граница окна Meitu недоступна: {e}",
+                            worker_context()
+                        );
                         if last_mismatch.as_deref() != Some(message.as_str()) {
                             diag(&message);
                             last_mismatch = Some(message);
@@ -1739,7 +1903,8 @@ pub async fn open_photo_in_meitu(
                     None => "неизвестен".to_string(),
                 };
                 diag(&format!(
-                    "ОШИБКА: готовность редактора Meitu не подтверждена за 30 с: ожидался {}x{}, последний фактический размер {actual}",
+                    "ОШИБКА: {} готовность редактора Meitu не подтверждена за 30 с: ожидался {}x{}, последний фактический размер {actual}",
+                    worker_context(),
                     374,
                     805
                 ));
@@ -1750,9 +1915,16 @@ pub async fn open_photo_in_meitu(
                 )
             })?;
             emit_open_stage(if project_scenario { "Редактор готов" } else { "Синхронизация превью..." }, 92, 2);
-            eprintln!("[audit] photo.editor_ready_ms={}", phase.elapsed().as_millis());
+            eprintln!(
+                "[audit] photo.editor_ready_ms={} {}",
+                phase.elapsed().as_millis(),
+                worker_context()
+            );
             let phase = Instant::now();
-            eprintln!("[android] editor.ready display={} frame={frame:?}", display_id()?);
+            eprintln!(
+                "[android] editor.ready {} frame={frame:?}",
+                worker_context()
+            );
             if let Some((id, checkpoint)) = capture_session_id.as_deref().zip(preview_checkpoint) {
                 meitu_live_capture::publish_preview(id, checkpoint, sequence)?;
             }
@@ -1899,6 +2071,9 @@ pub async fn apply_meitu_auto(
         let _operation = MEITU_OPERATION
             .try_lock()
             .map_err(|_| "Meitu operation already in progress")?;
+        let _system = PROJECT_SYSTEM_OPERATION
+            .write()
+            .map_err(|error| error.to_string())?;
         let mut logs = Vec::new();
         let adb = adb_path()?;
         ensure_adb_connected(&adb)?;
@@ -1944,6 +2119,9 @@ pub async fn save_meitu_photo(
         let _operation = worker::operation(&MEITU_OPERATION)
             .try_lock()
             .map_err(|_| "Meitu operation already in progress")?;
+        let _system = PROJECT_SYSTEM_OPERATION
+            .write()
+            .map_err(|error| error.to_string())?;
         let mut logs = Vec::new();
         let adb = adb_path()?;
         ensure_adb_connected(&adb)?;
@@ -2003,9 +2181,10 @@ fn get_macro_input_frame(adb: &Path) -> Result<[i32; 4], String> {
     let state =
         inspect_calibration_window(adb, std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS))?;
     if state.unknown_dialog.is_some() {
-        return Err(
-            "Поверх редактора Meitu открыт диалог. Закройте его перед продолжением.".into(),
-        );
+        return Err(format!(
+            "{} Поверх редактора Meitu открыт диалог. Закройте его перед продолжением.",
+            worker_context()
+        ));
     }
     state
         .editor_frame
@@ -2018,6 +2197,9 @@ pub async fn refresh_meitu_capture_geometry(id: String) -> Result<(), String> {
         let _operation = MEITU_OPERATION
             .try_lock()
             .map_err(|_| "Meitu operation already in progress")?;
+        let _system = PROJECT_SYSTEM_OPERATION
+            .write()
+            .map_err(|error| error.to_string())?;
         let adb = adb_path()?;
         let frame = get_macro_input_frame(&adb)?;
         if frame[2] - frame[0] != 374 || frame[3] - frame[1] != 805 {
@@ -2041,6 +2223,9 @@ pub async fn meitu_preview_tap(
         let _operation = MEITU_OPERATION
             .try_lock()
             .map_err(|_| "Meitu operation already in progress")?;
+        let _system = PROJECT_SYSTEM_OPERATION
+            .write()
+            .map_err(|error| error.to_string())?;
         if !x.is_finite()
             || !y.is_finite()
             || !(0.0..=1.0).contains(&x)
@@ -2184,6 +2369,9 @@ pub async fn replay_meitu_macro(
         let _scope = worker::enter(project_worker)?;
         worker::require_profile()?;
         let _operation = worker::operation(&MEITU_OPERATION).try_lock().map_err(|_| "Meitu operation already in progress")?;
+        let _system = PROJECT_SYSTEM_OPERATION
+            .read()
+            .map_err(|error| error.to_string())?;
         if steps.is_empty() || steps.len() > 200 {
             return Err("Макрос должен содержать от 1 до 200 шагов".into());
         }
@@ -2382,12 +2570,21 @@ mod meitu_window_tests {
     }
 
     #[test]
-    fn windows_are_filtered_by_exact_display_id() {
-        let dump = "Window #0 primary mDisplayId=0\nWindow #1 target mDisplayId=4\nWindow #2 other mDisplayId=40";
-        let selected = windows_on_display(dump, 4);
+    fn windows_are_filtered_by_exact_display_and_user() {
+        let dump = concat!(
+            "Window #0 Window{a u0 primary}:\n mDisplayId=0\n",
+            "Window #1 Window{b u0 target}:\n mDisplayId=4\n",
+            "Window #2 Window{c u10 other-user}:\n mDisplayId=4\n",
+            "Window #3 Window{d u0 other-display}:\n mDisplayId=40\n",
+            "Window #4 Window{unknown}:\n mDisplayId=4\n"
+        );
+        let selected = windows_for_worker(dump, 4, 0);
         assert!(selected.contains("target"));
         assert!(!selected.contains("primary"));
-        assert!(!selected.contains("other"));
+        assert!(!selected.contains("other-user"));
+        assert!(!selected.contains("other-display"));
+        assert!(!selected.contains("unknown"));
+        assert_eq!(window_user_id("0 Window{x u10 title}:"), Some(10));
     }
 
     #[test]

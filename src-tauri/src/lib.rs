@@ -50,6 +50,7 @@ pub fn run() {
             commands::bridge::cancel_meitu_replay,
             commands::bridge::stop_meitu,
             commands::bridge::start_meitu_project_batch,
+            commands::bridge::prepare_meitu_project_batch,
             commands::bridge::confirm_meitu_project_export,
             commands::bridge::finish_meitu_project_batch,
             commands::bridge::check_bridge_status,

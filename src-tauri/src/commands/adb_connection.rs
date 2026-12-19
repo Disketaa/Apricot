@@ -606,13 +606,26 @@ fn ensure_meitu_network_isolation(adb: &Path, deadline: Option<Instant>) -> Resu
     }
 }
 
-fn connected(adb: &Path, attempt: u32, start: Instant, deadline: Instant) -> Result<(), String> {
+fn connected(
+    adb: &Path,
+    attempt: u32,
+    start: Instant,
+    deadline: Instant,
+    verify_firewall: bool,
+) -> Result<(), String> {
     wait_for_android_services(adb, deadline)?;
-    ensure_meitu_network_isolation(adb, Some(deadline))?;
+    if verify_firewall {
+        ensure_meitu_network_isolation(adb, Some(deadline))?;
+    }
+    let firewall_status = if verify_firewall {
+        "Meitu firewall verified"
+    } else {
+        "firewall check skipped"
+    };
     log_connection(
         "ADB",
         &format!(
-            "connection established attempt={attempt} elapsed_ms={} target={ADB_TARGET} Meitu firewall verified",
+            "connection established attempt={attempt} elapsed_ms={} target={ADB_TARGET} {firewall_status}",
             start.elapsed().as_millis()
         ),
     );
@@ -665,6 +678,16 @@ pub(crate) fn format_connection_error(
 }
 
 pub fn ensure_adb_connected(adb: &Path) -> Result<(), String> {
+    ensure_adb_connected_impl(adb, true)
+}
+
+/// Checks ADB and Android services without repeating the firewall script.
+/// The project preparation phase calls the full check after profile creation.
+pub fn ensure_adb_device_ready(adb: &Path) -> Result<(), String> {
+    ensure_adb_connected_impl(adb, false)
+}
+
+fn ensure_adb_connected_impl(adb: &Path, verify_firewall: bool) -> Result<(), String> {
     if app_shutting_down() {
         log_connection("ADB", "connection refused: application shutting down");
         return Err("Application is shutting down".to_string());
@@ -733,7 +756,7 @@ pub fn ensure_adb_connected(adb: &Path) -> Result<(), String> {
         }
         log_probe("initial-get-state", attempt, start, state, &state_result);
         if state == AdbConnectionState::Ready {
-            return connected(adb, attempt, start, deadline);
+            return connected(adb, attempt, start, deadline, verify_firewall);
         }
 
         // Step 4: connect to the single allowed target.
@@ -781,7 +804,7 @@ pub fn ensure_adb_connected(adb: &Path) -> Result<(), String> {
             command_budget(budget_remaining(deadline)),
         ) {
             ConnectionDecision::Success => {
-                return connected(adb, attempt, start, deadline);
+                return connected(adb, attempt, start, deadline, verify_firewall);
             }
             ConnectionDecision::Fail => break,
             ConnectionDecision::LaunchWsa => {

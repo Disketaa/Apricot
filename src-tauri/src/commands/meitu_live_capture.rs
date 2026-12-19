@@ -123,13 +123,20 @@ pub(super) fn preview_sequence(id: &str) -> Result<u64, String> {
 pub(super) fn ensure_display(adb: &std::path::Path) -> Result<(u32, bool), String> {
     let mut slot = display_slot().lock().map_err(|e| e.to_string())?;
     if let Some(display) = slot.as_ref() {
+        let user_id = super::meitu_worker::user();
+        if display.user_id != user_id {
+            return Err(format!(
+                "display={} user_id={} does not match worker user_id={user_id}",
+                display.id, display.user_id
+            ));
+        }
         let frame = display.latest.lock().map_err(|e| e.to_string())?;
         if let Some(error) = &frame.error {
             return Err(format!("display={} video: {error}", display.id));
         }
         return Ok((display.id, false));
     }
-    let display = AndroidDisplay::start(adb)?;
+    let display = AndroidDisplay::start(adb, super::meitu_worker::user())?;
     let id = display.id;
     *slot = Some(display);
     Ok((id, true))
@@ -144,10 +151,15 @@ pub(super) fn display_id() -> Result<u32, String> {
         .ok_or_else(|| "No active Meitu virtual display".into())
 }
 
-pub(super) fn hierarchy_target() -> Option<(u32, String)> {
+pub(super) fn hierarchy_target() -> Option<(u32, u32, String)> {
     let slot = display_slot().lock().ok()?;
     let display = slot.as_ref()?;
-    Some((display.id, display.hierarchy_path()))
+    let user_id = super::meitu_worker::user();
+    if display.user_id != user_id {
+        return None;
+    }
+    // The hierarchy jar and virtual display are owned by this user's slot.
+    Some((display.id, user_id, display.hierarchy_path()))
 }
 
 pub(super) fn stop_display() -> bool {

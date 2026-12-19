@@ -19,6 +19,7 @@ const STAY_AWAKE_SETTING: &str = "stay_on_while_plugged_in";
 
 pub(super) struct AndroidDisplay {
     pub id: u32,
+    pub user_id: u32,
     pub latest: Arc<Mutex<LatestFrame>>,
     adb: PathBuf,
     remote: String,
@@ -31,7 +32,7 @@ pub(super) struct AndroidDisplay {
 }
 
 impl AndroidDisplay {
-    pub fn start(adb: &Path) -> Result<Self, String> {
+    pub fn start(adb: &Path, user_id: u32) -> Result<Self, String> {
         let nonce = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map_err(|error| error.to_string())?
@@ -40,6 +41,7 @@ impl AndroidDisplay {
         let scid = format!("{nonce:08x}");
         let mut display = Self {
             id: 0,
+            user_id,
             latest: Arc::default(),
             adb: adb.to_owned(),
             remote: format!("/data/local/tmp/apricot-scrcpy-{scid}.jar"),

@@ -53,6 +53,22 @@ pub(super) fn operation(primary: &Mutex<()>) -> &Mutex<()> {
     }
 }
 
+pub(super) fn ensure_operation_idle(primary: &Mutex<()>, worker_id: usize) -> Result<(), String> {
+    if worker_id > 1 {
+        return Err("Meitu: недопустимый worker_id".into());
+    }
+    let idle = if worker_id == 0 {
+        primary.try_lock().is_ok()
+    } else {
+        SECOND_OPERATION.try_lock().is_ok()
+    };
+    if idle {
+        Ok(())
+    } else {
+        Err(format!("Meitu worker_id={worker_id} is still active"))
+    }
+}
+
 pub(super) fn quote(value: &str) -> String {
     format!("'{}'", value.replace('\'', "'\\''"))
 }
@@ -194,6 +210,14 @@ pub(super) fn storage() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn operation_idle_check_rejects_busy_worker() {
+        let primary = Mutex::new(());
+        assert!(ensure_operation_idle(&primary, 0).is_ok());
+        let _guard = primary.lock().unwrap();
+        assert!(ensure_operation_idle(&primary, 0).is_err());
+    }
 
     #[test]
     fn worker_scope_is_thread_local_and_restored() {
