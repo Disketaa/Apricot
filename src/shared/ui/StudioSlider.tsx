@@ -8,6 +8,7 @@ interface StudioSliderProps {
   step?: number;
   defaultValue?: number;
   unit?: string;
+  disabled?: boolean;
   onChange: (value: number) => void;
 }
 
@@ -19,12 +20,13 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
   step = 1,
   defaultValue = 0,
   unit = "",
+  disabled = false,
   onChange,
 }) => {
   const percentage = Math.max(0, Math.min(100, ((value - min) / (max - min)) * 100));
 
   const handleDoubleClick = () => {
-    onChange(defaultValue);
+    if (!disabled) onChange(defaultValue);
   };
 
   return (
@@ -47,6 +49,7 @@ export const StudioSlider: React.FC<StudioSliderProps> = ({
           max={max}
           step={step}
           value={value}
+          disabled={disabled}
           onChange={(e) => onChange(Number(e.target.value))}
           className="peer absolute inset-0 h-full w-full cursor-pointer opacity-0"
         />
