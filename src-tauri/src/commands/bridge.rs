@@ -57,6 +57,11 @@ fn diag(message: &str) {
 }
 
 static MEITU_OPERATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+/// Deliberate policy: Meitu exports are serialized across workers even though
+/// each export drives its own display and per-profile storage. This keeps the
+/// export flow reproducible while the read side of PROJECT_SYSTEM_OPERATION
+/// still lets unrelated workers open photos and replay macros concurrently.
+static MEITU_EXPORT_OPERATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
 // System operations are exclusive; macro replays share the read side.
 static PROJECT_SYSTEM_OPERATION: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
@@ -453,9 +458,10 @@ pub async fn confirm_meitu_project_export(project_worker: Option<usize>) -> Resu
             let _operation = worker::operation(&MEITU_OPERATION)
                 .try_lock()
                 .map_err(|_| "Meitu operation already in progress")?;
-            let _system = PROJECT_SYSTEM_OPERATION
-                .write()
-                .map_err(|error| error.to_string())?;
+            // Confirmation only removes the worker's own exported file
+            // (per-worker batch state and per-worker storage path), so the
+            // read system side is enough; it must not block other workers.
+            let _system = lock_system_operation(false)?;
             let adb = adb_path()?;
             worker::require_profile()?;
             let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
@@ -2127,11 +2133,12 @@ pub async fn open_photo_in_meitu(
             worker::enter(project_worker.filter(|_| project_scenario))?
         };
         let _operation = worker::operation(&MEITU_OPERATION).try_lock().map_err(|_| "Meitu operation already in progress")?;
-        // Calibration and non-project runs perform system-wide cleanup (Meitu
-        // force-stop, shared temp dirs) and keep the write side. Project
-        // scenario opens only touch the worker's own user/display/batch, so
-        // the read side is enough and concurrent opens/replays can overlap.
-        let _system = lock_system_operation(small && !project_scenario)?;
+        // Only project scenario opens are worker-isolated (own Android user,
+        // display and batch), so they take the read side and overlap with
+        // other workers' opens/replays. Every non-project path can start
+        // Meitu, reset previews or clean shared temp dirs and keeps the
+        // exclusive write side.
+        let _system = lock_system_operation(!project_scenario)?;
         worker::require_profile()?;
         if small && !project_scenario {
             meitu_live_capture::reset_preview(capture_session_id.as_deref().ok_or(
@@ -2980,9 +2987,13 @@ pub async fn save_meitu_photo(
             let _operation = worker::operation(&MEITU_OPERATION)
                 .try_lock()
                 .map_err(|_| "Meitu operation already in progress")?;
-            let _system = PROJECT_SYSTEM_OPERATION
-                .write()
-                .map_err(|error| error.to_string())?;
+            // Lock order: worker operation -> export -> system. Exports of
+            // different workers serialize here; a project export holds only
+            // the read system side, so it never blocks another worker's open
+            // or replay. Non-project export drives the shared worker-0
+            // display and keeps the exclusive side.
+            let _export = MEITU_EXPORT_OPERATION.lock().map_err(|e| e.to_string())?;
+            let _system = lock_system_operation(!project_scenario)?;
             let mut logs = Vec::new();
             let adb = adb_path()?;
             if project_scenario {
