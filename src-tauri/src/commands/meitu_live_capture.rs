@@ -355,6 +355,69 @@ pub(super) fn macro_capture_center_patch(
 }
 
 #[tauri::command]
+pub async fn benchmark_preview_frame(
+    project_worker: usize,
+    last_sequence: u64,
+) -> Result<tauri::ipc::Response, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        benchmark_preview_frame_sync(project_worker, last_sequence)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+fn benchmark_preview_frame_sync(
+    project_worker: usize,
+    last_sequence: u64,
+) -> Result<tauri::ipc::Response, String> {
+    if project_worker >= super::meitu_worker::MAX_WORKERS {
+        return Err("Meitu: unknown project worker".into());
+    }
+    let slot = project_display_slot(project_worker)
+        .lock()
+        .map_err(|e| e.to_string())?;
+    let Some(display) = slot.as_ref() else {
+        return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
+    };
+    let frame = match display.try_latest_frame() {
+        Some(Ok(Some(frame))) => Some(frame),
+        Some(Ok(None)) => None,
+        Some(Err(error)) => return Err(error),
+        // The channel is busy with a diagnostic capture: reuse its cached
+        // frame instead of queueing another request behind it.
+        None => display.latest.lock().ok().and_then(|latest| {
+            latest
+                .error
+                .is_none()
+                .then(|| {
+                    (!latest.rgba.is_empty()).then(|| {
+                        (
+                            WIDTH as i32,
+                            HEIGHT as i32,
+                            latest.rgba.clone(),
+                            latest.sequence,
+                            latest.received,
+                        )
+                    })
+                })
+                .flatten()
+        }),
+    };
+    // Skip frames the caller already saw: an empty payload means "unchanged".
+    let mut bytes = Vec::new();
+    if let Some((width, height, rgba, sequence, _)) = frame
+        && sequence > last_sequence
+    {
+        bytes.reserve(16 + rgba.len());
+        bytes.extend_from_slice(&(width as u32).to_le_bytes());
+        bytes.extend_from_slice(&(height as u32).to_le_bytes());
+        bytes.extend_from_slice(&sequence.to_le_bytes());
+        bytes.extend_from_slice(&rgba);
+    }
+    Ok(tauri::ipc::Response::new(bytes))
+}
+
+#[tauri::command]
 pub async fn start_meitu_live_capture(id: String) -> Result<(), String> {
     let mut slot = PREVIEW.lock().map_err(|e| e.to_string())?;
     if let Some(preview) = slot.as_mut() {

@@ -11,6 +11,7 @@ use std::{
 use super::{
     adb_connection::{adb_cmd, describe_result, run_command},
     meitu_control::{TouchAction, touch_packet},
+    meitu_live_capture::TimedPixels,
     meitu_video::{self, LatestFrame},
 };
 
@@ -25,6 +26,74 @@ struct ProjectChannel {
 }
 
 impl ProjectChannel {
+    // Reads the current cached frame without waiting for fresh content.
+    // Returns Ok(None) while the display has not produced any frame yet.
+    fn latest(&mut self) -> Result<Option<(u32, u32, Vec<u8>, u64)>, String> {
+        if self.broken {
+            return Err("ImageReader capture channel is closed".into());
+        }
+        self.writer
+            .write_all(b"latest\n")
+            .and_then(|_| self.writer.flush())
+            .map_err(|error| {
+                self.broken = true;
+                format!("ImageReader latest write: {error}")
+            })?;
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(1000)))
+            .map_err(|error| format!("ImageReader latest timeout: {error}"))?;
+        let mut header = String::new();
+        let read = self.reader.read_line(&mut header).map_err(|error| {
+            self.broken = true;
+            format!("ImageReader latest read: {error}")
+        })?;
+        if read == 0 {
+            self.broken = true;
+            return Err("ImageReader latest channel closed".into());
+        }
+        let header = header.trim_end();
+        if header == "EMPTY" {
+            return Ok(None);
+        }
+        if let Some(error) = header.strip_prefix("ERROR ") {
+            return Err(error.to_owned());
+        }
+        let fields = header
+            .strip_prefix("FRAME ")
+            .ok_or_else(|| format!("Unexpected ImageReader response: {header:?}"))?;
+        let mut fields = fields.split_whitespace();
+        let sequence = fields
+            .next()
+            .ok_or("Missing ImageReader sequence")?
+            .parse::<u64>()
+            .map_err(|error| format!("Invalid ImageReader sequence: {error}"))?;
+        let width = fields
+            .next()
+            .ok_or("Missing ImageReader width")?
+            .parse::<u32>()
+            .map_err(|error| format!("Invalid ImageReader width: {error}"))?;
+        let height = fields
+            .next()
+            .ok_or("Missing ImageReader height")?
+            .parse::<u32>()
+            .map_err(|error| format!("Invalid ImageReader height: {error}"))?;
+        let length = fields
+            .next()
+            .ok_or("Missing ImageReader payload length")?
+            .parse::<usize>()
+            .map_err(|error| format!("Invalid ImageReader payload length: {error}"))?;
+        if length > 16 * 1024 * 1024 {
+            return Err(format!("ImageReader payload is too large: {length}"));
+        }
+        let mut rgba = vec![0; length];
+        self.reader.read_exact(&mut rgba).map_err(|error| {
+            self.broken = true;
+            format!("ImageReader payload read: {error}")
+        })?;
+        Ok(Some((width, height, rgba, sequence)))
+    }
+
     fn capture(&mut self, timeout: Duration) -> Result<(u32, u32, Vec<u8>, u64), String> {
         if self.broken {
             return Err("ImageReader capture channel is closed".into());
@@ -393,6 +462,41 @@ impl AndroidDisplay {
 
     pub fn is_project(&self) -> bool {
         self.project
+    }
+
+    // Non-blocking monitoring snapshot. Returns None when the shared channel
+    // is busy with a diagnostic capture, so monitoring never queues behind it.
+    // Fresh frames update the shared `latest` cache reused by diagnostics.
+    pub fn try_latest_frame(&self) -> Option<Result<Option<TimedPixels>, String>> {
+        let channel = self.project_channel.as_ref()?;
+        let mut guard = channel.try_lock().ok()?;
+        let result = guard.latest();
+        Some(match result {
+            Ok(None) => Ok(None),
+            Ok(Some((width, height, rgba, sequence))) => {
+                if let Ok(mut latest) = self.latest.lock() {
+                    if latest.sequence < sequence {
+                        latest.rgba = rgba.clone();
+                        latest.sequence = sequence;
+                        latest.received = Some(Instant::now());
+                    }
+                    latest.error = None;
+                }
+                Ok(Some((
+                    width as i32,
+                    height as i32,
+                    rgba,
+                    sequence,
+                    Some(Instant::now()),
+                )))
+            }
+            Err(error) => {
+                if let Ok(mut latest) = self.latest.lock() {
+                    latest.error = Some(error.clone());
+                }
+                Err(format!("display={} latest: {error}", self.id))
+            }
+        })
     }
 
     pub fn capture(&self, timeout: Duration) -> Result<(i32, i32, Vec<u8>, u64), String> {

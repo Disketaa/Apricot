@@ -198,6 +198,10 @@ export const replayMeituMacro = (
 };
 
 export const getMacroReferencePhoto = () => loggedInvoke<string>("macro_reference_photo");
+// Non-blocking monitoring frame for a benchmark worker. An empty ArrayBuffer
+// means the cached frame is unchanged; errors mean the display is gone.
+export const getBenchmarkPreviewFrame = (projectWorker: number, lastSequence: number) =>
+  invoke<ArrayBuffer>("benchmark_preview_frame", { projectWorker, lastSequence });
 export const storeBenchmarkExport = (source: string, runId: string, worker: number) =>
   loggedInvoke<string>("store_benchmark_export", { source, runId, worker });
 export const checkBridgeStatus = () => loggedInvoke<BridgeStatus>("check_bridge_status");

@@ -1,11 +1,15 @@
-import { type BenchmarkRunResult,runBenchmark } from "@features/benchmark/runBenchmark";
+import { type BenchmarkRunResult, runBenchmark } from "@features/benchmark/runBenchmark";
 import { MACRO_ICONS, resolveMacroAppearance } from "@features/macro-appearance/macroAppearance";
 import { loadMacros } from "@features/meitu/macroModel";
-import { getMacroReferencePhoto, MAX_MEITU_WORKERS } from "@shared/lib/tauri";
+import {
+  getBenchmarkPreviewFrame,
+  getMacroReferencePhoto,
+  MAX_MEITU_WORKERS,
+} from "@shared/lib/tauri";
 import { studioAccentStyle } from "@shared/tokens/studioAccent";
 import { StudioButton, StudioSection, StudioSlider } from "@shared/ui";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { ImageOff, Play, Square } from "lucide-react";
+import { Play, Smartphone, Square } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
@@ -221,12 +225,7 @@ export function BenchmarkWorkspace() {
       <StudioSection title="Превью воркеров" defaultOpen>
         <div className="grid grid-cols-[repeat(auto-fill,minmax(96px,1fr))] gap-4">
           {Array.from({ length: workerCount }, (_, index) => (
-            <WorkerPortraitPlaceholder
-              key={index}
-              index={index + 1}
-              running={running}
-              referenceSrc={referenceSrc}
-            />
+            <WorkerPreview key={index} index={index + 1} worker={index} running={running} />
           ))}
         </div>
       </StudioSection>
@@ -234,15 +233,64 @@ export function BenchmarkWorkspace() {
   );
 }
 
-function WorkerPortraitPlaceholder({
+const PREVIEW_INTERVAL_MS = 200;
+
+function WorkerPreview({
   index,
+  worker,
   running,
-  referenceSrc,
 }: {
   index: number;
+  worker: number;
   running: boolean;
-  referenceSrc: string | null;
 }) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [hasFrame, setHasFrame] = useState(false);
+
+  useEffect(() => {
+    if (!running) return;
+    let disposed = false;
+    let timer = 0;
+    let inFlight = false;
+    // Independent sequence tracking: the backend skips frames the worker
+    // preview already received, so unchanged frames cost no pixel transfer.
+    let lastSequence = 0;
+    const paint = async () => {
+      timer = 0;
+      const surface = canvasRef.current;
+      const context = surface?.getContext("2d", { alpha: false });
+      if (disposed || inFlight || !surface || !context) return;
+      inFlight = true;
+      try {
+        const frame = await getBenchmarkPreviewFrame(worker, lastSequence);
+        if (disposed) return;
+        if (frame.byteLength >= 16) {
+          const header = new DataView(frame);
+          const width = header.getUint32(0, true);
+          const height = header.getUint32(4, true);
+          if (width && height && frame.byteLength === 16 + width * height * 4) {
+            const pixels = new Uint8ClampedArray(frame, 16);
+            if (surface.width !== width) surface.width = width;
+            if (surface.height !== height) surface.height = height;
+            context.putImageData(new ImageData(pixels, width, height), 0, 0);
+            lastSequence = Number(header.getBigUint64(8, true));
+            setHasFrame(true);
+          }
+        }
+      } catch {
+        // The display is not ready or has ended: keep the last painted frame.
+      } finally {
+        inFlight = false;
+        if (!disposed) timer = window.setTimeout(paint, PREVIEW_INTERVAL_MS);
+      }
+    };
+    void paint();
+    return () => {
+      disposed = true;
+      if (timer) window.clearTimeout(timer);
+    };
+  }, [running, worker]);
+
   return (
     <div className="flex min-w-0 flex-col gap-2">
       <div
@@ -250,18 +298,15 @@ function WorkerPortraitPlaceholder({
           running ? "ring-[#FB9F3A]/60" : "ring-white/[0.08]"
         }`}
       >
-        {referenceSrc ? (
-          <img
-            src={referenceSrc}
-            alt=""
-            draggable={false}
-            className="h-full w-full object-cover opacity-50"
-          />
-        ) : (
+        <canvas
+          ref={canvasRef}
+          className={`h-full w-full object-cover ${hasFrame ? "" : "hidden"}`}
+        />
+        {!hasFrame ? (
           <div className="flex h-full w-full items-center justify-center text-white/30">
-            <ImageOff size={28} strokeWidth={1.5} />
+            <Smartphone size={28} strokeWidth={1.5} />
           </div>
-        )}
+        ) : null}
         <span className="absolute top-2 left-2 rounded-full bg-black/60 px-2 py-0.5 text-[11px] font-medium text-white/80 tabular-nums">
           {`Воркер ${index}`}
         </span>

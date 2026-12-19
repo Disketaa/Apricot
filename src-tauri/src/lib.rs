@@ -61,6 +61,7 @@ pub fn run() {
             commands::bridge::apply_meitu_auto,
             commands::bridge::save_meitu_photo,
             commands::benchmark::store_benchmark_export,
+            commands::meitu_live_capture::benchmark_preview_frame,
         ])
         .build(tauri::generate_context!())
         .expect("error while building tauri application")

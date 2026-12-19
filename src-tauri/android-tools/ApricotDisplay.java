@@ -154,6 +154,30 @@ public final class ApricotDisplay {
             BufferedReader commands = new BufferedReader(new InputStreamReader(input, "UTF-8"));
             String command;
             while ((command = commands.readLine()) != null) {
+                if ("latest".equals(command)) {
+                    // Non-blocking monitoring snapshot: report whatever frame is
+                    // cached right now without waiting for fresh content.
+                    byte[] frame;
+                    long sequence;
+                    synchronized (ApricotDisplay.class) {
+                        if (drainError != null) {
+                            output.writeBytes("ERROR ImageReader: " + drainError.replace('\n', ' ') + "\n");
+                            output.flush();
+                            continue;
+                        }
+                        frame = latestFrame;
+                        sequence = frameSequence;
+                    }
+                    if (frame == null) {
+                        output.writeBytes("EMPTY\n");
+                        output.flush();
+                        continue;
+                    }
+                    output.writeBytes("FRAME " + sequence + " " + WIDTH + " " + HEIGHT + " " + frame.length + "\n");
+                    output.write(frame);
+                    output.flush();
+                    continue;
+                }
                 if (!"capture".equals(command)) {
                     output.writeBytes("ERROR unsupported command\n");
                     output.flush();
