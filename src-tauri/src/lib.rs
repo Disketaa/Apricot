@@ -47,6 +47,7 @@ pub fn run() {
             commands::bridge::meitu_preview_tap,
             commands::meitu_live_capture::meitu_preview_touch,
             commands::bridge::replay_meitu_macro,
+            commands::bridge::set_meitu_visual_trace,
             commands::bridge::cancel_meitu_replay,
             commands::bridge::stop_meitu,
             commands::bridge::start_meitu_project_batch,

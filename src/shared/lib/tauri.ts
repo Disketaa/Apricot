@@ -95,6 +95,9 @@ export async function saveMeituPhoto(
   return loggedInvoke<MeituProcessResult>("save_meitu_photo", { projectScenario, projectWorker });
 }
 
+export const setMeituVisualTrace = (enabled: boolean) =>
+  loggedInvoke<void>("set_meitu_visual_trace", { enabled });
+
 export function onMeituProgress(handler: (progress: MeituProgress) => void): Promise<UnlistenFn> {
   return listen<MeituProgress>("meitu://progress", (event) => handler(event.payload));
 }

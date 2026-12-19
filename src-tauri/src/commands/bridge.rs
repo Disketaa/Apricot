@@ -134,6 +134,7 @@ use super::meitu_live_capture::{
     self, EDITOR_FRAME, display_id, ensure_display, hierarchy_target, pixels, pixels_timeout,
     stop_display,
 };
+use super::meitu_visual_trace;
 use super::meitu_worker as worker;
 
 fn worker_context() -> String {
@@ -1543,12 +1544,26 @@ fn start_project_export(
     logs: &mut Vec<String>,
     project: bool,
 ) -> Result<((i32, i32), bool), String> {
-    match wait_for_project_save(adb, project)? {
+    if project {
+        meitu_visual_trace::capture("export", 0, "before", "save-menu");
+    }
+    let save_action = wait_for_project_save(adb, project);
+    if project {
+        meitu_visual_trace::capture("export", 1, "after", "save-menu");
+    }
+    match save_action? {
         ProjectSaveAction::QuickMenu((x, y)) => {
             diag(&format!(
                 "Экспорт сценария: открылось меню сохранения ({x}, {y})"
             ));
-            adb_tap_xy(adb, x, y)?;
+            if project {
+                meitu_visual_trace::capture("export", 2, "before", "quick-menu");
+            }
+            let menu_result = adb_tap_xy(adb, x, y);
+            if project {
+                meitu_visual_trace::capture("export", 3, "after", "quick-menu");
+            }
+            menu_result?;
             let deadline = Instant::now() + Duration::from_secs(8);
             while Instant::now() < deadline {
                 let timeout = deadline
@@ -1562,7 +1577,14 @@ fn start_project_export(
                         meitu_control_point(&xml, QUICK_SAVE_LABELS, ANDROID_SCREEN)
                 {
                     // WSA can place this popup outside the photo editor window.
-                    adb_tap_xy(adb, point.0, point.1)?;
+                    if project {
+                        meitu_visual_trace::capture("export", 4, "before", "quick-save");
+                    }
+                    let quick_save_result = adb_tap_xy(adb, point.0, point.1);
+                    if project {
+                        meitu_visual_trace::capture("export", 5, "after", "quick-save");
+                    }
+                    quick_save_result?;
                     diag(&format!("Экспорт сценария: «Быстрое сохранение» {point:?}"));
                     logs.push(format!("Быстрое сохранение: {point:?}"));
                     return Ok((point, true));
@@ -1572,7 +1594,14 @@ fn start_project_export(
             Err("В меню Meitu не найден пункт «Быстрое сохранение».".into())
         }
         ProjectSaveAction::Save(point) => {
-            adb_tap_xy(adb, point.0, point.1)?;
+            if project {
+                meitu_visual_trace::capture("export", 2, "before", "save");
+            }
+            let save_result = adb_tap_xy(adb, point.0, point.1);
+            if project {
+                meitu_visual_trace::capture("export", 3, "after", "save");
+            }
+            save_result?;
             diag(&format!("Экспорт сценария: «Сохранить» {point:?}"));
             logs.push(format!("Сохранить: {point:?}"));
             Ok((point, false))
@@ -1621,6 +1650,9 @@ fn save_project_scenario_photo(
     let export_started = Instant::now();
     eprintln!("[export] {} start", worker_context());
     let (save, mut confirmed) = start_project_export(adb, logs, project)?;
+    if project {
+        meitu_visual_trace::capture("export", 6, "before", "wait-for-export");
+    }
 
     let started = Instant::now();
     let mut next_confirmation_check = started + Duration::from_secs(2);
@@ -1714,6 +1746,9 @@ fn save_project_scenario_photo(
                         worker_context(),
                         export_started.elapsed().as_millis()
                     );
+                    if project {
+                        meitu_visual_trace::capture("export", 7, "after", "export");
+                    }
                     return Ok(local);
                 }
                 let _ = std::fs::remove_file(local);
@@ -2962,6 +2997,9 @@ pub async fn save_meitu_photo(
             })
         })();
         result.map_err(|error| {
+            if project_scenario {
+                meitu_visual_trace::capture("export", 7, "error", "export");
+            }
             let message = format!("{} export failed: {error}", worker_context());
             eprintln!("[export] {message}");
             message
@@ -3164,6 +3202,11 @@ impl Drop for ActiveReplay {
 }
 
 #[tauri::command]
+pub fn set_meitu_visual_trace(enabled: bool) {
+    meitu_visual_trace::set_enabled(enabled);
+}
+
+#[tauri::command]
 pub fn cancel_meitu_replay() -> Result<(), String> {
     let mut active = active_replay().lock().map_err(|e| e.to_string())?;
     if let Some(cancelled) = active.as_mut() {
@@ -3267,6 +3310,14 @@ pub async fn replay_meitu_macro(
                 return Ok(());
             }
             eprintln!("[macro] step={}/{} type={}", index + 1, count, step.step_type.as_deref().unwrap_or("tap"));
+            if project_worker.is_some() {
+                meitu_visual_trace::capture(
+                    "scenario",
+                    index + 1,
+                    "before",
+                    step.step_type.as_deref().unwrap_or("tap"),
+                );
+            }
             let input_started = Instant::now();
             let input_result = match step.step_type.as_deref() {
                 None | Some("tap") => {
@@ -3300,6 +3351,14 @@ pub async fn replay_meitu_macro(
                 Some(_) => return Err("Некорректный тип шага макроса".into()),
             };
             let input_ms = input_started.elapsed().as_millis();
+            if project_worker.is_some() {
+                meitu_visual_trace::capture(
+                    "scenario",
+                    index + 1,
+                    "after",
+                    step.step_type.as_deref().unwrap_or("tap"),
+                );
+            }
             eprintln!(
                 "[macro.perf] step={} geometry_ms={geometry_ms} wake_ms=0 input_ms={input_ms} frame_wait_ms=0 delay_ms={delay_ms} total_ms={}",
                 index + 1,

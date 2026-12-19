@@ -409,13 +409,23 @@ impl AndroidDisplay {
         match result {
             Ok((width, height, rgba, sequence)) => {
                 if let Ok(mut frame) = self.latest.lock() {
-                    frame.sequence = sequence;
-                    frame.received = Some(Instant::now());
+                    if frame.sequence != sequence {
+                        frame.rgba = rgba.clone();
+                        frame.sequence = sequence;
+                        frame.received = Some(Instant::now());
+                    } else if frame.rgba.is_empty() {
+                        frame.rgba = rgba.clone();
+                    }
                     frame.error = None;
                 }
                 Ok((width as i32, height as i32, rgba, sequence))
             }
             Err(error) => {
+                if error == "timed out waiting for a fresh ImageReader frame"
+                    || error == "timed out waiting for an ImageReader frame"
+                {
+                    return Err(format!("display={} capture: {error}", self.id));
+                }
                 if let Ok(mut frame) = self.latest.lock() {
                     frame.error = Some(error.clone());
                 }
@@ -546,5 +556,64 @@ impl Drop for AndroidDisplay {
                 );
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpListener;
+
+    #[test]
+    fn static_image_reader_frame_preserves_metadata() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut commands = BufReader::new(stream.try_clone().unwrap());
+            for _ in 0..2 {
+                let mut command = String::new();
+                commands.read_line(&mut command).unwrap();
+                assert_eq!(command, "capture\n");
+                stream.write_all(b"FRAME 42 1 1 4\n").unwrap();
+                stream.write_all(&[1, 2, 3, 4]).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+
+        let client = TcpStream::connect(address).unwrap();
+        let display = std::mem::ManuallyDrop::new(AndroidDisplay {
+            id: 1,
+            user_id: 0,
+            latest: Arc::default(),
+            adb: PathBuf::new(),
+            remote: String::new(),
+            port: None,
+            server: None,
+            socket: None,
+            control: None,
+            threads: Vec::new(),
+            keeps_device_awake: false,
+            started: Instant::now(),
+            drop_reason: "test",
+            project: true,
+            project_channel: Some(Mutex::new(ProjectChannel {
+                reader: BufReader::new(client.try_clone().unwrap()),
+                writer: client,
+                broken: false,
+            })),
+        });
+
+        let first = display.capture(Duration::from_secs(1)).unwrap();
+        let first_received = display.latest.lock().unwrap().received;
+        assert!(first_received.is_some());
+        thread::sleep(Duration::from_millis(20));
+        let second = display.capture(Duration::from_secs(1)).unwrap();
+
+        assert_eq!(first.3, 42);
+        assert_eq!(second.3, 42);
+        assert_eq!(first.2, second.2);
+        assert_eq!(display.latest.lock().unwrap().received, first_received);
+        server.join().unwrap();
     }
 }

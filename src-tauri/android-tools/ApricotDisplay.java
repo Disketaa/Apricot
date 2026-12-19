@@ -179,8 +179,8 @@ public final class ApricotDisplay {
                         output.flush();
                         continue;
                     }
-                    if (frameSequence <= requestedAfter) {
-                        output.writeBytes("ERROR timed out waiting for a fresh ImageReader frame\n");
+                    if (latestFrame == null) {
+                        output.writeBytes("ERROR timed out waiting for an ImageReader frame\n");
                         output.flush();
                         continue;
                     }

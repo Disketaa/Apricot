@@ -267,7 +267,12 @@ pub(super) type TimedPixels = (i32, i32, Vec<u8>, u64, Option<Instant>);
 fn display_pixels(display: &AndroidDisplay, timeout: Duration) -> Option<TimedPixels> {
     if display.is_project() {
         let (width, height, rgba, sequence) = display.capture(timeout).ok()?;
-        return Some((width, height, rgba, sequence, Some(Instant::now())));
+        if let Ok(latest) = display.latest.lock()
+            && !latest.rgba.is_empty()
+        {
+            return Some((width, height, rgba, sequence, latest.received));
+        }
+        return None;
     }
     let latest = display.latest.lock().ok()?;
     (!latest.rgba.is_empty()).then(|| {

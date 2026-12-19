@@ -1,5 +1,5 @@
-import { MAX_MEITU_WORKERS } from "@shared/lib/tauri";
-import { StudioButton, StudioSlider } from "@shared/ui";
+import { MAX_MEITU_WORKERS, setMeituVisualTrace } from "@shared/lib/tauri";
+import { StudioButton, StudioSlider, StudioToggle } from "@shared/ui";
 import { useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
@@ -20,6 +20,7 @@ export function ProjectApplyAction() {
     const stored = Number(localStorage.getItem("apricot.projectMacroWorkers"));
     return Number.isInteger(stored) && stored >= 1 && stored <= MAX_MEITU_WORKERS ? stored : 1;
   });
+  const [visualTrace, setVisualTrace] = useState(false);
   const activePhotoId = useEditorStore((state) => state.activePhotoId);
   const photos = useEditorStore((state) => state.photos);
   const selectedIds = useEditorStore((state) => state.selectedPhotoIds);
@@ -54,6 +55,9 @@ export function ProjectApplyAction() {
             localStorage.setItem("apricot.projectMacroWorkers", String(value));
           }}
         />
+      </div>
+      <div className="w-40 shrink-0">
+        <StudioToggle label="Visual trace" checked={visualTrace} onChange={setVisualTrace} />
       </div>
       {isProcessing && batchAbort.current && (
         <span role="status" className="shrink-0 text-xs tabular-nums">
@@ -99,6 +103,7 @@ export function ProjectApplyAction() {
             batchAbort.current = controller;
             setResultMessage("");
             try {
+              await setMeituVisualTrace(visualTrace);
               const result = await runProjectScenarios(
                 activePhotoId,
                 workerCount,
