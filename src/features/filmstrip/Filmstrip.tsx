@@ -43,7 +43,7 @@ export const Filmstrip: React.FC = () => {
   const pendingImportCount = useEditorStore((state) =>
     state.galleryFolder === "all" ? state.pendingImportCount : 0
   );
-  const processingPhotoId = useEditorStore((state) => state.processingPhotoId);
+  const processingPhotoIds = useEditorStore((state) => state.processingPhotoIds);
   const queuedPhotoIds = useEditorStore((state) => state.queuedPhotoIds);
   const selectPhoto = useEditorStore((state) => state.selectPhoto);
   const selectAllPhotos = useEditorStore((state) => state.selectAllPhotos);
@@ -53,7 +53,7 @@ export const Filmstrip: React.FC = () => {
   const activePhoto = photos.find((photo) => photo.id === activePhotoId);
   const canEdit = (photo: PhotoItem) =>
     !isUpdatingPhotos &&
-    !isPhotoLocked({ isProcessing, processingPhotoId, queuedPhotoIds }, photo.id);
+    !isPhotoLocked({ isProcessing, processingPhotoIds, queuedPhotoIds }, photo.id);
   const deletablePhoto = activePhoto && canEdit(activePhoto) ? activePhoto : undefined;
   const deletablePhotos = photos.filter(
     (photo) => selectedIds.includes(photo.id) && canEdit(photo)
@@ -314,7 +314,8 @@ export const Filmstrip: React.FC = () => {
                     const isActive = photo.id === activePhotoId;
                     const isSelected = selected.has(photo.id);
                     const src = photo.thumbnailPath ? convertFileSrc(photo.thumbnailPath) : null;
-                    const isCurrentProcessing = isProcessing && photo.id === processingPhotoId;
+                    const isCurrentProcessing =
+                      isProcessing && processingPhotoIds.includes(photo.id);
                     const isQueued =
                       isProcessing &&
                       !isCurrentProcessing &&

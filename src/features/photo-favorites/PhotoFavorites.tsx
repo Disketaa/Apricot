@@ -61,7 +61,7 @@ export function PhotoFavoriteAction() {
     activePhotoId,
     selectedPhotoIds,
     isProcessing,
-    processingPhotoId,
+    processingPhotoIds,
     queuedPhotoIds,
     isUpdatingPhotos,
   } = useEditorStore(
@@ -70,7 +70,7 @@ export function PhotoFavoriteAction() {
       activePhotoId: state.activePhotoId,
       selectedPhotoIds: state.selectedPhotoIds,
       isProcessing: state.isProcessing,
-      processingPhotoId: state.processingPhotoId,
+      processingPhotoIds: state.processingPhotoIds,
       queuedPhotoIds: state.queuedPhotoIds,
       isUpdatingPhotos: state.isUpdatingPhotos,
     }))
@@ -78,9 +78,9 @@ export function PhotoFavoriteAction() {
   const targets = useMemo(
     () =>
       favoriteTargets(photos, activePhotoId, selectedPhotoIds).filter(
-        (photo) => !isPhotoLocked({ isProcessing, processingPhotoId, queuedPhotoIds }, photo.id)
+        (photo) => !isPhotoLocked({ isProcessing, processingPhotoIds, queuedPhotoIds }, photo.id)
       ),
-    [photos, activePhotoId, selectedPhotoIds, isProcessing, processingPhotoId, queuedPhotoIds]
+    [photos, activePhotoId, selectedPhotoIds, isProcessing, processingPhotoIds, queuedPhotoIds]
   );
   const liked = targets.length > 0 && targets.every((photo) => photo.liked);
   const toggle = useCallback(async () => {

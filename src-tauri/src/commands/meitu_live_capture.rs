@@ -9,13 +9,22 @@ use super::meitu_video::{HEIGHT, WIDTH};
 static DISPLAY: Mutex<Option<AndroidDisplay>> = Mutex::new(None);
 static SECOND_DISPLAY: Mutex<Option<AndroidDisplay>> = Mutex::new(None);
 static PREVIEW: Mutex<Option<Preview>> = Mutex::new(None);
-
 fn display_slot() -> &'static Mutex<Option<AndroidDisplay>> {
     if super::meitu_worker::index() == 0 {
         &DISPLAY
     } else {
         &SECOND_DISPLAY
     }
+}
+
+pub(super) fn trace_source() -> Option<(
+    u32,
+    u32,
+    std::sync::Arc<Mutex<super::meitu_video::LatestFrame>>,
+)> {
+    let slot = display_slot().try_lock().ok()?;
+    let display = slot.as_ref()?;
+    Some((display.user_id, display.id, display.latest.clone()))
 }
 
 pub(super) const EDITOR_FRAME: [i32; 4] = [0, 0, WIDTH as i32, HEIGHT as i32 - 1];
@@ -153,6 +162,22 @@ pub(super) fn display_id() -> Result<u32, String> {
         .as_ref()
         .map(|display| display.id)
         .ok_or_else(|| "No active Meitu virtual display".into())
+}
+
+pub(super) fn project_video_error() -> Option<String> {
+    [&DISPLAY, &SECOND_DISPLAY]
+        .into_iter()
+        .enumerate()
+        .find_map(|(worker_id, slot)| {
+            let slot = slot.lock().ok()?;
+            let display = slot.as_ref()?;
+            let frame = display.latest.lock().ok()?;
+            let error = frame.error.as_deref()?;
+            Some(format!(
+                "worker_id={worker_id} user_id={} display_id={} video ended: {error}",
+                display.user_id, display.id
+            ))
+        })
 }
 
 pub(super) fn hierarchy_target() -> Option<(u32, u32, String)> {

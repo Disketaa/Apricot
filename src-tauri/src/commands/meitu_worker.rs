@@ -154,14 +154,20 @@ fn discover_profile(dump: &str) -> Result<Option<u32>, String> {
             continue;
         }
         let id: u32 = id.parse().map_err(|_| "Invalid Apricot profile ID")?;
-        let kind = users
-            .peek()
-            .and_then(|line| line.trim().strip_prefix("Type: "))
-            .unwrap_or("");
+        let mut kind = None;
+        while let Some(next) = users.peek() {
+            if next.trim_start().starts_with("UserInfo{") {
+                break;
+            }
+            if let Some(value) = next.trim().strip_prefix("Type: ") {
+                kind = Some(value);
+            }
+            users.next();
+        }
         let parent = rest
             .split_whitespace()
             .find_map(|part| part.strip_prefix("parentId="));
-        if id == 0 || kind != "android.os.usertype.profile.MANAGED" || parent != Some("0") {
+        if id == 0 || kind != Some("android.os.usertype.profile.MANAGED") || parent != Some("0") {
             return Err(format!(
                 "ApricotBatch user {id} has unexpected type or parent"
             ));
@@ -173,15 +179,6 @@ fn discover_profile(dump: &str) -> Result<Option<u32>, String> {
         [id] => Ok(Some(*id)),
         _ => Err(format!("Ambiguous ApricotBatch profiles: {matches:?}")),
     }
-}
-
-fn save_profile_mapping(id: u32) -> Result<(), String> {
-    let root = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA unavailable")?;
-    let directory = std::path::PathBuf::from(root).join("Apricot");
-    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
-    let mapping = serde_json::json!({"0": 0, "1": id});
-    std::fs::write(directory.join("worker-profiles.json"), mapping.to_string())
-        .map_err(|e| e.to_string())
 }
 
 pub(super) fn ensure_profile(adb: &Path) -> Result<(), String> {
@@ -262,7 +259,6 @@ pub(super) fn ensure_profile(adb: &Path) -> Result<(), String> {
     if !granted {
         return Err(format!("Meitu media permission not granted for user {id}"));
     }
-    save_profile_mapping(id)?;
     PROFILE.store(id, Ordering::Release);
     Ok(())
 }
@@ -302,6 +298,12 @@ mod tests {
         assert_eq!(discover_profile(&users(&managed(10))), Ok(Some(10)));
         assert_eq!(discover_profile(&users(&managed(27))), Ok(Some(27)));
         assert_eq!(discover_profile(&users("")), Ok(None));
+        assert_eq!(
+            discover_profile(&users(
+                &managed(10).replace("  Type:", "  extra: value\n  Type:")
+            )),
+            Ok(Some(10))
+        );
     }
 
     #[test]

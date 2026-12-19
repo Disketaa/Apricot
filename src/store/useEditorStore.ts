@@ -37,7 +37,7 @@ interface EditorState {
   logs: string[];
   selectedPresetId: string | null;
   isProcessing: boolean;
-  processingPhotoId: string | null;
+  processingPhotoIds: string[];
   queuedPhotoIds: string[] | null;
   batchProgress: BatchProgress | null;
   progress: MeituProgress | null;
@@ -70,7 +70,8 @@ interface EditorState {
     progress?: MeituProgress | null,
     processingPhotoId?: string | null,
     batchProgress?: BatchProgress | null,
-    queuedPhotoIds?: string[] | null
+    queuedPhotoIds?: string[] | null,
+    processingPhotoIds?: string[]
   ) => void;
   setProgress: (progress: MeituProgress | null) => void;
   updateRecipeValue: (
@@ -82,13 +83,13 @@ interface EditorState {
 }
 
 export function isPhotoLocked(
-  state: Pick<EditorState, "isProcessing" | "processingPhotoId" | "queuedPhotoIds">,
+  state: Pick<EditorState, "isProcessing" | "processingPhotoIds" | "queuedPhotoIds">,
   photoId: string
 ) {
   return (
     state.isProcessing &&
     (state.queuedPhotoIds === null ||
-      state.processingPhotoId === photoId ||
+      state.processingPhotoIds.includes(photoId) ||
       state.queuedPhotoIds.includes(photoId))
   );
 }
@@ -161,7 +162,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
     logs: [],
     selectedPresetId: "standard",
     isProcessing: false,
-    processingPhotoId: null,
+    processingPhotoIds: [],
     queuedPhotoIds: null,
     batchProgress: null,
     progress: null,
@@ -353,8 +354,9 @@ export const useEditorStore = create<EditorState>((set, get) => {
       progress = null,
       processingPhotoId = null,
       batchProgress = null,
-      queuedPhotoIds = null
-    ) => set({ isProcessing, progress, processingPhotoId, batchProgress, queuedPhotoIds }),
+      queuedPhotoIds = null,
+      processingPhotoIds = processingPhotoId ? [processingPhotoId] : []
+    ) => set({ isProcessing, progress, processingPhotoIds, batchProgress, queuedPhotoIds }),
     setProgress: (progress) => set({ progress }),
     updateRecipeValue: (photoId, moduleId, key, value) =>
       set((state) => {

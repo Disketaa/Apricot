@@ -16,6 +16,7 @@ use super::{
 
 pub(super) const HIERARCHY_CLASS: &str = "ApricotHierarchy";
 const STAY_AWAKE_SETTING: &str = "stay_on_while_plugged_in";
+static STAY_AWAKE: Mutex<Option<(usize, String)>> = Mutex::new(None);
 
 pub(super) struct AndroidDisplay {
     pub id: u32,
@@ -28,7 +29,7 @@ pub(super) struct AndroidDisplay {
     socket: Option<TcpStream>,
     control: Option<TcpStream>,
     threads: Vec<JoinHandle<()>>,
-    previous_stay_awake: Option<String>,
+    keeps_device_awake: bool,
     started: Instant,
     drop_reason: &'static str,
 }
@@ -52,7 +53,7 @@ impl AndroidDisplay {
             socket: None,
             control: None,
             threads: Vec::new(),
-            previous_stay_awake: None,
+            keeps_device_awake: false,
             started: Instant::now(),
             drop_reason: "initialization_incomplete",
         };
@@ -205,12 +206,19 @@ impl AndroidDisplay {
     }
 
     fn keep_awake(&mut self) -> Result<(), String> {
+        let mut lease = STAY_AWAKE.lock().map_err(|error| error.to_string())?;
+        if let Some((users, _)) = lease.as_mut() {
+            *users += 1;
+            self.keeps_device_awake = true;
+            return Ok(());
+        }
         let previous = self.command(&["shell", "settings", "get", "global", STAY_AWAKE_SETTING])?;
         let previous = previous.trim();
         if previous != "null" && previous.parse::<u32>().is_err() {
             return Err(format!("Unexpected WSA stay-awake setting: {previous:?}"));
         }
-        self.previous_stay_awake = Some(previous.to_owned());
+        *lease = Some((1, previous.to_owned()));
+        self.keeps_device_awake = true;
         let wake = Instant::now();
         // WSA presents AC power to Android. The power service wakes Android
         // and keeps it interactive for the lifetime of the virtual display.
@@ -277,7 +285,15 @@ impl Drop for AndroidDisplay {
         for worker in self.threads.drain(..) {
             let _ = worker.join();
         }
-        if let Some(previous) = self.previous_stay_awake.take() {
+        if self.keeps_device_awake
+            && let Ok(mut lease) = STAY_AWAKE.lock()
+            && let Some((users, _)) = lease.as_mut()
+        {
+            *users -= 1;
+            if *users > 0 {
+                return;
+            }
+            let (_, previous) = lease.take().expect("last stay-awake user");
             let mut args = vec!["shell", "settings"];
             if previous == "null" {
                 args.extend(["delete", "global", STAY_AWAKE_SETTING]);

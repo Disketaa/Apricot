@@ -20,7 +20,7 @@ export const Viewport: React.FC = () => {
   const setViewMode = useEditorStore((state) => state.setViewMode);
   const isProcessing = useEditorStore((state) => state.isProcessing);
   const isUpdatingPhotos = useEditorStore((state) => state.isUpdatingPhotos);
-  const processingPhotoId = useEditorStore((state) => state.processingPhotoId);
+  const processingPhotoIds = useEditorStore((state) => state.processingPhotoIds);
   const queuedPhotoIds = useEditorStore((state) => state.queuedPhotoIds);
   const batchProgress = useEditorStore((state) => state.batchProgress);
   const progress = useEditorStore((state) => state.progress);
@@ -47,7 +47,11 @@ export const Viewport: React.FC = () => {
   useLayoutEffect(() => {
     setView({ scale: 1, x: 0, y: 0 });
   }, [activePhotoId]);
-  const isActivePhotoProcessing = isProcessing && processingPhotoId === activePhoto?.id;
+  const processingPhotoId =
+    isProcessing && activePhoto && processingPhotoIds.includes(activePhoto.id)
+      ? activePhoto.id
+      : null;
+  const isActivePhotoProcessing = processingPhotoId !== null;
   const isActivePhotoQueued =
     isProcessing &&
     activePhoto !== null &&

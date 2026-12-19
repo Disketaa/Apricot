@@ -52,7 +52,6 @@ export async function runProjectScenarios(
     assignMacroChain,
     setProcessing,
     setProgress,
-    setActivePhotoId,
     setViewMode,
     syncProjectPhotos,
     addLog,
@@ -103,34 +102,48 @@ export async function runProjectScenarios(
   const estimatedEndAt = Date.now() + Math.ceil(total / workerLimit) * (plannedMs + 23_000);
   const targetIds = targets.map((photo) => photo.id);
   const pendingIds = new Set(targetIds);
+  const activePhotos = new Map<number, string>();
   const failures: string[] = [];
   let saved = 0;
   let next = 0;
   let activeWorkers = 0;
+  let runtimeFailed = false;
   let commit = Promise.resolve();
   const startedWorkers: number[] = [];
   const firstPhotos = new Map<number, FirstPhoto>();
   const failedWorkers = new Set<number>();
+  const workerContexts = new Map<number, string>();
   setViewMode("after");
   const startedAt = performance.now();
 
   const recordFailure = (message: string) => {
+    if (message.includes("Meitu Android runtime lost:")) runtimeFailed = true;
     failures.push(message);
     addLog(message);
   };
-  const selectPhoto = (index: number, photo: PhotoItem) => {
+  const updateProcessingPhotos = () => {
+    const activeIds = [...activePhotos.values()];
+    const processingPhotoId = activeIds[0] ?? null;
+    const state = useEditorStore.getState();
     setProcessing(
       true,
-      { stage: "Открытие фото в Meitu…", percent: 2, etaSeconds: 0 },
-      photo.id,
-      { current: index + 1, total, estimatedEndAt },
-      [...pendingIds]
+      state.progress,
+      processingPhotoId,
+      { current: saved, total, estimatedEndAt },
+      [...pendingIds].filter((id) => !activeIds.includes(id)),
+      activeIds
     );
-    setActivePhotoId(photo.id);
+  };
+  const assignWorkerPhoto = (worker: number, photo: PhotoItem) => {
+    activePhotos.set(worker, photo.id);
+    updateProcessingPhotos();
   };
   let openChain: Promise<void> = Promise.resolve();
   const openSerialized = (path: string, worker: number): Promise<MeituProcessResult> => {
-    const result = openChain.then(() => openProjectPhotoInMeitu(path, worker));
+    const result = openChain.then(() => {
+      if (runtimeFailed) throw new Error("Пакет остановлен после сбоя Android.");
+      return openProjectPhotoInMeitu(path, worker);
+    });
     openChain = result.then(
       () => undefined,
       () => undefined
@@ -140,12 +153,13 @@ export async function runProjectScenarios(
 
   const processPhoto = async (
     worker: number,
-    index: number,
+    _index: number,
     photo: PhotoItem,
     preopened?: MeituProcessResult
   ): Promise<boolean> => {
+    let stage = "open";
     reportActiveWorkers(++activeWorkers);
-    selectPhoto(index, photo);
+    assignWorkerPhoto(worker, photo);
     try {
       const opened = preopened ?? (await openSerialized(photo.path, worker));
       opened.logs.forEach(addLog);
@@ -178,10 +192,12 @@ export async function runProjectScenarios(
         etaSeconds: 0,
         determinate: true,
       });
+      stage = "export";
       const exported = await saveMeituPhoto(true, worker);
       exported.logs.forEach(addLog);
       if (!exported.processedPath) throw new Error("Meitu не вернула сохранённое фото.");
       const exportedPath = exported.processedPath;
+      stage = "project save";
       const savedResult = commit.then(async () => {
         const updatedProject = await saveProjectResult(
           project.id,
@@ -192,20 +208,23 @@ export async function runProjectScenarios(
         syncProjectPhotos(updatedProject, false, [photo.id]);
         saved++;
         pendingIds.delete(photo.id);
+        activePhotos.delete(worker);
+        updateProcessingPhotos();
       });
       commit = savedResult.catch(() => {});
       await savedResult;
+      stage = "export confirmation";
       await confirmMeituProjectExport(worker);
-      setProcessing(
-        true,
-        { stage: "Результат сохранён", percent: 100, etaSeconds: 0 },
-        null,
-        { current: saved, total, estimatedEndAt },
-        [...pendingIds]
-      );
       return true;
     } catch (error) {
-      recordFailure(`${photo.name}: ${errorMessage(error)}`);
+      activePhotos.delete(worker);
+      pendingIds.delete(photo.id);
+      updateProcessingPhotos();
+      const context =
+        workerContexts.get(worker) ?? `worker_id=${worker} user_id=unknown display_id=unknown`;
+      const message = `[export] ${context} stage=${stage} photo=${photo.name} error=${errorMessage(error)}`;
+      console.error(message, error);
+      recordFailure(message);
       return false;
     } finally {
       reportActiveWorkers(--activeWorkers);
@@ -213,7 +232,7 @@ export async function runProjectScenarios(
   };
 
   const processQueue = async (worker: number) => {
-    if (failedWorkers.has(worker) || signal.aborted) return;
+    if (failedWorkers.has(worker) || signal.aborted || runtimeFailed) return;
     const first = firstPhotos.get(worker);
     if (first) {
       firstPhotos.delete(worker);
@@ -221,6 +240,7 @@ export async function runProjectScenarios(
       if (!completed) return;
     }
     while (!signal.aborted && next < total) {
+      if (runtimeFailed) break;
       const index = next++;
       const photo = targets[index];
       const completed = await processPhoto(worker, index, photo);
@@ -232,9 +252,9 @@ export async function runProjectScenarios(
     setProcessing(
       true,
       { stage: "Запуск Meitu…", percent: 2, etaSeconds: 0 },
-      targetIds[0],
-      { current: 1, total, estimatedEndAt },
-      targetIds.slice(1)
+      null,
+      { current: 0, total, estimatedEndAt },
+      targetIds
     );
     const workerIds = Array.from({ length: workerLimit }, (_, worker) => worker);
     startedWorkers.push(...workerIds);
@@ -243,6 +263,14 @@ export async function runProjectScenarios(
       try {
         const preparation = await prepareMeituProjectBatch(workerIds);
         preparation.forEach(addLog);
+        for (const message of preparation) {
+          const match = /worker_id=(\d+) user_id=(\d+) display_id=(\d+)/.exec(message);
+          if (match)
+            workerContexts.set(
+              Number(match[1]),
+              `worker_id=${match[1]} user_id=${match[2]} display_id=${match[3]}`
+            );
+        }
         preparedWorkers = workerIds;
       } catch (error) {
         recordFailure(`Не запустился обработчик: ${errorMessage(error)}`);
@@ -252,27 +280,35 @@ export async function runProjectScenarios(
     // The first photo of each worker is opened sequentially. openProjectPhotoInMeitu
     // returns only after the editor.ready barrier, so no macro starts before both.
     for (const worker of preparedWorkers) {
-      if (signal.aborted || next >= total) break;
+      if (signal.aborted || runtimeFailed || next >= total) break;
       const index = next++;
       const photo = targets[index];
       reportActiveWorkers(++activeWorkers);
-      selectPhoto(index, photo);
+      assignWorkerPhoto(worker, photo);
       try {
         const opened = await openProjectPhotoInMeitu(photo.path, worker);
         firstPhotos.set(worker, { index, photo, opened });
       } catch (error) {
         failedWorkers.add(worker);
+        activePhotos.delete(worker);
+        pendingIds.delete(photo.id);
+        updateProcessingPhotos();
         recordFailure(`${photo.name}: ${errorMessage(error)}`);
       } finally {
         reportActiveWorkers(--activeWorkers);
       }
     }
 
-    await Promise.all(
+    const workerResults = await Promise.allSettled(
       preparedWorkers
         .filter((worker) => !failedWorkers.has(worker))
         .map((worker) => processQueue(worker))
     );
+    for (const result of workerResults) {
+      if (result.status === "rejected") {
+        recordFailure(`Ошибка обработчика: ${errorMessage(result.reason)}`);
+      }
+    }
   } finally {
     for (const worker of startedWorkers.reverse()) {
       try {
