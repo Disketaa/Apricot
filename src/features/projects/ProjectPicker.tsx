@@ -1,3 +1,4 @@
+import { BenchmarkWorkspace } from "@features/benchmark/BenchmarkWorkspace";
 import { MeituMacroPanel } from "@features/meitu/MeituMacroPanel";
 import {
   createProject,
@@ -17,7 +18,7 @@ import {
 } from "@shared/ui";
 import { getVersion } from "@tauri-apps/api/app";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { ArrowLeft, Clock, FolderOpen, MousePointerClick } from "lucide-react";
+import { ArrowLeft, Clock, FlaskConical, FolderOpen, MousePointerClick } from "lucide-react";
 import React, { useEffect, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
@@ -25,7 +26,7 @@ import { useEditorStore } from "@/store/useEditorStore";
 import apricotLogo from "../../../src-tauri/icons/128x128.png";
 
 export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) => {
-  const [tab, setTab] = useState<"projects" | "macros">("projects");
+  const [tab, setTab] = useState<"projects" | "macros" | "benchmark">("projects");
   const processing = useEditorStore((state) => state.isProcessing);
   const [projects, setProjects] = useState<Project[]>([]);
   const [deleting, setDeleting] = useState<Project | null>(null);
@@ -134,6 +135,15 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
             alignLeft
             onClick={() => setTab("macros")}
           />
+          <StudioButton
+            icon={FlaskConical}
+            label="Бенчмарк"
+            variant="secondary"
+            active={tab === "benchmark"}
+            alignLeft
+            disabled={processing}
+            onClick={() => setTab("benchmark")}
+          />
           <StudioSlider
             label="Профиль Meitu"
             value={profileWorker + 1}
@@ -171,7 +181,9 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
       </aside>
       <section className="min-w-0 flex-1 overflow-y-auto px-6 py-12">
         <StudioScreenTransition screenKey={tab} className="h-full">
-          {tab === "macros" ? (
+          {tab === "benchmark" ? (
+            <BenchmarkWorkspace />
+          ) : tab === "macros" ? (
             <MeituMacroPanel />
           ) : (
             <StudioGalleryPage
