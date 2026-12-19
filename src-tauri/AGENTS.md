@@ -1,9 +1,7 @@
 # src-tauri/AGENTS.md — Rust backend
-
 Rules for work inside `src-tauri/`. The root `AGENTS.md` still applies.
 
 ## Build and checks
-
 - Crate edition is 2024: declare FFI with `unsafe extern "system" { ... }` blocks.
 - `cargo clippy --all-targets -- -D warnings` must report zero warnings.
 - Focused tests: `cargo test --manifest-path src-tauri/Cargo.toml --lib -- <filter>`. Add `--ignored` after the filter for live smoke tests.
@@ -11,13 +9,11 @@ Rules for work inside `src-tauri/`. The root `AGENTS.md` still applies.
 - Start none of them during a benchmark run. A mid-run rebuild kills device sessions (symptoms: `os error 10060`, socket death).
 
 ## IPC structs
-
 - Every struct that crosses the IPC boundary carries `#[serde(rename_all = "camelCase")]`.
 - Every such struct has a matching interface in `src/shared/lib/tauri.ts`.
 - After you change a struct, compare it with its TypeScript interface field by field. A mismatch does not fail serialization. It shows up in the frontend as `toFixed` or `undefined` crashes.
 
 ## Windows telemetry (benchmark)
-
 | API | Fact |
 | --- | --- |
 | `GetSystemTimes` | Kernel time includes idle. busy% = ((kernelΔ + userΔ) − idleΔ) / (kernelΔ + userΔ). |
@@ -32,11 +28,9 @@ Rules:
 4. Write regression tests with synthetic counter snapshots.
 
 ## Tests that touch devices or streams
-
 - Use scripted TCP peers (`TcpListener` plus a writer thread). Never use a live device.
 - Mark live smoke tests `#[ignore]` and run them explicitly with `--ignored`.
 
 ## ADB and scrcpy sessions
-
 1. After `connect()` on an ADB forward succeeds, still run the handshake (a dummy byte or a greeting line) with a short read timeout. The forward accepts TCP connections before the Android endpoint exists.
 2. A display session is a stateful, single-socket command channel. On any I/O error, mark the session `broken`. Do not retry a partial write on the same stream.

@@ -422,6 +422,11 @@ pub struct BenchmarkTelemetry {
     pub wsa_vm_memory_avg_mb: Option<f64>,
     pub wsa_vm_memory_peak_mb: Option<f64>,
     pub wsa_vm_detected: bool,
+    // Aggregated device-side counters, sampled once at stop; None when no
+    // project display was active for the run.
+    pub display_acquired_frames: Option<u64>,
+    pub display_converted_frames: Option<u64>,
+    pub display_conversion_seconds: Option<f64>,
     pub workers: u32,
     pub monitoring: bool,
     pub completed_exports: u32,
@@ -437,7 +442,11 @@ struct Sampler {
 }
 
 impl Sampler {
-    fn report(&self, completed_exports: u32) -> BenchmarkTelemetry {
+    fn report(
+        &self,
+        completed_exports: u32,
+        display_counters: Option<super::meitu_display::DisplayCounters>,
+    ) -> BenchmarkTelemetry {
         let aggregates = self
             .aggregates
             .lock()
@@ -466,6 +475,10 @@ impl Sampler {
                 .wsa_vm_detected
                 .then_some(aggregates.wsa_vm_memory_mb.peak),
             wsa_vm_detected: aggregates.wsa_vm_detected,
+            display_acquired_frames: display_counters.map(|c| c.acquired_frames),
+            display_converted_frames: display_counters.map(|c| c.converted_frames),
+            display_conversion_seconds: display_counters
+                .map(|c| c.conversion_micros as f64 / 1_000_000.0),
             workers: self.workers,
             monitoring: self.monitoring,
             completed_exports,
@@ -604,7 +617,7 @@ pub fn benchmark_telemetry_start(workers: u32, monitoring: bool) -> Result<(), S
 pub fn benchmark_telemetry_sample() -> Result<BenchmarkTelemetry, String> {
     let slot = SAMPLER.lock().map_err(|error| error.to_string())?;
     let (sampler, _) = slot.as_ref().ok_or("Замер производительности не запущен")?;
-    Ok(sampler.report(0))
+    Ok(sampler.report(0, None))
 }
 
 #[tauri::command]
@@ -618,7 +631,9 @@ pub fn benchmark_telemetry_stop(completed_exports: u32) -> Result<BenchmarkTelem
         *stop = true;
     }
     let _ = handle.join();
-    let summary = sampler.report(completed_exports);
+    // Device-side counters are read once per run, at stop, not per frame.
+    let display_counters = super::meitu_live_capture::project_display_counters();
+    let summary = sampler.report(completed_exports, display_counters);
     // One structured summary line per run.
     eprintln!(
         "[benchmark.perf] {}",
@@ -638,6 +653,9 @@ pub fn benchmark_telemetry_stop(completed_exports: u32) -> Result<BenchmarkTelem
         "wsa_vm_memory_avg_mb": summary.wsa_vm_memory_avg_mb,
         "wsa_vm_memory_peak_mb": summary.wsa_vm_memory_peak_mb,
         "wsa_vm_detected": summary.wsa_vm_detected,
+            "display_acquired_frames": summary.display_acquired_frames,
+            "display_converted_frames": summary.display_converted_frames,
+            "display_conversion_seconds": summary.display_conversion_seconds,
             "completed_exports": summary.completed_exports,
             "photos_per_minute": summary.photos_per_minute,
         })

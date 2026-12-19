@@ -233,6 +233,11 @@ export interface BenchmarkTelemetry {
   wsaVmMemoryAvgMb: number | null;
   wsaVmMemoryPeakMb: number | null;
   wsaVmDetected: boolean;
+  // Device-side conversion counters, sampled once at stop; null when no
+  // project display was active for the run.
+  displayAcquiredFrames: number | null;
+  displayConvertedFrames: number | null;
+  displayConversionSeconds: number | null;
   workers: number;
   monitoring: boolean;
   completedExports: number;

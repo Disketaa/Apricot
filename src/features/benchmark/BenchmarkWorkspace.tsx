@@ -13,7 +13,13 @@ import {
   sampleBenchmarkTelemetry,
 } from "@shared/lib/tauri";
 import { studioAccentStyle } from "@shared/tokens/studioAccent";
-import { StudioButton, StudioSection, StudioSlider, StudioToggle } from "@shared/ui";
+import {
+  StudioButton,
+  StudioIconButton,
+  StudioSection,
+  StudioSlider,
+  StudioToggle,
+} from "@shared/ui";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { Play, Smartphone, Square, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -449,10 +455,14 @@ function WorkerPreview({
 
   return (
     <div className="flex min-w-0 flex-col gap-2">
-      <button
-        type="button"
+      <div
+        role="button"
+        tabIndex={0}
         title="Увеличить"
         onClick={onEnlarge}
+        onKeyDown={(event) => {
+          if (event.key === "Enter" || event.key === " ") onEnlarge();
+        }}
         className={`relative ${FRAME_ASPECT} w-full cursor-zoom-in overflow-hidden rounded-[8px] bg-[#1C1C1E] text-left ring-1 ring-inset transition-colors ${
           running ? "ring-[#FB9F3A]/60" : "ring-white/[0.08] hover:ring-white/25"
         }`}
@@ -478,7 +488,7 @@ function WorkerPreview({
             {STAGE_LABELS[state.stage]}
           </span>
         ) : null}
-      </button>
+      </div>
       {state ? (
         <div className="flex min-w-0 flex-col gap-0.5 px-1 text-[11px] text-white/60">
           <span className="truncate tabular-nums">
@@ -557,14 +567,7 @@ function PreviewLightbox({
       <div className="flex items-center gap-3 text-sm text-white/80">
         <span className="font-medium tabular-nums">{`Воркер ${index}`}</span>
         {state ? <span>{STAGE_LABELS[state.stage]}</span> : null}
-        <button
-          type="button"
-          aria-label="Закрыть"
-          className="rounded-full p-1 text-white/60 hover:text-white"
-          onClick={onClose}
-        >
-          <X size={20} strokeWidth={1.5} />
-        </button>
+        <StudioIconButton icon={X} label="Закрыть" variant="ghost" onClick={onClose} />
       </div>
       <div
         className={`relative ${FRAME_ASPECT} h-[80vh] w-auto overflow-hidden rounded-[8px] bg-[#1C1C1E] ring-1 ring-inset ring-white/[0.12]`}

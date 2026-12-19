@@ -12,11 +12,18 @@ public final class ApricotDisplay {
     private static final int WIDTH = 374;
     private static final int HEIGHT = 806;
     private static final long CAPTURE_TIMEOUT_NS = 2_000_000_000L;
+    // A monitoring probe may wait briefly for an in-flight conversion; the
+    // bound stays well below the consumer's 1 s socket read timeout. On a
+    // static screen no frame arrives and the probe answers UNCHANGED.
+    private static final long LATEST_FRESH_WAIT_NS = 250_000_000L;
 
     private static volatile boolean running = true;
     private static volatile String drainError;
     private static byte[] latestFrame;
-    private static long frameSequence;
+    // RGBA publishing is demand-driven: frames are acquired and closed
+    // continuously, but converted only for the initial frame and while a
+    // capture or preview request is armed.
+    private static final DemandTracker tracker = new DemandTracker();
 
     private static int flag(Class<?> type, String name) throws Exception {
         try {
@@ -104,15 +111,31 @@ public final class ApricotDisplay {
                     Thread.sleep(5);
                     continue;
                 }
+                long sequence;
+                boolean convert;
+                synchronized (ApricotDisplay.class) {
+                    sequence = tracker.onAcquired();
+                    convert = tracker.shouldConvert();
+                    ApricotDisplay.class.notifyAll();
+                }
+                if (!convert) {
+                    // Close promptly: an unconsumed frame must not hold the
+                    // producer's buffers and cause backpressure.
+                    image.getClass().getMethod("close").invoke(image);
+                    continue;
+                }
+                long start = System.nanoTime();
+                byte[] rgba;
                 try {
-                    byte[] rgba = toRgba(image);
-                    synchronized (ApricotDisplay.class) {
-                        latestFrame = rgba;
-                        frameSequence++;
-                        ApricotDisplay.class.notifyAll();
-                    }
+                    rgba = toRgba(image);
                 } finally {
                     image.getClass().getMethod("close").invoke(image);
+                }
+                long conversionNanos = System.nanoTime() - start;
+                synchronized (ApricotDisplay.class) {
+                    tracker.onPublished(sequence, conversionNanos);
+                    latestFrame = rgba;
+                    ApricotDisplay.class.notifyAll();
                 }
             } catch (Exception error) {
                 if (running) {
@@ -197,90 +220,19 @@ public final class ApricotDisplay {
             BufferedReader commands = new BufferedReader(new InputStreamReader(input, "UTF-8"));
             String command;
             while ((command = commands.readLine()) != null) {
-                if (command.startsWith("latest")) {
-                    // Non-blocking monitoring snapshot: report whatever frame is
-                    // cached right now without waiting for fresh content. The
-                    // consumer passes its last seen sequence; an older or equal
-                    // cached frame answers with a lightweight UNCHANGED header
-                    // instead of transferring the full RGBA payload again.
-                    long lastSequence = 0;
-                    if (!"latest".equals(command)) {
-                        String argument = command.substring("latest".length()).trim();
-                        if (argument.isEmpty()) {
-                            output.writeBytes("ERROR unsupported command\n");
-                            output.flush();
-                            continue;
-                        }
-                        try {
-                            lastSequence = Long.parseLong(argument);
-                        } catch (NumberFormatException error) {
-                            output.writeBytes("ERROR invalid latest sequence\n");
-                            output.flush();
-                            continue;
-                        }
-                    }
-                    byte[] frame;
-                    long sequence;
-                    synchronized (ApricotDisplay.class) {
-                        if (drainError != null) {
-                            output.writeBytes("ERROR ImageReader: " + drainError.replace('\n', ' ') + "\n");
-                            output.flush();
-                            continue;
-                        }
-                        frame = latestFrame;
-                        sequence = frameSequence;
-                    }
-                    if (frame == null) {
-                        output.writeBytes("EMPTY\n");
+                System.err.println("[apricot.display] cmd=" + command + " t=" + System.nanoTime());
+                try {
+                    handleCommand(command, output);
+                } catch (Throwable error) {
+                    // Report failures on the channel instead of silently
+                    // killing the session with no diagnostic on stderr.
+                    error.printStackTrace();
+                    try {
+                        output.writeBytes("ERROR handler: " + error + "\n");
                         output.flush();
-                        continue;
+                    } catch (Exception ignored) {
                     }
-                    if (sequence <= lastSequence) {
-                        output.writeBytes("UNCHANGED " + sequence + "\n");
-                        output.flush();
-                        continue;
-                    }
-                    output.writeBytes("FRAME " + sequence + " " + WIDTH + " " + HEIGHT + " " + frame.length + "\n");
-                    output.write(frame);
-                    output.flush();
-                    continue;
                 }
-                if (!"capture".equals(command)) {
-                    output.writeBytes("ERROR unsupported command\n");
-                    output.flush();
-                    continue;
-                }
-                long requestedAfter;
-                synchronized (ApricotDisplay.class) {
-                    requestedAfter = frameSequence;
-                }
-                byte[] frame;
-                long sequence;
-                synchronized (ApricotDisplay.class) {
-                    long deadline = System.nanoTime() + CAPTURE_TIMEOUT_NS;
-                    while (frameSequence <= requestedAfter && drainError == null && running) {
-                        long remaining = deadline - System.nanoTime();
-                        if (remaining <= 0) {
-                            break;
-                        }
-                        ApricotDisplay.class.wait(100);
-                    }
-                    if (drainError != null) {
-                        output.writeBytes("ERROR ImageReader: " + drainError.replace('\n', ' ') + "\n");
-                        output.flush();
-                        continue;
-                    }
-                    if (latestFrame == null) {
-                        output.writeBytes("ERROR timed out waiting for an ImageReader frame\n");
-                        output.flush();
-                        continue;
-                    }
-                    frame = latestFrame;
-                    sequence = frameSequence;
-                }
-                output.writeBytes("FRAME " + sequence + " " + WIDTH + " " + HEIGHT + " " + frame.length + "\n");
-                output.write(frame);
-                output.flush();
             }
         } finally {
             running = false;
@@ -298,5 +250,189 @@ public final class ApricotDisplay {
                 ApricotDisplay.class.notifyAll();
             }
         }
+    }
+
+    private static void handleCommand(String command, DataOutputStream output) throws Exception {
+        if (command.startsWith("latest")) {
+            // Non-blocking monitoring snapshot: report whatever frame is
+            // cached right now without waiting for fresh content. The
+            // consumer passes its last seen sequence; an older or equal
+            // cached frame answers with a lightweight UNCHANGED header
+            // instead of transferring the full RGBA payload again.
+            long lastSequence = 0;
+            if (!"latest".equals(command)) {
+                String argument = command.substring("latest".length()).trim();
+                if (argument.isEmpty()) {
+                    output.writeBytes("ERROR unsupported command\n");
+                    output.flush();
+                    return;
+                }
+                try {
+                    lastSequence = Long.parseLong(argument);
+                } catch (NumberFormatException error) {
+                    output.writeBytes("ERROR invalid latest sequence\n");
+                    output.flush();
+                    return;
+                }
+            }
+            byte[] frame;
+            long sequence;
+            synchronized (ApricotDisplay.class) {
+                if (drainError != null) {
+                    output.writeBytes("ERROR ImageReader: " + drainError.replace('\n', ' ') + "\n");
+                    output.flush();
+                    return;
+                }
+                if (latestFrame != null && tracker.publishedSequence() > lastSequence) {
+                    // Cached frame is already newer than what the
+                    // consumer saw: answer from the immutable cache
+                    // without any conversion.
+                    frame = latestFrame;
+                    sequence = tracker.publishedSequence();
+                } else {
+                    // Stale or missing cache: arm the drain so the
+                    // next acquired frame is converted, and wait
+                    // briefly for it (static screens answer UNCHANGED).
+                    tracker.arm();
+                    long deadline = System.nanoTime() + LATEST_FRESH_WAIT_NS;
+                    while ((latestFrame == null
+                            || tracker.publishedSequence() <= lastSequence)
+                            && drainError == null && running) {
+                        long remaining = deadline - System.nanoTime();
+                        // wait(0) means "wait forever" in Java: never pass a
+                        // sub-millisecond remainder as zero.
+                        long slice = Math.min(remaining, 50_000_000L) / 1_000_000L;
+                        if (slice <= 0) {
+                            break;
+                        }
+                        ApricotDisplay.class.wait(slice);
+                    }
+                    if (drainError != null) {
+                        output.writeBytes("ERROR ImageReader: " + drainError.replace('\n', ' ') + "\n");
+                        output.flush();
+                        return;
+                    }
+                    frame = latestFrame;
+                    sequence = tracker.publishedSequence();
+                    if (frame == null) {
+                        output.writeBytes("EMPTY\n");
+                        output.flush();
+                        return;
+                    }
+                    if (sequence <= lastSequence) {
+                        tracker.disarm();
+                        output.writeBytes("UNCHANGED " + sequence + "\n");
+                        output.flush();
+                        return;
+                    }
+                }
+            }
+            output.writeBytes("FRAME " + sequence + " " + WIDTH + " " + HEIGHT + " " + frame.length + "\n");
+            output.write(frame);
+            output.flush();
+            return;
+        }
+        if ("stats".equals(command)) {
+            // Aggregated device-side counters, read once after a benchmark
+            // run rather than per frame.
+            String stats;
+            synchronized (ApricotDisplay.class) {
+                stats = tracker.stats();
+            }
+            output.writeBytes(stats + "\n");
+            output.flush();
+            return;
+        }
+        if (!"capture".equals(command)) {
+            output.writeBytes("ERROR unsupported command\n");
+            output.flush();
+            return;
+        }
+        long requestedAfter;
+        synchronized (ApricotDisplay.class) {
+            requestedAfter = tracker.publishedSequence();
+            tracker.arm();
+        }
+        byte[] frame;
+        long sequence;
+        synchronized (ApricotDisplay.class) {
+            long deadline = System.nanoTime() + CAPTURE_TIMEOUT_NS;
+            while (tracker.publishedSequence() <= requestedAfter && drainError == null && running) {
+                long remaining = deadline - System.nanoTime();
+                // wait(0) means "wait forever" in Java: never pass a
+                // sub-millisecond remainder as zero.
+                long slice = Math.min(remaining, 50_000_000L) / 1_000_000L;
+                if (slice <= 0) {
+                    break;
+                }
+                ApricotDisplay.class.wait(slice);
+            }
+            if (drainError != null) {
+                output.writeBytes("ERROR ImageReader: " + drainError.replace('\n', ' ') + "\n");
+                output.flush();
+                return;
+            }
+            if (latestFrame == null) {
+                output.writeBytes("ERROR timed out waiting for an ImageReader frame\n");
+                output.flush();
+                return;
+            }
+            sequence = tracker.publishedSequence();
+            if (sequence <= requestedAfter) {
+                // Static screen fallback: no fresh frame arrived, keep
+                // the cached one and stop the armed conversion.
+                tracker.disarm();
+            }
+            frame = latestFrame;
+        }
+        output.writeBytes("FRAME " + sequence + " " + WIDTH + " " + HEIGHT + " " + frame.length + "\n");
+        output.write(frame);
+        output.flush();
+    }
+}
+
+// Guards are held by callers (ApricotDisplay.class monitor), so this class is
+// deliberately unsynchronized. Distinguish two sequences: acquired frames are
+// counted for every drained image, while only converted frames advance the
+// published RGBA sequence seen by consumers.
+final class DemandTracker {
+    private boolean armed;
+    private long acquiredSequence;
+    private long publishedSequence;
+    private long convertedFrames;
+    private long conversionNanos;
+
+    void arm() {
+        armed = true;
+    }
+
+    void disarm() {
+        armed = false;
+    }
+
+    boolean shouldConvert() {
+        // The initial frame is always converted so the first consumer sees
+        // content immediately; afterwards only armed requests convert.
+        return publishedSequence == 0 || armed;
+    }
+
+    long onAcquired() {
+        return ++acquiredSequence;
+    }
+
+    // Publishing is one-shot: the arm is consumed by the frame it produced.
+    void onPublished(long sequence, long nanos) {
+        publishedSequence = sequence;
+        convertedFrames++;
+        conversionNanos += nanos;
+        armed = false;
+    }
+
+    long publishedSequence() {
+        return publishedSequence;
+    }
+
+    String stats() {
+        return "STATS " + acquiredSequence + " " + convertedFrames + " " + conversionNanos;
     }
 }

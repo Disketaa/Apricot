@@ -22,6 +22,43 @@ static STAY_AWAKE: Mutex<Option<(usize, String)>> = Mutex::new(None);
 // Cached project frame: (width, height, rgba, sequence).
 type CachedFrame = (u32, u32, Vec<u8>, u64);
 
+// Aggregated device-side counters reported once after a benchmark run, not
+// per frame.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct DisplayCounters {
+    pub acquired_frames: u64,
+    pub converted_frames: u64,
+    pub conversion_micros: u64,
+}
+
+// Parses a "STATS <acquired> <converted> <conversion_nanos>" response line.
+fn parse_stats(header: &str) -> Result<DisplayCounters, String> {
+    let fields = header
+        .strip_prefix("STATS ")
+        .ok_or_else(|| format!("Unexpected ImageReader stats response: {header:?}"))?;
+    let mut fields = fields.split_whitespace();
+    let acquired_frames = fields
+        .next()
+        .ok_or("Missing ImageReader acquired count")?
+        .parse::<u64>()
+        .map_err(|error| format!("Invalid ImageReader acquired count: {error}"))?;
+    let converted_frames = fields
+        .next()
+        .ok_or("Missing ImageReader converted count")?
+        .parse::<u64>()
+        .map_err(|error| format!("Invalid ImageReader converted count: {error}"))?;
+    let conversion_nanos = fields
+        .next()
+        .ok_or("Missing ImageReader conversion time")?
+        .parse::<u64>()
+        .map_err(|error| format!("Invalid ImageReader conversion time: {error}"))?;
+    Ok(DisplayCounters {
+        acquired_frames,
+        converted_frames,
+        conversion_micros: conversion_nanos / 1000,
+    })
+}
+
 // Answer to a `latest` probe, filtered on the device side by the consumer's
 // last seen sequence.
 enum LatestSnapshot {
@@ -174,6 +211,35 @@ impl ProjectChannel {
             format!("ImageReader payload read: {error}")
         })?;
         Ok((width, height, rgba, sequence))
+    }
+
+    // Fetches the device-side aggregated counters (acquired frames, converted
+    // frames, total conversion time).
+    fn stats(&mut self) -> Result<DisplayCounters, String> {
+        if self.broken {
+            return Err("ImageReader capture channel is closed".into());
+        }
+        self.writer
+            .write_all(b"stats\n")
+            .and_then(|_| self.writer.flush())
+            .map_err(|error| {
+                self.broken = true;
+                format!("ImageReader stats write: {error}")
+            })?;
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(Duration::from_millis(1000)))
+            .map_err(|error| format!("ImageReader stats timeout: {error}"))?;
+        let mut header = String::new();
+        let read = self.reader.read_line(&mut header).map_err(|error| {
+            self.broken = true;
+            format!("ImageReader stats read: {error}")
+        })?;
+        if read == 0 {
+            self.broken = true;
+            return Err("ImageReader stats channel closed".into());
+        }
+        parse_stats(header.trim_end())
     }
 }
 
@@ -574,6 +640,14 @@ impl AndroidDisplay {
         self.drop_reason = "stop_display";
     }
 
+    // Aggregated device-side counters for the project display; None when this
+    // is not a project display.
+    pub fn project_counters(&self) -> Option<Result<DisplayCounters, String>> {
+        let channel = self.project_channel.as_ref()?;
+        let mut guard = channel.lock().ok()?;
+        Some(guard.stats())
+    }
+
     pub fn touch(&self, action: TouchAction, point: (i32, i32)) -> Result<(), String> {
         let mut socket = self.control.as_ref().ok_or("scrcpy control unavailable")?;
         socket
@@ -868,5 +942,86 @@ mod tests {
         assert_eq!(first.2, second.2);
         assert_eq!(display.latest.lock().unwrap().received, first_received);
         server.join().unwrap();
+    }
+
+    #[test]
+    fn stats_response_parses_aggregated_counters() {
+        let counters = parse_stats("STATS 1200 47 153000000").unwrap();
+        assert_eq!(counters.acquired_frames, 1200);
+        assert_eq!(counters.converted_frames, 47);
+        assert_eq!(counters.conversion_micros, 153_000);
+    }
+
+    #[test]
+    fn stats_response_rejects_unexpected_lines() {
+        for header in ["EMPTY", "UNCHANGED 5", "ERROR boom", "STATS 1 2"] {
+            assert!(parse_stats(header).is_err(), "{header} must not parse");
+        }
+    }
+
+    #[test]
+    fn project_counters_round_trip_over_scripted_channel() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut commands = BufReader::new(stream.try_clone().unwrap());
+            let mut command = String::new();
+            commands.read_line(&mut command).unwrap();
+            assert_eq!(command, "stats\n");
+            stream.write_all(b"STATS 10 3 4500000\n").unwrap();
+            stream.flush().unwrap();
+        });
+
+        let client = TcpStream::connect(address).unwrap();
+        let display = std::mem::ManuallyDrop::new(AndroidDisplay {
+            id: 1,
+            user_id: 0,
+            latest: Arc::default(),
+            adb: PathBuf::new(),
+            remote: String::new(),
+            port: None,
+            server: None,
+            socket: None,
+            control: None,
+            threads: Vec::new(),
+            keeps_device_awake: false,
+            started: Instant::now(),
+            drop_reason: "test",
+            project: true,
+            project_channel: Some(Mutex::new(ProjectChannel {
+                reader: BufReader::new(client.try_clone().unwrap()),
+                writer: client,
+                broken: false,
+            })),
+        });
+
+        let counters = display.project_counters().unwrap().unwrap();
+        assert_eq!(counters.acquired_frames, 10);
+        assert_eq!(counters.converted_frames, 3);
+        assert_eq!(counters.conversion_micros, 4_500);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn project_counters_absent_for_non_project_display() {
+        let display = std::mem::ManuallyDrop::new(AndroidDisplay {
+            id: 1,
+            user_id: 0,
+            latest: Arc::default(),
+            adb: PathBuf::new(),
+            remote: String::new(),
+            port: None,
+            server: None,
+            socket: None,
+            control: None,
+            threads: Vec::new(),
+            keeps_device_awake: false,
+            started: Instant::now(),
+            drop_reason: "test",
+            project: false,
+            project_channel: None,
+        });
+        assert!(display.project_counters().is_none());
     }
 }

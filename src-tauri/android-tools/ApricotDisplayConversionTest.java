@@ -198,5 +198,60 @@ public final class ApricotDisplayConversionTest {
 
         benchmark("legacy conversion", legacy);
         benchmark("current conversion", current);
+
+        demandTrackerChecks();
+    }
+
+    // Deterministic regression checks for the demand-driven conversion gate:
+    // acquired frames are always counted, RGBA conversion happens only for the
+    // initial frame and while armed, and publishing consumes the arm one-shot.
+    private static void demandTrackerChecks() {
+        DemandTracker tracker = new DemandTracker();
+
+        if (!tracker.shouldConvert()) {
+            throw new AssertionError("Initial frame must convert without a demand");
+        }
+        long first = tracker.onAcquired();
+        if (first != 1) {
+            throw new AssertionError("First acquired frame must have sequence 1");
+        }
+        tracker.onPublished(first, 1_000);
+        if (tracker.publishedSequence() != 1) {
+            throw new AssertionError("Published sequence must follow the acquired frame");
+        }
+        if (tracker.shouldConvert()) {
+            throw new AssertionError("Frames after the initial publish must not convert while disarmed");
+        }
+
+        // Acquired without demand: counted, not published.
+        if (tracker.onAcquired() != 2 || tracker.publishedSequence() != 1) {
+            throw new AssertionError("Undemanded frames must be counted but not published");
+        }
+
+        tracker.arm();
+        if (!tracker.shouldConvert()) {
+            throw new AssertionError("An armed request must convert the next frame");
+        }
+        long third = tracker.onAcquired();
+        tracker.onPublished(third, 2_000);
+        if (tracker.publishedSequence() != 3) {
+            throw new AssertionError("Published sequence must track the converted frame");
+        }
+        if (tracker.shouldConvert()) {
+            throw new AssertionError("Publishing must consume the arm one-shot");
+        }
+
+        // Disarm is idempotent and keeps the gate closed.
+        tracker.disarm();
+        if (tracker.shouldConvert()) {
+            throw new AssertionError("Disarm must keep conversion off");
+        }
+
+        String[] stats = tracker.stats().split(" ");
+        if (!"STATS".equals(stats[0]) || !"3".equals(stats[1]) || !"2".equals(stats[2])
+                || !"3000".equals(stats[3])) {
+            throw new AssertionError("Unexpected stats line: " + tracker.stats());
+        }
+        System.out.println("ok demand tracker gating and stats");
     }
 }

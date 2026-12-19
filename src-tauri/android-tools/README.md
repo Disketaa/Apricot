@@ -8,4 +8,4 @@ from source by Cargo. The bundled license files cover both upstream components.
 To rebuild the hierarchy helper with JDK and D8 8.3.37, run from src-tauri:
 
     javac --release 8 -d target/android-tools android-tools/ApricotHierarchy.java android-tools/ApricotDisplay.java
-    java -cp <path-to-r8.jar> com.android.tools.r8.D8 --min-api 33 --output resources/scrcpy/apricot-ui.jar target/android-tools/ApricotHierarchy.class target/android-tools/ApricotDisplay.class 'target/android-tools/ApricotDisplay$1.class'
+    java -cp <path-to-r8.jar> com.android.tools.r8.D8 --min-api 33 --output resources/scrcpy/apricot-ui.jar target/android-tools/ApricotHierarchy.class target/android-tools/ApricotDisplay.class 'target/android-tools/ApricotDisplay$1.class' target/android-tools/DemandTracker.class

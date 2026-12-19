@@ -261,6 +261,35 @@ pub(super) fn stop_all_displays() {
     }
 }
 
+// Aggregated counters across all project displays, summed for the benchmark
+// telemetry summary. None when no project display is active (for example when
+// benchmark monitoring is disabled or the session is not in project mode).
+pub(super) fn project_display_counters() -> Option<super::meitu_display::DisplayCounters> {
+    let mut total = super::meitu_display::DisplayCounters::default();
+    let mut found = false;
+    for slot in PROJECT_DISPLAYS.iter() {
+        let Ok(slot) = slot.lock() else {
+            continue;
+        };
+        let Some(display) = slot.as_ref() else {
+            continue;
+        };
+        match display.project_counters() {
+            Some(Ok(counters)) => {
+                total.acquired_frames += counters.acquired_frames;
+                total.converted_frames += counters.converted_frames;
+                total.conversion_micros += counters.conversion_micros;
+                found = true;
+            }
+            Some(Err(error)) => {
+                eprintln!("[android] display={} project counters: {error}", display.id);
+            }
+            None => {}
+        }
+    }
+    found.then_some(total)
+}
+
 // Keep the pixels and their decoder metadata from the same frame.
 pub(super) type TimedPixels = (i32, i32, Vec<u8>, u64, Option<Instant>);
 
