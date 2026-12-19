@@ -960,6 +960,32 @@ mod tests {
     }
 
     #[test]
+    fn frame_baseline_available_before_first_image_and_on_reused_display() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut commands = BufReader::new(stream.try_clone().unwrap());
+            for response in ["STATS 0 0 0\n", "STATS 42 3 1000\n"] {
+                let mut command = String::new();
+                commands.read_line(&mut command).unwrap();
+                assert_eq!(command, "stats\n");
+                stream.write_all(response.as_bytes()).unwrap();
+                stream.flush().unwrap();
+            }
+        });
+        let client = TcpStream::connect(address).unwrap();
+        let mut channel = ProjectChannel {
+            reader: BufReader::new(client.try_clone().unwrap()),
+            writer: client,
+            broken: false,
+        };
+        assert_eq!(channel.stats().unwrap().acquired_frames, 0);
+        assert_eq!(channel.stats().unwrap().acquired_frames, 42);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn project_counters_round_trip_over_scripted_channel() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();

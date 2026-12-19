@@ -290,6 +290,20 @@ pub(super) fn project_display_counters() -> Option<super::meitu_display::Display
     found.then_some(total)
 }
 
+// The acquired counter is also the ImageReader frame sequence. Unlike a
+// capture it is available before the display has produced its first frame.
+pub(super) fn project_frame_baseline() -> Result<u64, String> {
+    let slot = display_slot().lock().map_err(|error| error.to_string())?;
+    let display = slot.as_ref().ok_or("No active Meitu virtual display")?;
+    if !display.is_project() || display.user_id != super::meitu_worker::user() {
+        return Err("Meitu project display does not match worker".into());
+    }
+    let counters = display
+        .project_counters()
+        .ok_or("ImageReader counters unavailable")??;
+    Ok(counters.acquired_frames)
+}
+
 // Keep the pixels and their decoder metadata from the same frame.
 pub(super) type TimedPixels = (i32, i32, Vec<u8>, u64, Option<Instant>);
 

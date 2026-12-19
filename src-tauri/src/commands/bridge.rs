@@ -1311,14 +1311,17 @@ fn read_macro_editor_ui(adb: &Path, timeout: std::time::Duration) -> Option<Stri
 }
 
 fn read_macro_editor_ui_result(adb: &Path, timeout: Duration) -> Result<String, String> {
+    let target = hierarchy_target().ok_or("hierarchy has no matching display")?;
+    read_macro_editor_ui_for_target(adb, timeout, worker::index(), target)
+}
+
+fn read_macro_editor_ui_for_target(
+    adb: &Path,
+    timeout: Duration,
+    worker_id: usize,
+    (id, user_id, path): (u32, u32, String),
+) -> Result<String, String> {
     let mut cmd = adb_cmd(adb);
-    let Some((id, user_id, path)) = hierarchy_target() else {
-        diag(&format!(
-            "worker_id={} hierarchy: no matching display",
-            worker::index()
-        ));
-        return Err("hierarchy has no matching display".into());
-    };
     cmd.args([
         "shell",
         &format!("CLASSPATH={path}"),
@@ -1331,7 +1334,7 @@ fn read_macro_editor_ui_result(adb: &Path, timeout: Duration) -> Result<String, 
     if !result.success {
         let error = format!(
             "worker_id={} user_id={user_id} display_id={id} hierarchy timed_out={} duration_ms={} exit={:?}: {}",
-            worker::index(),
+            worker_id,
             result.timed_out,
             result.duration_ms,
             result.exit_code,
@@ -1343,7 +1346,7 @@ fn read_macro_editor_ui_result(adb: &Path, timeout: Duration) -> Result<String, 
     if !result.stdout.contains("</hierarchy>") {
         diag(&format!(
             "worker_id={} user_id={user_id} display_id={id} hierarchy incomplete duration_ms={} bytes={}",
-            worker::index(),
+            worker_id,
             result.duration_ms,
             result.stdout.len()
         ));
@@ -1369,11 +1372,40 @@ fn editor_state_after_hierarchy(
     }
 }
 
+fn frame_is_newer(
+    baseline: u64,
+    intent_started: Instant,
+    sequence: u64,
+    received: Option<Instant>,
+) -> bool {
+    sequence > baseline && received.is_some_and(|time| time >= intent_started)
+}
+
+// The scope joins the request before returning, so no response can escape into
+// another photo session. The target is captured on the originating worker.
+fn parallel_hierarchy_and_frame<H: Send, F>(
+    worker_id: usize,
+    target: Option<(u32, u32, String)>,
+    inspect: impl FnOnce(usize, Option<(u32, u32, String)>) -> H + Send,
+    capture: impl FnOnce() -> F,
+) -> (H, F) {
+    std::thread::scope(|scope| {
+        let pending = scope.spawn(move || inspect(worker_id, target));
+        let frame = capture();
+        (pending.join().expect("hierarchy thread panicked"), frame)
+    })
+}
+
 fn inspect_macro_editor_ui(
     adb: &Path,
     timeout: Duration,
+    worker_id: usize,
+    target: Option<(u32, u32, String)>,
 ) -> (Result<MacroEditorUi, String>, Option<String>) {
-    match read_macro_editor_ui_result(adb, timeout) {
+    match target
+        .ok_or_else(|| "hierarchy has no matching display".to_string())
+        .and_then(|target| read_macro_editor_ui_for_target(adb, timeout, worker_id, target))
+    {
         Ok(xml) => (hierarchy_ui_status(Some(&xml)), Some(xml)),
         Err(error) => (Err(error), None),
     }
@@ -2385,6 +2417,14 @@ pub async fn open_photo_in_meitu(
             )?;
             state.editor_window
         } else { None };
+        let frame_baseline = if project_scenario {
+            Some(meitu_live_capture::project_frame_baseline()?)
+        } else if small {
+            Some(meitu_live_capture::preview_sequence(capture_session_id.as_deref()
+                .ok_or("Для сценария требуется активная сессия захвата Meitu")?)?)
+        } else {
+            None
+        };
         let intent_started = std::time::Instant::now();
         diag(&format!(
             "{} Activity start uri={content_uri}", worker_context()
@@ -2457,12 +2497,18 @@ pub async fn open_photo_in_meitu(
             let mut last_unmet_condition = "IMGMainActivity not observed".to_string();
             let mut hierarchy_error = None;
             let mut last_ui_loading = false;
+            let mut hierarchy_observed_ready = false;
             let mut captured_ui_states = [false; 3];
             let mut consecutive_loading = 0usize;
+            let mut next_poll = Instant::now();
             while std::time::Instant::now() < deadline {
                 // Discard the checkpoint if the exact geometry or editor readiness is lost.
                 let checkpoint = preview_checkpoint.take();
-                std::thread::sleep(std::time::Duration::from_millis(250));
+                let delay = next_poll.saturating_duration_since(Instant::now());
+                if !delay.is_zero() {
+                    std::thread::sleep(delay);
+                }
+                next_poll = Instant::now() + Duration::from_millis(250);
                 if project_scenario {
                     check_project_runtime()?;
                 }
@@ -2519,6 +2565,7 @@ pub async fn open_photo_in_meitu(
                         }
 
                         if let Some(dialog) = state.blocking_dialog.as_deref() {
+                            hierarchy_observed_ready = false;
                             last_confirmed_state = EditorState::EditorBlockedByDialog;
                             last_unmet_condition = format!("close blocking dialog: {dialog}");
                             log_editor_state(
@@ -2549,6 +2596,7 @@ pub async fn open_photo_in_meitu(
                         }
 
                         if previous_editor.is_some() && state.editor_window == previous_editor {
+                            hierarchy_observed_ready = false;
                             previous = None;
                             continue;
                         }
@@ -2556,6 +2604,7 @@ pub async fn open_photo_in_meitu(
                             state.state,
                             EditorState::EditorMissing | EditorState::EditorInitializing
                         ) {
+                            hierarchy_observed_ready = false;
                             previous = None;
                             continue;
                         }
@@ -2578,12 +2627,58 @@ pub async fn open_photo_in_meitu(
                                     805,
                                 ));
                                 emit_open_stage("Проверка готовности редактора...", 65, 6);
+                                emit_open_stage("Стабилизация кадра фото...", 78, 4);
+                                let capture_sample = || {
+                                if project_scenario {
+                                    // Projects need the same editor-ready barrier without a live canvas.
+                                    let snapshot = meitu_live_capture::timed_pixels();
+                                    if let Some((w, h, buf, sequence, received)) = snapshot {
+                                        let now = Instant::now();
+                                        eprintln!(
+                                            "[readiness] {} frame_seq={sequence} received_since_intent_ms={:?} received_after_intent={} age_ms={:?} remaining_ms={}",
+                                            worker_context(),
+                                            received.and_then(|time| time.checked_duration_since(intent_started)).map(|d| d.as_millis()),
+                                            received.is_some_and(|time| time >= intent_started),
+                                            received.map(|time| now.saturating_duration_since(time).as_millis()),
+                                            deadline.saturating_duration_since(now).as_millis(),
+                                        );
+                                        if frame_is_newer(frame_baseline.unwrap_or(0), intent_started, sequence, received) {
+                                            center_patch(w, h, &buf, f).map(|patch| (sequence, patch))
+                                        } else {
+                                            None
+                                        }
+                                    } else {
+                                        eprintln!("[readiness] {} frame_snapshot=unavailable", worker_context());
+                                        None
+                                    }
+                                } else {
+                                    capture_session_id.as_deref().zip(checkpoint).and_then(|(id, sequence)| {
+                                        meitu_live_capture::macro_capture_center_patch(id, intent_started, sequence)
+                                    })
+                                }
+                                };
+                                let hierarchy_was_ready = hierarchy_observed_ready;
+                                let worker_id = worker::index();
+                                let target = hierarchy_target();
+                                let ui_timeout = deadline.saturating_duration_since(Instant::now())
+                                    .min(Duration::from_secs(COMMAND_TIMEOUT_SECS));
+                                if ui_timeout.is_zero() { break; }
+                                let hierarchy_started = Instant::now();
+                                let (inspected, sample) = if hierarchy_error.is_none() {
+                                    let (hierarchy, sample) = parallel_hierarchy_and_frame(
+                                        worker_id, target,
+                                        |worker_id, target| inspect_macro_editor_ui(&adb, ui_timeout, worker_id, target),
+                                        capture_sample,
+                                    );
+                                    (Some(hierarchy), sample)
+                                } else {
+                                    (None, capture_sample())
+                                };
                                 if hierarchy_error.is_none() {
                                     let ui_timeout = deadline.saturating_duration_since(std::time::Instant::now())
                                         .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
                                     if ui_timeout.is_zero() { break; }
-                                    let hierarchy_started = Instant::now();
-                                    let (hierarchy, xml) = inspect_macro_editor_ui(&adb, ui_timeout);
+                                    let (hierarchy, xml) = inspected.expect("hierarchy request was started");
                                     if project_scenario {
                                         if let Err(error) = &hierarchy && android_runtime_lost(error) {
                                             return Err(project_command_error(error.clone()));
@@ -2625,6 +2720,7 @@ pub async fn open_photo_in_meitu(
                                         editor_state_after_hierarchy(state.state, &hierarchy);
                                     match hierarchy {
                                         Ok(MacroEditorUi::RestoreDialog) => {
+                                            hierarchy_observed_ready = false;
                                             last_ui_loading = false;
                                             last_unmet_condition = "restore dialog is visible".into();
                                             log_editor_state(
@@ -2654,6 +2750,7 @@ pub async fn open_photo_in_meitu(
                                             continue;
                                         }
                                         Ok(MacroEditorUi::Loading) => {
+                                            hierarchy_observed_ready = false;
                                             last_ui_loading = true;
                                             last_confirmed_state = EditorState::EditorInitializing;
                                             last_unmet_condition = "editor UI controls are loading".into();
@@ -2661,6 +2758,7 @@ pub async fn open_photo_in_meitu(
                                             continue;
                                         }
                                         Ok(MacroEditorUi::Ready) => {
+                                            hierarchy_observed_ready = true;
                                             last_ui_loading = false;
                                             last_unmet_condition = if project_scenario {
                                                 "waiting for stable editor frame".into()
@@ -2680,34 +2778,13 @@ pub async fn open_photo_in_meitu(
                                         }
                                     }
                                 }
-                                emit_open_stage("Стабилизация кадра фото...", 78, 4);
-                                let remaining = deadline.saturating_duration_since(std::time::Instant::now())
-                                    .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
-                                if remaining.is_zero() { break; }
                                 preview_checkpoint = checkpoint;
-                                let sample = if project_scenario {
-                                    // Projects need the same editor-ready barrier without a live canvas.
-                                    let snapshot = meitu_live_capture::timed_pixels();
-                                    if let Some((w, h, buf, sequence, received)) = snapshot {
-                                        let now = Instant::now();
-                                        eprintln!(
-                                            "[readiness] {} frame_seq={sequence} received_since_intent_ms={:?} received_after_intent={} age_ms={:?} remaining_ms={}",
-                                            worker_context(),
-                                            received.and_then(|time| time.checked_duration_since(intent_started)).map(|d| d.as_millis()),
-                                            received.is_some_and(|time| time >= intent_started),
-                                            received.map(|time| now.saturating_duration_since(time).as_millis()),
-                                            deadline.saturating_duration_since(now).as_millis(),
-                                        );
-                                        center_patch(w, h, &buf, f).map(|patch| (0, patch))
-                                    } else {
-                                        eprintln!("[readiness] {} frame_snapshot=unavailable", worker_context());
-                                        None
-                                    }
-                                } else {
-                                    capture_session_id.as_deref().zip(checkpoint).and_then(|(id, sequence)| {
-                                        meitu_live_capture::macro_capture_center_patch(id, intent_started, sequence)
-                                    })
-                                };
+                                // A concurrent sample is usable only after an earlier
+                                // hierarchy confirmed the editor controls were ready.
+                                if !hierarchy_was_ready && hierarchy_error.is_none() {
+                                    previous = None;
+                                    continue;
+                                }
                                 let Some((sequence, patch)) = sample.filter(|(_, patch)| project_scenario || macro_photo_patch_is_ready(patch)) else {
                                     if hierarchy_error.is_none() {
                                         last_unmet_condition = "editor frame sample unavailable or not ready".into();
@@ -2746,6 +2823,7 @@ pub async fn open_photo_in_meitu(
                                 previous = Some((f, sequence, patch));
                             }
                             Some(f) => {
+                                hierarchy_observed_ready = false;
                                 last_actual = Some((f[2] - f[0], f[3] - f[1]));
                                 let message = format!(
                                     "{} размер Android-области Meitu: ожидался {}x{}, фактический {}x{}, surface={}, frame={f:?}",
@@ -2785,11 +2863,13 @@ pub async fn open_photo_in_meitu(
                                 previous = None;
                             }
                             None => {
+                                hierarchy_observed_ready = false;
                                 previous = None;
                             }
                         }
                     }
                     Err(e) => {
+                        hierarchy_observed_ready = false;
                         if project_scenario && android_runtime_lost(&e) {
                             return Err(project_command_error(e));
                         }
@@ -3773,6 +3853,57 @@ mod meitu_window_tests {
         let state =
             calibration_window_from_dump(&format!("{other_user}\n{other_display}"), 4, 10, true);
         assert_eq!(state.state, EditorState::EditorMissing);
+    }
+
+    #[test]
+    fn fresh_frame_baseline_rejects_stale_and_allows_static_fallback() {
+        let intent = Instant::now();
+        // An empty display has baseline zero and must still see its first frame.
+        assert!(!frame_is_newer(0, intent, 0, Some(intent)));
+        assert!(frame_is_newer(0, intent, 1, Some(intent)));
+        // A reused display must not accept its previous acquired frame.
+        assert!(!frame_is_newer(42, intent, 42, Some(intent)));
+        assert!(frame_is_newer(42, intent, 43, Some(intent)));
+        assert!(!frame_is_newer(7, intent, 7, Some(intent)));
+        assert!(!frame_is_newer(7, intent, 8, None));
+        assert!(!frame_is_newer(
+            7,
+            intent,
+            8,
+            intent.checked_sub(Duration::from_millis(1))
+        ));
+        assert!(frame_is_newer(7, intent, 8, Some(intent)));
+        // Reusing the established frame is valid on a static screen.
+        assert!(frame_is_newer(7, intent, 8, Some(intent)));
+    }
+
+    #[test]
+    fn parallel_hierarchy_keeps_worker_target_and_joins_each_session() {
+        let (started_tx, started_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let (result, frame) = parallel_hierarchy_and_frame(
+            2,
+            Some((14, 11, "worker-2.jar".into())),
+            move |worker, target| {
+                started_tx.send(()).unwrap();
+                release_rx.recv().unwrap();
+                (worker, target)
+            },
+            || {
+                started_rx.recv().unwrap();
+                release_tx.send(()).unwrap();
+                42
+            },
+        );
+        assert_eq!(frame, 42);
+        assert_eq!(result, (2, Some((14, 11, "worker-2.jar".into()))));
+        let (next, _) = parallel_hierarchy_and_frame(
+            3,
+            Some((15, 12, "worker-3.jar".into())),
+            |worker, target| (worker, target),
+            || (),
+        );
+        assert_eq!(next, (3, Some((15, 12, "worker-3.jar".into()))));
     }
 
     #[test]
