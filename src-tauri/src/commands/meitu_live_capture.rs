@@ -1,5 +1,5 @@
 use std::sync::Mutex;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use super::bridge::rel_pt;
 use super::meitu_control::TouchAction;
@@ -9,13 +9,25 @@ use super::meitu_video::{HEIGHT, WIDTH};
 static DISPLAY: Mutex<Option<AndroidDisplay>> = Mutex::new(None);
 static SECONDARY_DISPLAYS: [Mutex<Option<AndroidDisplay>>; super::meitu_worker::MAX_WORKERS - 1] =
     [const { Mutex::new(None) }; super::meitu_worker::MAX_WORKERS - 1];
+static PROJECT_DISPLAYS: [Mutex<Option<AndroidDisplay>>; super::meitu_worker::MAX_WORKERS] =
+    [const { Mutex::new(None) }; super::meitu_worker::MAX_WORKERS];
 static PREVIEW: Mutex<Option<Preview>> = Mutex::new(None);
-fn display_slot() -> &'static Mutex<Option<AndroidDisplay>> {
-    let index = super::meitu_worker::index();
+fn live_display_slot(index: usize) -> &'static Mutex<Option<AndroidDisplay>> {
     if index == 0 {
         &DISPLAY
     } else {
         &SECONDARY_DISPLAYS[index - 1]
+    }
+}
+fn project_display_slot(index: usize) -> &'static Mutex<Option<AndroidDisplay>> {
+    &PROJECT_DISPLAYS[index]
+}
+fn display_slot() -> &'static Mutex<Option<AndroidDisplay>> {
+    let index = super::meitu_worker::index();
+    if super::meitu_worker::project_mode() {
+        project_display_slot(index)
+    } else {
+        live_display_slot(index)
     }
 }
 
@@ -136,13 +148,23 @@ pub(super) fn ensure_display(adb: &std::path::Path) -> Result<(u32, bool), Strin
                 display.id, display.user_id
             ));
         }
+        if display.is_project() != super::meitu_worker::project_mode() {
+            return Err(format!(
+                "display={} backend does not match worker mode",
+                display.id
+            ));
+        }
         let frame = display.latest.lock().map_err(|e| e.to_string())?;
         if let Some(error) = &frame.error {
             return Err(format!("display={} video: {error}", display.id));
         }
         return Ok((display.id, false));
     }
-    let display = AndroidDisplay::start(adb, super::meitu_worker::user())?;
+    let display = if super::meitu_worker::project_mode() {
+        AndroidDisplay::start_project(adb, super::meitu_worker::user())?
+    } else {
+        AndroidDisplay::start(adb, super::meitu_worker::user())?
+    };
     let id = display.id;
     *slot = Some(display);
     Ok((id, true))
@@ -157,20 +179,33 @@ pub(super) fn display_id() -> Result<u32, String> {
         .ok_or_else(|| "No active Meitu virtual display".into())
 }
 
+fn display_video_error(
+    slot: &Mutex<Option<AndroidDisplay>>,
+    worker_id: usize,
+    project: bool,
+) -> Option<String> {
+    let slot = slot.lock().ok()?;
+    let display = slot.as_ref()?;
+    let frame = display.latest.lock().ok()?;
+    let error = frame.error.as_deref()?;
+    Some(format!(
+        "worker_id={worker_id} user_id={} display_id={} {} ended: {error}",
+        display.user_id,
+        display.id,
+        if project { "capture" } else { "video" }
+    ))
+}
+
 pub(super) fn project_video_error() -> Option<String> {
-    std::iter::once(&DISPLAY)
-        .chain(SECONDARY_DISPLAYS.iter())
-        .enumerate()
-        .find_map(|(worker_id, slot)| {
-            let slot = slot.lock().ok()?;
-            let display = slot.as_ref()?;
-            let frame = display.latest.lock().ok()?;
-            let error = frame.error.as_deref()?;
-            Some(format!(
-                "worker_id={worker_id} user_id={} display_id={} video ended: {error}",
-                display.user_id, display.id
-            ))
-        })
+    for worker_id in 0..super::meitu_worker::MAX_WORKERS {
+        if let Some(error) = display_video_error(live_display_slot(worker_id), worker_id, false) {
+            return Some(error);
+        }
+        if let Some(error) = display_video_error(project_display_slot(worker_id), worker_id, true) {
+            return Some(error);
+        }
+    }
+    None
 }
 
 pub(super) fn hierarchy_target() -> Option<(u32, u32, String)> {
@@ -185,8 +220,8 @@ pub(super) fn hierarchy_target() -> Option<(u32, u32, String)> {
 }
 
 #[track_caller]
-pub(super) fn stop_display() -> bool {
-    let display = display_slot().lock().ok().and_then(|mut slot| slot.take());
+fn stop_slot(slot: &Mutex<Option<AndroidDisplay>>) -> bool {
+    let display = slot.lock().ok().and_then(|mut slot| slot.take());
     if let Some(mut display) = display {
         eprintln!(
             "[android] display={} stop requested by {}",
@@ -200,18 +235,41 @@ pub(super) fn stop_display() -> bool {
     }
 }
 
-pub(super) fn pixels() -> Option<(i32, i32, Vec<u8>)> {
-    let slot = display_slot().lock().ok()?;
-    let latest = slot.as_ref()?.latest.lock().ok()?;
-    (!latest.rgba.is_empty()).then(|| (WIDTH as i32, HEIGHT as i32, latest.rgba.clone()))
+pub(super) fn stop_display() -> bool {
+    stop_slot(display_slot())
+}
+
+pub(super) fn stop_project_display() -> bool {
+    stop_slot(project_display_slot(super::meitu_worker::index()))
+}
+
+pub(super) fn has_display() -> bool {
+    (0..super::meitu_worker::MAX_WORKERS).any(|worker_id| {
+        live_display_slot(worker_id)
+            .lock()
+            .is_ok_and(|slot| slot.is_some())
+            || project_display_slot(worker_id)
+                .lock()
+                .is_ok_and(|slot| slot.is_some())
+    })
+}
+
+pub(super) fn stop_all_displays() {
+    for worker_id in 0..super::meitu_worker::MAX_WORKERS {
+        stop_slot(live_display_slot(worker_id));
+        stop_slot(project_display_slot(worker_id));
+    }
 }
 
 // Keep the pixels and their decoder metadata from the same frame.
 pub(super) type TimedPixels = (i32, i32, Vec<u8>, u64, Option<Instant>);
 
-pub(super) fn timed_pixels() -> Option<TimedPixels> {
-    let slot = display_slot().lock().ok()?;
-    let latest = slot.as_ref()?.latest.lock().ok()?;
+fn display_pixels(display: &AndroidDisplay, timeout: Duration) -> Option<TimedPixels> {
+    if display.is_project() {
+        let (width, height, rgba, sequence) = display.capture(timeout).ok()?;
+        return Some((width, height, rgba, sequence, Some(Instant::now())));
+    }
+    let latest = display.latest.lock().ok()?;
     (!latest.rgba.is_empty()).then(|| {
         (
             WIDTH as i32,
@@ -221,6 +279,20 @@ pub(super) fn timed_pixels() -> Option<TimedPixels> {
             latest.received,
         )
     })
+}
+
+pub(super) fn pixels_timeout(timeout: Duration) -> Option<(i32, i32, Vec<u8>)> {
+    let slot = display_slot().lock().ok()?;
+    display_pixels(slot.as_ref()?, timeout).map(|(width, height, rgba, _, _)| (width, height, rgba))
+}
+
+pub(super) fn pixels() -> Option<(i32, i32, Vec<u8>)> {
+    pixels_timeout(Duration::from_secs(10))
+}
+
+pub(super) fn timed_pixels() -> Option<TimedPixels> {
+    let slot = display_slot().lock().ok()?;
+    display_pixels(slot.as_ref()?, Duration::from_secs(10))
 }
 
 pub(crate) fn macro_capture_set_editor_frame(id: &str, frame: [i32; 4]) -> Option<bool> {

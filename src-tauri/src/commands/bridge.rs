@@ -131,7 +131,8 @@ fn project_command_error(error: String) -> String {
 }
 
 use super::meitu_live_capture::{
-    self, EDITOR_FRAME, display_id, ensure_display, hierarchy_target, pixels, stop_display,
+    self, EDITOR_FRAME, display_id, ensure_display, hierarchy_target, pixels, pixels_timeout,
+    stop_display,
 };
 use super::meitu_worker as worker;
 
@@ -302,7 +303,7 @@ fn project_worker_phase<T>(
     stage: &str,
     phase: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
-    let _scope = worker::enter(Some(worker_id))?;
+    let _scope = worker::enter_project(Some(worker_id))?;
     let result = worker::operation(&MEITU_OPERATION)
         .try_lock()
         .map_err(|_| "Meitu operation already in progress".to_owned())
@@ -319,7 +320,7 @@ fn project_preparation_error(stage: &str, error: String) -> String {
 #[tauri::command]
 pub async fn start_meitu_project_batch(project_worker: Option<usize>) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let _scope = worker::enter(project_worker)?;
+        let _scope = worker::enter_project(project_worker)?;
         let _operation = worker::operation(&MEITU_OPERATION)
             .try_lock()
             .map_err(|_| "Meitu operation already in progress")?;
@@ -422,7 +423,7 @@ pub async fn prepare_meitu_project_batch(
 #[tauri::command]
 pub async fn confirm_meitu_project_export(project_worker: Option<usize>) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let _scope = worker::enter(project_worker)?;
+        let _scope = worker::enter_project(project_worker)?;
         let result = (|| -> Result<(), String> {
             let _operation = worker::operation(&MEITU_OPERATION)
                 .try_lock()
@@ -459,7 +460,7 @@ pub async fn confirm_meitu_project_export(project_worker: Option<usize>) -> Resu
 #[tauri::command]
 pub async fn finish_meitu_project_batch(project_worker: Option<usize>) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let _scope = worker::enter(project_worker)?;
+        let _scope = worker::enter_project(project_worker)?;
         let _operation = worker::operation(&MEITU_OPERATION)
             .try_lock()
             .map_err(|_| "Meitu operation already in progress")?;
@@ -565,18 +566,20 @@ pub(crate) fn stop_meitu_on_exit() {
             {
                 worker::release_profile();
             }
+            meitu_live_capture::stop_project_display();
         }
     }
     let Ok(_operation) = MEITU_OPERATION.try_lock() else {
         return;
     };
-    if ensure_other_workers_idle().is_err() || display_id().is_err() {
+    if ensure_other_workers_idle().is_err() || !meitu_live_capture::has_display() {
         return;
     }
     match force_stop_meitu().and_then(|_| cleanup_batch_inputs()) {
         Ok(()) => diag("Meitu stopped on Apricot exit"),
         Err(error) => diag(&format!("Meitu stop on exit failed: {error}")),
     }
+    meitu_live_capture::stop_all_displays();
 }
 
 fn ensure_meitu_running(adb: &Path) -> Result<bool, String> {
@@ -739,8 +742,8 @@ pub(crate) fn capture_rgba(adb: &Path) -> Option<(i32, i32, Vec<u8>)> {
     capture_rgba_timeout(adb, std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS))
 }
 
-fn capture_rgba_timeout(_adb: &Path, _timeout: Duration) -> Option<(i32, i32, Vec<u8>)> {
-    pixels()
+fn capture_rgba_timeout(_adb: &Path, timeout: Duration) -> Option<(i32, i32, Vec<u8>)> {
+    pixels_timeout(timeout)
 }
 fn find_retouch_button_center(adb: &Path, frame: [i32; 4]) -> Option<(i32, i32)> {
     let (w, h, buf) = capture_rgba(adb)?;
@@ -2059,7 +2062,11 @@ pub async fn open_photo_in_meitu(
         None
     };
     let result = tauri::async_runtime::spawn_blocking(move || {
-        let _scope = worker::enter(project_worker.filter(|_| project_scenario))?;
+        let _scope = if project_scenario {
+            worker::enter_project(project_worker)?
+        } else {
+            worker::enter(project_worker.filter(|_| project_scenario))?
+        };
         let _operation = worker::operation(&MEITU_OPERATION).try_lock().map_err(|_| "Meitu operation already in progress")?;
         let _system = PROJECT_SYSTEM_OPERATION
             .write()
@@ -2826,7 +2833,7 @@ pub async fn open_photo_in_meitu(
 
     let result = if project_scenario {
         result.map_err(|error| {
-            let _scope = worker::enter(project_worker).ok();
+            let _scope = worker::enter_project(project_worker).ok();
             project_command_error(error)
         })
     } else {
@@ -2902,7 +2909,11 @@ pub async fn save_meitu_photo(
     use tauri::Manager;
     let diagnostic_root = app.path().app_log_dir().ok();
     tauri::async_runtime::spawn_blocking(move || {
-        let _scope = worker::enter(project_worker.filter(|_| project_scenario))?;
+        let _scope = if project_scenario {
+            worker::enter_project(project_worker)?
+        } else {
+            worker::enter(project_worker.filter(|_| project_scenario))?
+        };
         let result = (|| -> Result<MeituProcessResult, String> {
             worker::require_profile()?;
             let _operation = worker::operation(&MEITU_OPERATION)
@@ -3174,7 +3185,11 @@ pub async fn replay_meitu_macro(
     project_worker: Option<usize>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
-        let _scope = worker::enter(project_worker)?;
+        let _scope = if project_worker.is_some() {
+            worker::enter_project(project_worker)?
+        } else {
+            worker::enter(project_worker)?
+        };
         worker::require_profile()?;
         let _operation = worker::operation(&MEITU_OPERATION).try_lock().map_err(|_| "Meitu operation already in progress")?;
         let _system = PROJECT_SYSTEM_OPERATION

@@ -18,6 +18,77 @@ pub(super) const HIERARCHY_CLASS: &str = "ApricotHierarchy";
 const STAY_AWAKE_SETTING: &str = "stay_on_while_plugged_in";
 static STAY_AWAKE: Mutex<Option<(usize, String)>> = Mutex::new(None);
 
+struct ProjectChannel {
+    reader: BufReader<TcpStream>,
+    writer: TcpStream,
+    broken: bool,
+}
+
+impl ProjectChannel {
+    fn capture(&mut self, timeout: Duration) -> Result<(u32, u32, Vec<u8>, u64), String> {
+        if self.broken {
+            return Err("ImageReader capture channel is closed".into());
+        }
+        self.writer
+            .write_all(b"capture\n")
+            .and_then(|_| self.writer.flush())
+            .map_err(|error| {
+                self.broken = true;
+                format!("ImageReader capture write: {error}")
+            })?;
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(timeout))
+            .map_err(|error| format!("ImageReader capture timeout: {error}"))?;
+        let mut header = String::new();
+        let read = self.reader.read_line(&mut header).map_err(|error| {
+            self.broken = true;
+            format!("ImageReader capture read: {error}")
+        })?;
+        if read == 0 {
+            self.broken = true;
+            return Err("ImageReader capture channel closed".into());
+        }
+        let header = header.trim_end();
+        if let Some(error) = header.strip_prefix("ERROR ") {
+            return Err(error.to_owned());
+        }
+        let fields = header
+            .strip_prefix("FRAME ")
+            .ok_or_else(|| format!("Unexpected ImageReader response: {header:?}"))?;
+        let mut fields = fields.split_whitespace();
+        let sequence = fields
+            .next()
+            .ok_or("Missing ImageReader sequence")?
+            .parse::<u64>()
+            .map_err(|error| format!("Invalid ImageReader sequence: {error}"))?;
+        let width = fields
+            .next()
+            .ok_or("Missing ImageReader width")?
+            .parse::<u32>()
+            .map_err(|error| format!("Invalid ImageReader width: {error}"))?;
+        let height = fields
+            .next()
+            .ok_or("Missing ImageReader height")?
+            .parse::<u32>()
+            .map_err(|error| format!("Invalid ImageReader height: {error}"))?;
+        let length = fields
+            .next()
+            .ok_or("Missing ImageReader payload length")?
+            .parse::<usize>()
+            .map_err(|error| format!("Invalid ImageReader payload length: {error}"))?;
+        if length > 16 * 1024 * 1024 {
+            return Err(format!("ImageReader payload is too large: {length}"));
+        }
+        let mut rgba = vec![0; length];
+        self.reader.read_exact(&mut rgba).map_err(|error| {
+            self.broken = true;
+            format!("ImageReader payload read: {error}")
+        })?;
+        Ok((width, height, rgba, sequence))
+    }
+}
+
 pub(super) struct AndroidDisplay {
     pub id: u32,
     pub user_id: u32,
@@ -32,6 +103,8 @@ pub(super) struct AndroidDisplay {
     keeps_device_awake: bool,
     started: Instant,
     drop_reason: &'static str,
+    project: bool,
+    project_channel: Option<Mutex<ProjectChannel>>,
 }
 
 impl AndroidDisplay {
@@ -56,6 +129,8 @@ impl AndroidDisplay {
             keeps_device_awake: false,
             started: Instant::now(),
             drop_reason: "initialization_incomplete",
+            project: false,
+            project_channel: None,
         };
         let initialized: Result<(), String> = (|| {
             let resource = std::env::temp_dir().join(format!("apricot-scrcpy-{scid}.jar"));
@@ -190,6 +265,165 @@ impl AndroidDisplay {
         Ok(display)
     }
 
+    pub fn start_project(adb: &Path, user_id: u32) -> Result<Self, String> {
+        let nonce = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map_err(|error| error.to_string())?
+            .subsec_nanos()
+            & 0x7fff_ffff;
+        let scid = format!("{nonce:08x}");
+        let socket_name = format!("apricot_display_{scid}");
+        let mut display = Self {
+            id: 0,
+            user_id,
+            latest: Arc::default(),
+            adb: adb.to_owned(),
+            remote: format!("/data/local/tmp/apricot-scrcpy-{scid}.jar"),
+            port: None,
+            server: None,
+            socket: None,
+            control: None,
+            threads: Vec::new(),
+            keeps_device_awake: false,
+            started: Instant::now(),
+            drop_reason: "initialization_incomplete",
+            project: true,
+            project_channel: None,
+        };
+        let initialized: Result<(), String> = (|| {
+            let resource = std::env::temp_dir().join(format!("apricot-scrcpy-{scid}.jar"));
+            std::fs::write(
+                &resource,
+                include_bytes!("../../resources/scrcpy/scrcpy-server"),
+            )
+            .map_err(|error| error.to_string())?;
+            let pushed = display.command(&["push", &resource.to_string_lossy(), &display.remote]);
+            let _ = std::fs::remove_file(&resource);
+            pushed?;
+            let hierarchy = resource.with_extension("ui.jar");
+            std::fs::write(
+                &hierarchy,
+                include_bytes!("../../resources/scrcpy/apricot-ui.jar"),
+            )
+            .map_err(|error| error.to_string())?;
+            let pushed = display.command(&[
+                "push",
+                &hierarchy.to_string_lossy(),
+                &display.hierarchy_path(),
+            ]);
+            let _ = std::fs::remove_file(hierarchy);
+            pushed?;
+
+            let port = display
+                .command(&["forward", "tcp:0", &format!("localabstract:{socket_name}")])
+                .map_err(|error| format!("ADB forward: {error}"))?
+                .trim()
+                .parse::<u16>()
+                .map_err(|error| format!("ADB forward port: {error}"))?;
+            display.port = Some(port);
+            let classpath = format!("{}:{}", display.hierarchy_path(), display.remote);
+            let mut server = adb_cmd(adb)
+                .args([
+                    "shell",
+                    &format!("CLASSPATH={classpath}"),
+                    "app_process",
+                    "/",
+                    "ApricotDisplay",
+                    &socket_name,
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|error| format!("Starting ImageReader display: {error}"))?;
+            let stderr = server.stderr.take().expect("piped display stderr");
+            display.server = Some(server);
+            display.threads.push(thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    eprintln!("[android] ImageReader display stderr: {line}");
+                }
+            }));
+
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let (reader, writer, id) = loop {
+                if let Ok(writer) = TcpStream::connect_timeout(
+                    &([127, 0, 0, 1], port).into(),
+                    Duration::from_millis(300),
+                ) {
+                    writer
+                        .set_read_timeout(Some(Duration::from_millis(500)))
+                        .map_err(|error| error.to_string())?;
+                    let mut reader =
+                        BufReader::new(writer.try_clone().map_err(|error| error.to_string())?);
+                    let mut header = String::new();
+                    if reader.read_line(&mut header).is_ok()
+                        && let Some(id) = header
+                            .trim_end()
+                            .strip_prefix("APRICOT_DISPLAY ")
+                            .and_then(|value| value.parse::<u32>().ok())
+                            .filter(|id| *id != 0)
+                    {
+                        break (reader, writer, id);
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return Err("Timed out connecting to ImageReader display".into());
+                }
+                thread::sleep(Duration::from_millis(50));
+            };
+            display.id = id;
+            display.project_channel = Some(Mutex::new(ProjectChannel {
+                reader,
+                writer,
+                broken: false,
+            }));
+            display.keep_awake()?;
+            Ok(())
+        })();
+        if let Err(error) = initialized {
+            eprintln!(
+                "[android] display={} user={} ImageReader initialization failed before cleanup: {error}",
+                display.id, display.user_id
+            );
+            return Err(error);
+        }
+        display.drop_reason = "session_released";
+        Ok(display)
+    }
+
+    pub fn is_project(&self) -> bool {
+        self.project
+    }
+
+    pub fn capture(&self, timeout: Duration) -> Result<(i32, i32, Vec<u8>, u64), String> {
+        if !self.project {
+            return Err("Live display does not use ImageReader capture".into());
+        }
+        let result = self
+            .project_channel
+            .as_ref()
+            .ok_or("ImageReader capture channel is unavailable")?
+            .lock()
+            .map_err(|error| error.to_string())?
+            .capture(timeout);
+        match result {
+            Ok((width, height, rgba, sequence)) => {
+                if let Ok(mut frame) = self.latest.lock() {
+                    frame.sequence = sequence;
+                    frame.received = Some(Instant::now());
+                    frame.error = None;
+                }
+                Ok((width as i32, height as i32, rgba, sequence))
+            }
+            Err(error) => {
+                if let Ok(mut frame) = self.latest.lock() {
+                    frame.error = Some(error.clone());
+                }
+                Err(format!("display={} capture: {error}", self.id))
+            }
+        }
+    }
+
     pub(super) fn mark_stopped(&mut self) {
         self.drop_reason = "stop_display";
     }
@@ -268,6 +502,11 @@ impl Drop for AndroidDisplay {
                 .as_millis(),
             std::thread::panicking()
         );
+        if let Some(channel) = self.project_channel.take()
+            && let Ok(channel) = channel.into_inner()
+        {
+            drop(channel);
+        }
         if let Some(socket) = self.control.take() {
             let _ = socket.shutdown(Shutdown::Both);
         }

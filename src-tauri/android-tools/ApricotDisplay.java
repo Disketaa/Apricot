@@ -1,0 +1,211 @@
+import java.io.BufferedReader;
+import java.io.DataOutputStream;
+import java.io.InputStream;
+import java.io.InputStreamReader;
+import java.io.OutputStream;
+import java.lang.reflect.Array;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Method;
+import java.nio.ByteBuffer;
+
+public final class ApricotDisplay {
+    private static final int WIDTH = 374;
+    private static final int HEIGHT = 806;
+    private static final long CAPTURE_TIMEOUT_NS = 2_000_000_000L;
+
+    private static volatile boolean running = true;
+    private static volatile String drainError;
+    private static byte[] latestFrame;
+    private static long frameSequence;
+
+    private static int flag(Class<?> type, String name) throws Exception {
+        try {
+            return type.getField(name).getInt(null);
+        } catch (NoSuchFieldException ignored) {
+            return 0;
+        }
+    }
+
+    private static byte[] toRgba(Object image) throws Exception {
+        int width = ((Integer) image.getClass().getMethod("getWidth").invoke(image)).intValue();
+        int height = ((Integer) image.getClass().getMethod("getHeight").invoke(image)).intValue();
+        Object planes = image.getClass().getMethod("getPlanes").invoke(image);
+        Object plane = Array.get(planes, 0);
+        ByteBuffer buffer = (ByteBuffer) plane.getClass().getMethod("getBuffer").invoke(plane);
+        int pixelStride = ((Integer) plane.getClass().getMethod("getPixelStride").invoke(plane)).intValue();
+        int rowStride = ((Integer) plane.getClass().getMethod("getRowStride").invoke(plane)).intValue();
+        if (pixelStride < 4) {
+            throw new IllegalStateException("Unexpected ImageReader pixel stride: " + pixelStride);
+        }
+        byte[] rgba = new byte[width * height * 4];
+        for (int y = 0; y < height; y++) {
+            int source = y * rowStride;
+            int destination = y * width * 4;
+            for (int x = 0; x < width; x++) {
+                int input = source + x * pixelStride;
+                int output = destination + x * 4;
+                rgba[output] = buffer.get(input);
+                rgba[output + 1] = buffer.get(input + 1);
+                rgba[output + 2] = buffer.get(input + 2);
+                rgba[output + 3] = buffer.get(input + 3);
+            }
+        }
+        return rgba;
+    }
+
+    private static void drainImages(Object reader, Method acquire) {
+        while (running) {
+            try {
+                Object image = acquire.invoke(reader);
+                if (image == null) {
+                    Thread.sleep(5);
+                    continue;
+                }
+                try {
+                    byte[] rgba = toRgba(image);
+                    synchronized (ApricotDisplay.class) {
+                        latestFrame = rgba;
+                        frameSequence++;
+                        ApricotDisplay.class.notifyAll();
+                    }
+                } finally {
+                    image.getClass().getMethod("close").invoke(image);
+                }
+            } catch (Exception error) {
+                if (running) {
+                    drainError = error.toString();
+                    synchronized (ApricotDisplay.class) {
+                        ApricotDisplay.class.notifyAll();
+                    }
+                }
+                return;
+            }
+        }
+    }
+
+    private static int flagValue(Class<?> type, String name) {
+        try {
+            return flag(type, name);
+        } catch (Exception error) {
+            throw new IllegalStateException(error);
+        }
+    }
+
+    public static void main(String[] args) throws Exception {
+        if (args.length != 1) {
+            throw new IllegalArgumentException("Expected one local socket name");
+        }
+        Class.forName("android.os.Looper").getMethod("prepare").invoke(null);
+        Class<?> readerClass = Class.forName("android.media.ImageReader");
+        Object reader = readerClass.getMethod("newInstance", int.class, int.class, int.class, int.class)
+                .invoke(null, WIDTH, HEIGHT, 1, 2);
+        Object virtualDisplay = null;
+        Object client = null;
+        try {
+            Class<?> surfaceClass = Class.forName("android.view.Surface");
+            Object surface = readerClass.getMethod("getSurface").invoke(reader);
+            Class<?> fakeContextClass = Class.forName("com.genymobile.scrcpy.FakeContext");
+            Object context = fakeContextClass.getMethod("get").invoke(null);
+            Class<?> contextClass = Class.forName("android.content.Context");
+            Class<?> displayManagerClass = Class.forName("android.hardware.display.DisplayManager");
+            Constructor<?> constructor = displayManagerClass.getDeclaredConstructor(contextClass);
+            constructor.setAccessible(true);
+            Object manager = constructor.newInstance(context);
+
+            int flags = flagValue(displayManagerClass, "VIRTUAL_DISPLAY_FLAG_PUBLIC")
+                    | flagValue(displayManagerClass, "VIRTUAL_DISPLAY_FLAG_PRESENTATION")
+                    | flagValue(displayManagerClass, "VIRTUAL_DISPLAY_FLAG_SUPPORTS_TOUCH")
+                    | flagValue(displayManagerClass, "VIRTUAL_DISPLAY_FLAG_ROTATES_WITH_CONTENT")
+                    | flagValue(displayManagerClass, "VIRTUAL_DISPLAY_FLAG_OWN_CONTENT_ONLY")
+                    | flagValue(displayManagerClass, "VIRTUAL_DISPLAY_FLAG_TRUSTED")
+                    | flagValue(displayManagerClass, "VIRTUAL_DISPLAY_FLAG_OWN_DISPLAY_GROUP")
+                    | flagValue(displayManagerClass, "VIRTUAL_DISPLAY_FLAG_ALWAYS_UNLOCKED")
+                    | flagValue(displayManagerClass, "VIRTUAL_DISPLAY_FLAG_TOUCH_FEEDBACK_DISABLED");
+            Method create = displayManagerClass.getMethod(
+                    "createVirtualDisplay", String.class, int.class, int.class, int.class,
+                    surfaceClass, int.class);
+            virtualDisplay = create.invoke(manager, "ApricotProject", WIDTH, HEIGHT, 160, surface, flags);
+            Object display = virtualDisplay.getClass().getMethod("getDisplay").invoke(virtualDisplay);
+            int id = ((Integer) display.getClass().getMethod("getDisplayId").invoke(display)).intValue();
+
+            Method acquire = readerClass.getMethod("acquireLatestImage");
+            Thread drain = new Thread(new Runnable() {
+                public void run() {
+                    drainImages(reader, acquire);
+                }
+            }, "apricot-image-reader");
+            drain.setDaemon(true);
+            drain.start();
+
+            Class<?> serverSocketClass = Class.forName("android.net.LocalServerSocket");
+            Object serverSocket = serverSocketClass.getConstructor(String.class).newInstance(args[0]);
+            try {
+                client = serverSocketClass.getMethod("accept").invoke(serverSocket);
+            } finally {
+                serverSocketClass.getMethod("close").invoke(serverSocket);
+            }
+            Class<?> localSocketClass = Class.forName("android.net.LocalSocket");
+            InputStream input = (InputStream) localSocketClass.getMethod("getInputStream").invoke(client);
+            OutputStream outputStream = (OutputStream) localSocketClass.getMethod("getOutputStream").invoke(client);
+            DataOutputStream output = new DataOutputStream(outputStream);
+            output.writeBytes("APRICOT_DISPLAY " + id + "\n");
+            output.flush();
+
+            BufferedReader commands = new BufferedReader(new InputStreamReader(input, "UTF-8"));
+            String command;
+            while ((command = commands.readLine()) != null) {
+                if (!"capture".equals(command)) {
+                    output.writeBytes("ERROR unsupported command\n");
+                    output.flush();
+                    continue;
+                }
+                long requestedAfter;
+                synchronized (ApricotDisplay.class) {
+                    requestedAfter = frameSequence;
+                }
+                byte[] frame;
+                long sequence;
+                synchronized (ApricotDisplay.class) {
+                    long deadline = System.nanoTime() + CAPTURE_TIMEOUT_NS;
+                    while (frameSequence <= requestedAfter && drainError == null && running) {
+                        long remaining = deadline - System.nanoTime();
+                        if (remaining <= 0) {
+                            break;
+                        }
+                        ApricotDisplay.class.wait(100);
+                    }
+                    if (drainError != null) {
+                        output.writeBytes("ERROR ImageReader: " + drainError.replace('\n', ' ') + "\n");
+                        output.flush();
+                        continue;
+                    }
+                    if (frameSequence <= requestedAfter) {
+                        output.writeBytes("ERROR timed out waiting for a fresh ImageReader frame\n");
+                        output.flush();
+                        continue;
+                    }
+                    frame = latestFrame;
+                    sequence = frameSequence;
+                }
+                output.writeBytes("FRAME " + sequence + " " + WIDTH + " " + HEIGHT + " " + frame.length + "\n");
+                output.write(frame);
+                output.flush();
+            }
+        } finally {
+            running = false;
+            if (client != null) {
+                try {
+                    Class.forName("android.net.LocalSocket").getMethod("close").invoke(client);
+                } catch (Exception ignored) {
+                }
+            }
+            if (virtualDisplay != null) {
+                virtualDisplay.getClass().getMethod("release").invoke(virtualDisplay);
+            }
+            readerClass.getMethod("close").invoke(reader);
+            synchronized (ApricotDisplay.class) {
+                ApricotDisplay.class.notifyAll();
+            }
+        }
+    }
+}

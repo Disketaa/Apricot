@@ -12,6 +12,7 @@ use super::adb_connection::{adb_cmd, describe_result, run_command};
 
 thread_local! {
     static WORKER: Cell<usize> = const { Cell::new(0) };
+    static PROJECT_MODE: Cell<bool> = const { Cell::new(false) };
 }
 pub(super) const MAX_WORKERS: usize = 8;
 static PROFILES: [AtomicU32; MAX_WORKERS] = [const { AtomicU32::new(0) }; MAX_WORKERS];
@@ -26,20 +27,40 @@ pub(super) fn user() -> u32 {
     PROFILES[index()].load(Ordering::Acquire)
 }
 
+pub(super) fn project_mode() -> bool {
+    PROJECT_MODE.get()
+}
+
 pub(super) fn enter(worker: Option<usize>) -> Result<Scope, String> {
+    enter_mode(worker, PROJECT_MODE.get())
+}
+
+pub(super) fn enter_project(worker: Option<usize>) -> Result<Scope, String> {
+    enter_mode(worker, true)
+}
+
+fn enter_mode(worker: Option<usize>, project: bool) -> Result<Scope, String> {
     let index = worker.unwrap_or(0);
     if index >= MAX_WORKERS {
         return Err("Meitu: допустимы только восемь обработчиков".into());
     }
-    let previous = WORKER.replace(index);
-    Ok(Scope(previous))
+    let previous_worker = WORKER.replace(index);
+    let previous_project = PROJECT_MODE.replace(project);
+    Ok(Scope {
+        worker: previous_worker,
+        project: previous_project,
+    })
 }
 
-pub(super) struct Scope(usize);
+pub(super) struct Scope {
+    worker: usize,
+    project: bool,
+}
 
 impl Drop for Scope {
     fn drop(&mut self) {
-        WORKER.set(self.0);
+        WORKER.set(self.worker);
+        PROJECT_MODE.set(self.project);
     }
 }
 
