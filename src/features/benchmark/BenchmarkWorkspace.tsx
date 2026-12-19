@@ -6,9 +6,11 @@ import {
 import { MACRO_ICONS, resolveMacroAppearance } from "@features/macro-appearance/macroAppearance";
 import { loadMacros } from "@features/meitu/macroModel";
 import {
+  type BenchmarkTelemetry,
   getBenchmarkPreviewFrame,
   getMacroReferencePhoto,
   MAX_MEITU_WORKERS,
+  sampleBenchmarkTelemetry,
 } from "@shared/lib/tauri";
 import { studioAccentStyle } from "@shared/tokens/studioAccent";
 import { StudioButton, StudioSection, StudioSlider, StudioToggle } from "@shared/ui";
@@ -53,6 +55,22 @@ const formatSummary = (result: BenchmarkRunResult): string => {
   return parts.join(" · ");
 };
 
+// One compact line for live sampling and the retained final summary. When the
+// WSA VM process was never observed, say so instead of showing a misleading
+// memory total.
+const formatTelemetry = (telemetry: BenchmarkTelemetry): string =>
+  `CPU система ${telemetry.totalCpuAvg.toFixed(0)}% (пик ${telemetry.totalCpuPeak.toFixed(0)}%) · ` +
+  `WSA ${telemetry.wsaCpuAvg.toFixed(0)}% (пик ${telemetry.wsaCpuPeak.toFixed(0)}%) · ` +
+  `Apricot ${telemetry.apricotCpuAvg.toFixed(0)}% (пик ${telemetry.apricotCpuPeak.toFixed(0)}%) · ` +
+  (telemetry.wsaVmDetected
+    ? `ОЗУ WSA ${telemetry.wsaMemoryAvgMb.toFixed(0)} МБ ` +
+      `(пик ${telemetry.wsaMemoryPeakMb.toFixed(0)} МБ, ВМ пик ` +
+      `${(telemetry.wsaVmMemoryPeakMb ?? 0).toFixed(0)} МБ)`
+    : `ОЗУ WSA ${telemetry.wsaMemoryAvgMb.toFixed(0)} МБ (пик ` +
+      `${telemetry.wsaMemoryPeakMb.toFixed(0)} МБ; память ВМ не учтена)`) +
+  ` · ${telemetry.elapsedSeconds.toFixed(0)} с · ${telemetry.completedExports} фото · ` +
+  `${telemetry.photosPerMinute.toFixed(1)} фото/мин`;
+
 export function BenchmarkWorkspace() {
   const processing = useEditorStore((state) => state.isProcessing);
   const [scenarios] = useState(loadMacros);
@@ -65,6 +83,7 @@ export function BenchmarkWorkspace() {
   const [workerStates, setWorkerStates] = useState<BenchmarkWorkerState[]>([]);
   const [summary, setSummary] = useState("");
   const [monitoring, setMonitoring] = useState(true);
+  const [telemetry, setTelemetry] = useState<BenchmarkTelemetry | null>(null);
   const [runKey, setRunKey] = useState(0);
   const [enlargedWorker, setEnlargedWorker] = useState<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
@@ -79,6 +98,7 @@ export function BenchmarkWorkspace() {
     abortRef.current = controller;
     setRunning(true);
     setSummary("");
+    setTelemetry(null);
     setActiveWorkers(0);
     setWorkerStates([]);
     setEnlargedWorker(null);
@@ -89,7 +109,9 @@ export function BenchmarkWorkspace() {
       workerCount,
       controller.signal,
       setActiveWorkers,
-      setWorkerStates
+      setWorkerStates,
+      monitoring,
+      setTelemetry
     )
       .then((result) => setSummary(formatSummary(result)))
       .catch((error: unknown) =>
@@ -123,6 +145,28 @@ export function BenchmarkWorkspace() {
       active = false;
     };
   }, []);
+
+  // Live telemetry: one poll per second against the shared backend sampler.
+  // The final summary arrives from runBenchmark's stop call and stays after
+  // the run completes.
+  useEffect(() => {
+    if (!running) return;
+    let disposed = false;
+    const tick = async () => {
+      try {
+        const sample = await sampleBenchmarkTelemetry();
+        if (!disposed) setTelemetry(sample);
+      } catch {
+        // The sampler is not active yet: try again on the next tick.
+      }
+    };
+    void tick();
+    const timer = window.setInterval(tick, 1000);
+    return () => {
+      disposed = true;
+      window.clearInterval(timer);
+    };
+  }, [running]);
 
   useEffect(() => {
     if (scenarioId && !scenarios.some((scenario) => scenario.id === scenarioId))
@@ -236,6 +280,11 @@ export function BenchmarkWorkspace() {
                 ? `Замер идёт: активных воркеров ${activeWorkers} из ${workerCount}`
                 : "Ожидание запуска"}
             </p>
+            {telemetry ? (
+              <p className="text-[11px] text-white/50 tabular-nums" role="status">
+                {formatTelemetry(telemetry)}
+              </p>
+            ) : null}
             {summary ? (
               <p className="text-xs text-white/70" role="status">
                 {summary}

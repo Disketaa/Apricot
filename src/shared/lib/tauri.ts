@@ -212,4 +212,40 @@ export const getBenchmarkPreviewFrame = (projectWorker: number, lastSequence: nu
   invoke<ArrayBuffer>("benchmark_preview_frame", { projectWorker, lastSequence });
 export const storeBenchmarkExport = (source: string, runId: string, worker: number) =>
   loggedInvoke<string>("store_benchmark_export", { source, runId, worker });
+
+export interface BenchmarkTelemetry {
+  elapsedSeconds: number;
+  samples: number;
+  totalCpuPercent: number;
+  wsaCpuPercent: number;
+  apricotCpuPercent: number;
+  wsaMemoryMb: number;
+  totalCpuAvg: number;
+  totalCpuPeak: number;
+  wsaCpuAvg: number;
+  wsaCpuPeak: number;
+  apricotCpuAvg: number;
+  apricotCpuPeak: number;
+  wsaMemoryAvgMb: number;
+  wsaMemoryPeakMb: number;
+  // Memory of the WSA VM process (vmmemWSA) alone; null when attribution
+  // was unavailable for the whole run.
+  wsaVmMemoryAvgMb: number | null;
+  wsaVmMemoryPeakMb: number | null;
+  wsaVmDetected: boolean;
+  workers: number;
+  monitoring: boolean;
+  completedExports: number;
+  photosPerMinute: number;
+}
+
+// Lightweight benchmark performance telemetry: one shared backend sampler per
+// run, 1-second cadence. Sampling starts before batch preparation and stops
+// after final cleanup.
+export const startBenchmarkTelemetry = (workers: number, monitoring: boolean) =>
+  loggedInvoke<void>("benchmark_telemetry_start", { workers, monitoring });
+export const sampleBenchmarkTelemetry = () =>
+  loggedInvoke<BenchmarkTelemetry>("benchmark_telemetry_sample");
+export const stopBenchmarkTelemetry = (completedExports: number) =>
+  loggedInvoke<BenchmarkTelemetry>("benchmark_telemetry_stop", { completedExports });
 export const checkBridgeStatus = () => loggedInvoke<BridgeStatus>("check_bridge_status");

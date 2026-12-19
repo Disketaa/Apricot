@@ -1,5 +1,6 @@
 import { enabledSteps, type NamedMacro } from "@features/meitu/macroModel";
 import {
+  type BenchmarkTelemetry,
   cancelMeituReplay,
   confirmMeituProjectExport,
   finishMeituProjectBatch,
@@ -9,6 +10,8 @@ import {
   prepareMeituProjectBatch,
   replayMeituMacro,
   saveMeituPhoto,
+  startBenchmarkTelemetry,
+  stopBenchmarkTelemetry,
   storeBenchmarkExport,
 } from "@shared/lib/tauri";
 
@@ -68,7 +71,9 @@ export async function runBenchmark(
   workerCount: number,
   signal: AbortSignal,
   reportActiveWorkers: (count: number) => void,
-  reportWorkerStates?: (states: BenchmarkWorkerState[]) => void
+  reportWorkerStates?: (states: BenchmarkWorkerState[]) => void,
+  monitoring = true,
+  reportTelemetry?: (telemetry: BenchmarkTelemetry | null) => void
 ): Promise<BenchmarkRunResult> {
   const { isProcessing, isUpdatingPhotos, setProcessing, addLog } = useEditorStore.getState();
   if (isProcessing || isUpdatingPhotos) {
@@ -128,6 +133,14 @@ export async function runBenchmark(
     setWorkerState(worker, { stage: "cancelled", finishedAt: Date.now() });
 
   try {
+    // Start sampling before batch preparation; telemetry failures never fail
+    // the run itself. One shared sampler covers all workers.
+    try {
+      reportTelemetry?.(null);
+      await startBenchmarkTelemetry(workerLimit, monitoring);
+    } catch (telemetryError: unknown) {
+      addLog(`Телеметрия замера недоступна: ${errorMessage(telemetryError)}`);
+    }
     setStage("Подготовка воркеров…", 2);
     const workerIds = Array.from({ length: workerLimit }, (_, worker) => worker);
     if (signal.aborted) {
@@ -265,6 +278,21 @@ export async function runBenchmark(
       }
     }
     setProcessing(false);
+    // Stop sampling after final cleanup, including cancellation and failures.
+    try {
+      const summary = await stopBenchmarkTelemetry(completed);
+      reportTelemetry?.(summary);
+      addLog(
+        `Телеметрия: ${summary.elapsedSeconds.toFixed(0)} с, ` +
+          `${summary.completedExports} фото, ${summary.photosPerMinute.toFixed(1)} фото/мин, ` +
+          `CPU система ${summary.totalCpuAvg.toFixed(0)}% (пик ${summary.totalCpuPeak.toFixed(0)}%), ` +
+          `WSA ${summary.wsaCpuAvg.toFixed(0)}% (пик ${summary.wsaCpuPeak.toFixed(0)}%), ` +
+          `Apricot ${summary.apricotCpuAvg.toFixed(0)}% (пик ${summary.apricotCpuPeak.toFixed(0)}%), ` +
+          `WSA ОЗУ ${summary.wsaMemoryAvgMb.toFixed(0)} МБ (пик ${summary.wsaMemoryPeakMb.toFixed(0)} МБ)`
+      );
+    } catch {
+      // Telemetry was never started or already stopped: nothing to summarize.
+    }
   }
   return {
     workers: workerLimit,

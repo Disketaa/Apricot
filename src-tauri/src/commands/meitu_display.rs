@@ -28,7 +28,7 @@ enum LatestSnapshot {
     // The display has not produced any frame yet.
     Empty,
     // The cached sequence is not newer than the consumer's last seen one.
-    Unchanged(u64),
+    Unchanged,
     Frame(CachedFrame),
 }
 
@@ -75,12 +75,8 @@ impl ProjectChannel {
         if let Some(error) = header.strip_prefix("ERROR ") {
             return Err(error.to_owned());
         }
-        if let Some(rest) = header.strip_prefix("UNCHANGED ") {
-            let sequence = rest
-                .trim()
-                .parse::<u64>()
-                .map_err(|error| format!("Invalid ImageReader sequence: {error}"))?;
-            return Ok(LatestSnapshot::Unchanged(sequence));
+        if header.strip_prefix("UNCHANGED ").is_some() {
+            return Ok(LatestSnapshot::Unchanged);
         }
         let fields = header
             .strip_prefix("FRAME ")
@@ -501,7 +497,7 @@ impl AndroidDisplay {
         let result = guard.latest(last_sequence);
         Some(match result {
             Ok(LatestSnapshot::Empty) => Ok(None),
-            Ok(LatestSnapshot::Unchanged(_)) => {
+            Ok(LatestSnapshot::Unchanged) => {
                 // An unchanged response carries no pixels or timestamp, so the
                 // cached frame (sequence, rgba, received) must stay as-is.
                 if let Ok(mut latest) = self.latest.lock() {
