@@ -128,35 +128,97 @@ fn network_rule(adb: &Path, user: u32, insert: bool) -> Result<(), String> {
     Ok(())
 }
 
-pub(super) fn create_profile(adb: &Path) -> Result<(), String> {
+const PROFILE_NAME: &str = "ApricotBatch";
+
+fn discover_profile(dump: &str) -> Result<Option<u32>, String> {
+    if !dump
+        .lines()
+        .any(|line| line.trim_start().starts_with("UserInfo{0:"))
+    {
+        return Err("Cannot verify Android users from dumpsys user".into());
+    }
+    let mut matches = Vec::new();
+    let mut users = dump.lines().peekable();
+    while let Some(line) = users.next() {
+        let Some(info) = line.trim().strip_prefix("UserInfo{") else {
+            continue;
+        };
+        let Some((fields, rest)) = info.split_once('}') else {
+            continue;
+        };
+        let mut fields = fields.split(':');
+        let (Some(id), Some(name)) = (fields.next(), fields.next()) else {
+            continue;
+        };
+        if name != PROFILE_NAME {
+            continue;
+        }
+        let id: u32 = id.parse().map_err(|_| "Invalid Apricot profile ID")?;
+        let kind = users
+            .peek()
+            .and_then(|line| line.trim().strip_prefix("Type: "))
+            .unwrap_or("");
+        let parent = rest
+            .split_whitespace()
+            .find_map(|part| part.strip_prefix("parentId="));
+        if id == 0 || kind != "android.os.usertype.profile.MANAGED" || parent != Some("0") {
+            return Err(format!(
+                "ApricotBatch user {id} has unexpected type or parent"
+            ));
+        }
+        matches.push(id);
+    }
+    match matches.as_slice() {
+        [] => Ok(None),
+        [id] => Ok(Some(*id)),
+        _ => Err(format!("Ambiguous ApricotBatch profiles: {matches:?}")),
+    }
+}
+
+fn save_profile_mapping(id: u32) -> Result<(), String> {
+    let root = std::env::var_os("LOCALAPPDATA").ok_or("LOCALAPPDATA unavailable")?;
+    let directory = std::path::PathBuf::from(root).join("Apricot");
+    std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
+    let mapping = serde_json::json!({"0": 0, "1": id});
+    std::fs::write(directory.join("worker-profiles.json"), mapping.to_string())
+        .map_err(|e| e.to_string())
+}
+
+pub(super) fn ensure_profile(adb: &Path) -> Result<(), String> {
     if index() == 0 {
         return Ok(());
     }
-    if user() != 0 {
-        return Err("Тестовый профиль Meitu уже используется".into());
-    }
-    let output = command(
-        adb,
-        &[
-            "shell",
-            "pm",
-            "create-user",
-            "--profileOf",
-            "0",
-            "--managed",
-            "ApricotBatch",
-        ],
-    )?;
-    let id: u32 = output
-        .lines()
-        .find_map(|line| line.trim().strip_prefix("Success: created user id "))
-        .and_then(|id| id.parse().ok())
-        .filter(|id| *id != 0)
-        .ok_or_else(|| format!("WSA не создал тестовый профиль Meitu: {output}"))?;
-    PROFILE.store(id, Ordering::Release);
+    let dump = command(adb, &["shell", "dumpsys", "user"])?;
+    let id = if let Some(id) = discover_profile(&dump)? {
+        id
+    } else {
+        let output = command(
+            adb,
+            &[
+                "shell",
+                "pm",
+                "create-user",
+                "--profileOf",
+                "0",
+                "--managed",
+                PROFILE_NAME,
+            ],
+        )?;
+        let id: u32 = output
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("Success: created user id "))
+            .and_then(|id| id.parse().ok())
+            .filter(|id| *id != 0)
+            .ok_or_else(|| format!("WSA не создал тестовый профиль Meitu: {output}"))?;
+        let verified = command(adb, &["shell", "dumpsys", "user"])?;
+        if discover_profile(&verified)? != Some(id) {
+            return Err("Created profile could not be verified".into());
+        }
+        id
+    };
     network_rule(adb, id, true)?;
-    let id = id.to_string();
-    command(adb, &["shell", "am", "start-user", "-w", &id])?;
+    let id_text = id.to_string();
+    command(adb, &["shell", "am", "start-user", "-w", &id_text])?;
     let installed = command(
         adb,
         &[
@@ -165,7 +227,7 @@ pub(super) fn create_profile(adb: &Path) -> Result<(), String> {
             "package",
             "install-existing",
             "--user",
-            &id,
+            &id_text,
             "com.mt.mtxx.mtxx",
         ],
     )?;
@@ -181,22 +243,37 @@ pub(super) fn create_profile(adb: &Path) -> Result<(), String> {
             "pm",
             "grant",
             "--user",
-            &id,
+            &id_text,
             "com.mt.mtxx.mtxx",
             "android.permission.READ_MEDIA_IMAGES",
         ],
     )?;
+    let permission = command(
+        adb,
+        &[
+            "shell",
+            "pm",
+            "check-permission",
+            "--user",
+            &id_text,
+            "android.permission.READ_MEDIA_IMAGES",
+            "com.mt.mtxx.mtxx",
+        ],
+    )?;
+    if permission.trim() != "granted" {
+        return Err(format!(
+            "Meitu media permission not granted for user {id}: {permission}"
+        ));
+    }
+    save_profile_mapping(id)?;
+    PROFILE.store(id, Ordering::Release);
     Ok(())
 }
 
-pub(super) fn remove_profile(adb: &Path) -> Result<(), String> {
-    let id = user();
-    if index() == 0 || id == 0 {
-        return Ok(());
+pub(super) fn release_profile() {
+    if index() != 0 {
+        PROFILE.store(0, Ordering::Release);
     }
-    command(adb, &["shell", "pm", "remove-user", "-w", &id.to_string()])?;
-    PROFILE.store(0, Ordering::Release);
-    network_rule(adb, id, false)
 }
 
 pub(super) fn storage() -> String {
@@ -210,6 +287,40 @@ pub(super) fn storage() -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn users(profiles: &str) -> String {
+        format!(
+            "UserInfo{{0:Owner:c13}} serialNo=0 isPrimary=true\n  Type: android.os.usertype.full.SYSTEM\n{profiles}"
+        )
+    }
+
+    fn managed(id: u32) -> String {
+        format!(
+            "UserInfo{{{id}:ApricotBatch:1030}} serialNo=26 isPrimary=false parentId=0\n  Type: android.os.usertype.profile.MANAGED\n"
+        )
+    }
+
+    #[test]
+    fn discovers_existing_profile_without_fixed_id() {
+        assert_eq!(discover_profile(&users(&managed(10))), Ok(Some(10)));
+        assert_eq!(discover_profile(&users(&managed(27))), Ok(Some(27)));
+        assert_eq!(discover_profile(&users("")), Ok(None));
+    }
+
+    #[test]
+    fn rejects_ambiguous_or_unowned_profiles() {
+        assert!(discover_profile(&users(&(managed(10) + &managed(11)))).is_err());
+        assert!(
+            discover_profile(&users(&managed(10).replace("parentId=0", "parentId=5"))).is_err()
+        );
+        assert!(
+            discover_profile(&users(
+                &managed(10).replace("profile.MANAGED", "full.SECONDARY")
+            ))
+            .is_err()
+        );
+        assert!(discover_profile("unexpected output").is_err());
+    }
 
     #[test]
     fn operation_idle_check_rejects_busy_worker() {

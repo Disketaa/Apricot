@@ -340,7 +340,10 @@ pub async fn save_project_result(
             let _ = fs::remove_file(&source);
         }
         let result = view(p);
-        eprintln!("[audit] photo.project_save_ms={}", started.elapsed().as_millis());
+        eprintln!(
+            "[audit] photo.project_save_ms={}",
+            started.elapsed().as_millis()
+        );
         result
     })
     .await

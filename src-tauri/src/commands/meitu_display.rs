@@ -29,6 +29,8 @@ pub(super) struct AndroidDisplay {
     control: Option<TcpStream>,
     threads: Vec<JoinHandle<()>>,
     previous_stay_awake: Option<String>,
+    started: Instant,
+    drop_reason: &'static str,
 }
 
 impl AndroidDisplay {
@@ -51,127 +53,144 @@ impl AndroidDisplay {
             control: None,
             threads: Vec::new(),
             previous_stay_awake: None,
+            started: Instant::now(),
+            drop_reason: "initialization_incomplete",
         };
-        let resource = std::env::temp_dir().join(format!("apricot-scrcpy-{scid}.jar"));
-        std::fs::write(
-            &resource,
-            include_bytes!("../../resources/scrcpy/scrcpy-server"),
-        )
-        .map_err(|error| error.to_string())?;
-        let pushed = display.command(&["push", &resource.to_string_lossy(), &display.remote]);
-        let _ = std::fs::remove_file(&resource);
-        pushed?;
-        let hierarchy = resource.with_extension("ui.jar");
-        std::fs::write(
-            &hierarchy,
-            include_bytes!("../../resources/scrcpy/apricot-ui.jar"),
-        )
-        .map_err(|error| error.to_string())?;
-        let pushed = display.command(&[
-            "push",
-            &hierarchy.to_string_lossy(),
-            &display.hierarchy_path(),
-        ]);
-        let _ = std::fs::remove_file(hierarchy);
-        pushed?;
+        let initialized: Result<(), String> = (|| {
+            let resource = std::env::temp_dir().join(format!("apricot-scrcpy-{scid}.jar"));
+            std::fs::write(
+                &resource,
+                include_bytes!("../../resources/scrcpy/scrcpy-server"),
+            )
+            .map_err(|error| error.to_string())?;
+            let pushed = display.command(&["push", &resource.to_string_lossy(), &display.remote]);
+            let _ = std::fs::remove_file(&resource);
+            pushed?;
+            let hierarchy = resource.with_extension("ui.jar");
+            std::fs::write(
+                &hierarchy,
+                include_bytes!("../../resources/scrcpy/apricot-ui.jar"),
+            )
+            .map_err(|error| error.to_string())?;
+            let pushed = display.command(&[
+                "push",
+                &hierarchy.to_string_lossy(),
+                &display.hierarchy_path(),
+            ]);
+            let _ = std::fs::remove_file(hierarchy);
+            pushed?;
 
-        let port = display
-            .command(&["forward", "tcp:0", &format!("localabstract:scrcpy_{scid}")])?
-            .trim()
-            .parse::<u16>()
-            .map_err(|error| format!("ADB forward port: {error}"))?;
-        display.port = Some(port);
-        let mut server = adb_cmd(adb)
-            .args([
-                "shell",
-                &format!("CLASSPATH={}", display.remote),
-                "app_process",
-                "/",
-                "com.genymobile.scrcpy.Server",
-                "5.1",
-                &format!("scid={scid}"),
-                "tunnel_forward=true",
-                "new_display=374x806/160",
-                "audio=false",
-                "control=true",
-                "clipboard_autosync=false",
-                "power_on=false",
-                "video_codec=h264",
-                "send_device_meta=false",
-                "send_dummy_byte=true",
-                "max_fps=30",
-            ])
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|error| format!("Starting scrcpy: {error}"))?;
-        let stdout = server.stdout.take().expect("piped scrcpy stdout");
-        let stderr = server.stderr.take().expect("piped scrcpy stderr");
-        display.server = Some(server);
-        display.threads.push(thread::spawn(move || {
-            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
-                eprintln!("[android] scrcpy stderr: {line}");
-            }
-        }));
-        let (send, receive) = mpsc::channel();
-        display.threads.push(thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                eprintln!("[android] {line}");
-                if let Some(id) = line
-                    .split_once("(id=")
-                    .and_then(|(_, tail)| tail.strip_suffix(')'))
-                    .and_then(|id| id.parse::<u32>().ok())
-                    .filter(|id| *id != 0)
-                {
-                    let _ = send.send(id);
+            let port = display
+                .command(&["forward", "tcp:0", &format!("localabstract:scrcpy_{scid}")])?
+                .trim()
+                .parse::<u16>()
+                .map_err(|error| format!("ADB forward port: {error}"))?;
+            display.port = Some(port);
+            let mut server = adb_cmd(adb)
+                .args([
+                    "shell",
+                    &format!("CLASSPATH={}", display.remote),
+                    "app_process",
+                    "/",
+                    "com.genymobile.scrcpy.Server",
+                    "5.1",
+                    &format!("scid={scid}"),
+                    "tunnel_forward=true",
+                    "new_display=374x806/160",
+                    "audio=false",
+                    "control=true",
+                    "clipboard_autosync=false",
+                    "power_on=false",
+                    "video_codec=h264",
+                    "send_device_meta=false",
+                    "send_dummy_byte=true",
+                    "max_fps=30",
+                ])
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .map_err(|error| format!("Starting scrcpy: {error}"))?;
+            let stdout = server.stdout.take().expect("piped scrcpy stdout");
+            let stderr = server.stderr.take().expect("piped scrcpy stderr");
+            display.server = Some(server);
+            display.threads.push(thread::spawn(move || {
+                for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    eprintln!("[android] scrcpy stderr: {line}");
                 }
-            }
-        }));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        let socket = loop {
-            let socket = TcpStream::connect_timeout(
-                &([127, 0, 0, 1], port).into(),
-                Duration::from_millis(300),
+            }));
+            let (send, receive) = mpsc::channel();
+            display.threads.push(thread::spawn(move || {
+                for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+                    eprintln!("[android] {line}");
+                    if let Some(id) = line
+                        .split_once("(id=")
+                        .and_then(|(_, tail)| tail.strip_suffix(')'))
+                        .and_then(|id| id.parse::<u32>().ok())
+                        .filter(|id| *id != 0)
+                    {
+                        let _ = send.send(id);
+                    }
+                }
+            }));
+            let deadline = Instant::now() + Duration::from_secs(10);
+            let socket = loop {
+                let socket = TcpStream::connect_timeout(
+                    &([127, 0, 0, 1], port).into(),
+                    Duration::from_millis(300),
+                );
+                if let Ok(mut socket) = socket {
+                    // ADB accepts before the Android endpoint exists. Wait for the scrcpy handshake.
+                    socket
+                        .set_read_timeout(Some(Duration::from_millis(500)))
+                        .map_err(|e| e.to_string())?;
+                    let mut dummy = [255];
+                    if socket.read_exact(&mut dummy).is_ok() && dummy == [0] {
+                        socket.set_read_timeout(None).map_err(|e| e.to_string())?;
+                        break socket;
+                    }
+                }
+                if Instant::now() >= deadline {
+                    return Err("Timed out connecting to scrcpy video".into());
+                }
+                thread::sleep(Duration::from_millis(50));
+            };
+            display.socket = Some(socket.try_clone().map_err(|error| error.to_string())?);
+            // The dummy byte is sent only on the first socket. The server accepts
+            // control next, then starts the virtual display and video encoder.
+            let control =
+                TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(2))
+                    .map_err(|error| format!("Connecting to scrcpy control: {error}"))?;
+            control
+                .set_nodelay(true)
+                .map_err(|error| error.to_string())?;
+            control
+                .set_write_timeout(Some(Duration::from_millis(250)))
+                .map_err(|error| error.to_string())?;
+            display.control = Some(control);
+            display.id = receive
+                .recv_timeout(Duration::from_secs(5))
+                .map_err(|error| format!("scrcpy virtual display ID: {error}"))?;
+            let latest = display.latest.clone();
+            let id = display.id;
+            display.threads.push(thread::spawn(move || {
+                meitu_video::receive(socket, latest, id)
+            }));
+            display.keep_awake()?;
+            Ok(())
+        })();
+        if let Err(error) = initialized {
+            eprintln!(
+                "[android] display={} user={} initialization failed before cleanup: {error}",
+                display.id, display.user_id
             );
-            if let Ok(mut socket) = socket {
-                // ADB accepts before the Android endpoint exists. Wait for the scrcpy handshake.
-                socket
-                    .set_read_timeout(Some(Duration::from_millis(500)))
-                    .map_err(|e| e.to_string())?;
-                let mut dummy = [255];
-                if socket.read_exact(&mut dummy).is_ok() && dummy == [0] {
-                    socket.set_read_timeout(None).map_err(|e| e.to_string())?;
-                    break socket;
-                }
-            }
-            if Instant::now() >= deadline {
-                return Err("Timed out connecting to scrcpy video".into());
-            }
-            thread::sleep(Duration::from_millis(50));
-        };
-        display.socket = Some(socket.try_clone().map_err(|error| error.to_string())?);
-        // The dummy byte is sent only on the first socket. The server accepts
-        // control next, then starts the virtual display and video encoder.
-        let control =
-            TcpStream::connect_timeout(&([127, 0, 0, 1], port).into(), Duration::from_secs(2))
-                .map_err(|error| format!("Connecting to scrcpy control: {error}"))?;
-        control
-            .set_nodelay(true)
-            .map_err(|error| error.to_string())?;
-        control
-            .set_write_timeout(Some(Duration::from_millis(250)))
-            .map_err(|error| error.to_string())?;
-        display.control = Some(control);
-        display.id = receive
-            .recv_timeout(Duration::from_secs(5))
-            .map_err(|error| format!("scrcpy virtual display ID: {error}"))?;
-        let latest = display.latest.clone();
-        let id = display.id;
-        display
-            .threads
-            .push(thread::spawn(move || meitu_video::receive(socket, latest, id)));
-        display.keep_awake()?;
+            return Err(error);
+        }
+        display.drop_reason = "session_released";
         Ok(display)
+    }
+
+    pub(super) fn mark_stopped(&mut self) {
+        self.drop_reason = "stop_display";
     }
 
     pub fn touch(&self, action: TouchAction, point: (i32, i32)) -> Result<(), String> {
@@ -222,6 +241,25 @@ impl AndroidDisplay {
 
 impl Drop for AndroidDisplay {
     fn drop(&mut self) {
+        let frame = self.latest.lock().ok().map(|frame| {
+            (
+                frame.sequence,
+                frame.received.map(|time| time.elapsed().as_millis()),
+                frame.error.clone(),
+            )
+        });
+        eprintln!(
+            "[android] display={} user={} drop reason={} lifetime_ms={} unix_ms={} frame={frame:?} panicking={}",
+            self.id,
+            self.user_id,
+            self.drop_reason,
+            self.started.elapsed().as_millis(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap_or_default()
+                .as_millis(),
+            std::thread::panicking()
+        );
         if let Some(socket) = self.control.take() {
             let _ = socket.shutdown(Shutdown::Both);
         }

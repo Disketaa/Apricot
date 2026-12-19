@@ -11,7 +11,11 @@ static SECOND_DISPLAY: Mutex<Option<AndroidDisplay>> = Mutex::new(None);
 static PREVIEW: Mutex<Option<Preview>> = Mutex::new(None);
 
 fn display_slot() -> &'static Mutex<Option<AndroidDisplay>> {
-    if super::meitu_worker::index() == 0 { &DISPLAY } else { &SECOND_DISPLAY }
+    if super::meitu_worker::index() == 0 {
+        &DISPLAY
+    } else {
+        &SECOND_DISPLAY
+    }
 }
 
 pub(super) const EDITOR_FRAME: [i32; 4] = [0, 0, WIDTH as i32, HEIGHT as i32 - 1];
@@ -162,18 +166,43 @@ pub(super) fn hierarchy_target() -> Option<(u32, u32, String)> {
     Some((display.id, user_id, display.hierarchy_path()))
 }
 
+#[track_caller]
 pub(super) fn stop_display() -> bool {
-    display_slot()
-        .lock()
-        .ok()
-        .and_then(|mut slot| slot.take())
-        .is_some()
+    let display = display_slot().lock().ok().and_then(|mut slot| slot.take());
+    if let Some(mut display) = display {
+        eprintln!(
+            "[android] display={} stop requested by {}",
+            display.id,
+            std::panic::Location::caller()
+        );
+        display.mark_stopped();
+        true
+    } else {
+        false
+    }
 }
 
 pub(super) fn pixels() -> Option<(i32, i32, Vec<u8>)> {
     let slot = display_slot().lock().ok()?;
     let latest = slot.as_ref()?.latest.lock().ok()?;
     (!latest.rgba.is_empty()).then(|| (WIDTH as i32, HEIGHT as i32, latest.rgba.clone()))
+}
+
+// Keep the pixels and their decoder metadata from the same frame.
+pub(super) type TimedPixels = (i32, i32, Vec<u8>, u64, Option<Instant>);
+
+pub(super) fn timed_pixels() -> Option<TimedPixels> {
+    let slot = display_slot().lock().ok()?;
+    let latest = slot.as_ref()?.latest.lock().ok()?;
+    (!latest.rgba.is_empty()).then(|| {
+        (
+            WIDTH as i32,
+            HEIGHT as i32,
+            latest.rgba.clone(),
+            latest.sequence,
+            latest.received,
+        )
+    })
 }
 
 pub(crate) fn macro_capture_set_editor_frame(id: &str, frame: [i32; 4]) -> Option<bool> {
