@@ -76,12 +76,7 @@ fn force_stop_meitu() -> Result<(), String> {
     stop_display();
 
     let adb = adb_path()?;
-    let mut command = adb_cmd(&adb);
-    command.args(["shell", "am", "force-stop", "com.mt.mtxx.mtxx"]);
-    let result = run_command(&mut command, std::time::Duration::from_secs(5));
-    if !result.success {
-        return Err(describe_result(&result));
-    }
+    force_stop_meitu_for_user(&adb, PROJECT_ANDROID_USER)?;
     let mut batch = PROJECT_BATCH.lock().map_err(|error| error.to_string())?;
     while let Some(path) = batch.inputs.last() {
         remove_android_file(&adb, path)?;
@@ -90,7 +85,26 @@ fn force_stop_meitu() -> Result<(), String> {
     Ok(())
 }
 
+const PROJECT_ANDROID_USER: u32 = 0;
 const PROJECT_INPUT_DIR: &str = "/storage/emulated/0/Pictures/Apricot";
+
+fn force_stop_meitu_for_user(adb: &Path, android_user: u32) -> Result<(), String> {
+    let mut command = adb_cmd(adb);
+    command.args([
+        "shell",
+        "am",
+        "force-stop",
+        "--user",
+        &android_user.to_string(),
+        "com.mt.mtxx.mtxx",
+    ]);
+    let result = run_command(&mut command, Duration::from_secs(5));
+    if result.success {
+        Ok(())
+    } else {
+        Err(describe_result(&result))
+    }
+}
 
 #[derive(Default)]
 struct ProjectBatch {
@@ -146,7 +160,7 @@ pub async fn start_meitu_project_batch() -> Result<String, String> {
         eprintln!("[audit] batch.stop_ms={}", phase.elapsed().as_millis());
         PROJECT_BATCH.lock().map_err(|e| e.to_string())?.export = None;
         let phase = Instant::now();
-        clear_meitu_session_temp(&adb)?;
+        clear_meitu_session_temp(&adb, PROJECT_ANDROID_USER)?;
         eprintln!("[audit] batch.clear_ms={}", phase.elapsed().as_millis());
         let phase = Instant::now();
         ensure_meitu_running(&adb, true)?;
@@ -226,14 +240,21 @@ fn capture_export_failure(adb: &Path, directory: &Path, error: &str) -> Result<(
 // all macro input. Removing these three directories before relaunching the
 // editor prevents the dialog (verified: stage2/REPORT_RESTORE.md, 10/10 runs).
 // App settings, resources, models and photos are not stored there.
-fn clear_meitu_session_temp(adb: &Path) -> Result<(), String> {
+fn clear_meitu_session_temp(adb: &Path, android_user: u32) -> Result<(), String> {
+    let script = format!(
+        r#"su -c '
+            base=/data/media/{android_user}/Android/data/com.mt.mtxx.mtxx/files
+            [ -d /data/media/{android_user} ] || exit 1
+            for name in pic_temp tool video_edit; do
+                dir="$base/$name"
+                [ ! -L "$dir" ] || exit 1
+                [ -d "$dir" ] || continue
+                find "$dir" -mindepth 1 -maxdepth 1 -exec rm -rf {{}} + || exit 1
+            done
+        '"#
+    );
     let mut command = adb_cmd(adb);
-    command.args([
-        "shell",
-        "rm -rf /sdcard/Android/data/com.mt.mtxx.mtxx/files/pic_temp/* \
-         /sdcard/Android/data/com.mt.mtxx.mtxx/files/tool/* \
-         /sdcard/Android/data/com.mt.mtxx.mtxx/files/video_edit/*",
-    ]);
+    command.args(["shell", &script]);
     let result = run_command(&mut command, std::time::Duration::from_secs(5));
     if result.success {
         Ok(())
@@ -268,6 +289,8 @@ fn ensure_meitu_running(adb: &Path, _small: bool) -> Result<bool, String> {
             "shell",
             "am",
             "start",
+            "--user",
+            &PROJECT_ANDROID_USER.to_string(),
             "--display",
             &id.to_string(),
             "-n",
@@ -1332,7 +1355,7 @@ pub async fn open_photo_in_meitu(
             emit_open_stage("Очистка временных данных сессии...", 14, 13);
             force_stop_meitu().map_err(|e| format!("Не удалось остановить Meitu перед очисткой: {e}"))?;
             let started = std::time::Instant::now();
-            clear_meitu_session_temp(&adb)
+            clear_meitu_session_temp(&adb, PROJECT_ANDROID_USER)
                 .map_err(|e| format!("Не удалось очистить временные файлы сессии Meitu: {e}"))?;
             diag(&format!(
                 "этап: временные файлы сессии Meitu очищены ({:?})",
@@ -1438,6 +1461,7 @@ pub async fn open_photo_in_meitu(
                 "shell",
                 "am",
                 "start",
+                "--user", &PROJECT_ANDROID_USER.to_string(),
                 "--display", &display_id()?.to_string(), "-a",
                 "android.intent.action.EDIT",
                 "-n",

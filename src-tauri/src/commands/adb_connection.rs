@@ -561,13 +561,25 @@ fn ensure_meitu_network_isolation(adb: &Path, deadline: Option<Instant>) -> Resu
     }
     let script = r#"
         cmd connectivity airplane-mode enable >/dev/null 2>&1
-        meitu_uid=$(dumpsys package com.mt.mtxx.mtxx | sed -n 's/.*userId=\([0-9]*\).*/\1/p' | head -n 1)
-        case "$meitu_uid" in ''|*[!0-9]*) echo 'Meitu UID not found' >&2; exit 1;; esac
-        for firewall in iptables ip6tables; do
-          su -c "$firewall -C OUTPUT -m owner --uid-owner $meitu_uid -j REJECT 2>/dev/null || $firewall -I OUTPUT 1 -m owner --uid-owner $meitu_uid -j REJECT" || { echo "$firewall: failed to install rule" >&2; exit 1; }
-          su -c "$firewall -C OUTPUT -m owner --uid-owner $meitu_uid -j REJECT" || { echo "$firewall: rule verification failed" >&2; exit 1; }
+        users=$(pm list users) || exit 1
+        user_ids=$(printf '%s\n' "$users" | sed -n 's/^[[:space:]]*UserInfo{\([0-9][0-9]*\):.*/\1/p')
+        [ -n "$user_ids" ] || { echo 'Android user IDs not found' >&2; exit 1; }
+        found=0
+        for android_user in $user_ids; do
+          packages=$(pm list packages -U --user "$android_user" com.mt.mtxx.mtxx) || exit 1
+          [ -n "$packages" ] || continue
+          meitu_uid=$(printf '%s\n' "$packages" | sed -n 's/^package:com\.mt\.mtxx\.mtxx uid:\([0-9][0-9]*\)$/\1/p')
+          case "$meitu_uid" in ''|*[!0-9]*) echo "Meitu UID not found for user $android_user" >&2; exit 1;; esac
+          [ "$((meitu_uid / 100000))" -eq "$android_user" ] || { echo "Wrong Meitu UID for user $android_user" >&2; exit 1; }
+          for firewall in iptables ip6tables; do
+            su -c "$firewall -C OUTPUT -m owner --uid-owner $meitu_uid -j REJECT 2>/dev/null || $firewall -I OUTPUT 1 -m owner --uid-owner $meitu_uid -j REJECT" || { echo "$firewall: failed to install rule for UID $meitu_uid" >&2; exit 1; }
+            su -c "$firewall -C OUTPUT -m owner --uid-owner $meitu_uid -j REJECT" || { echo "$firewall: rule verification failed for UID $meitu_uid" >&2; exit 1; }
+          done
+          echo "Meitu firewall verified user=$android_user uid=$meitu_uid"
+          found=1
         done
-        echo "MEITU_FIREWALL_OK uid=$meitu_uid"
+        [ "$found" -eq 1 ] || { echo 'Meitu is not installed' >&2; exit 1; }
+        echo MEITU_FIREWALL_OK
     "#;
     let mut cmd = adb_cmd(adb);
     cmd.args(["shell", script]);
@@ -576,7 +588,7 @@ fn ensure_meitu_network_isolation(adb: &Path, deadline: Option<Instant>) -> Resu
         && result
             .stdout
             .lines()
-            .any(|line| line.starts_with("MEITU_FIREWALL_OK uid="));
+            .any(|line| line.trim() == "MEITU_FIREWALL_OK");
     log_connection(
         "ADB",
         &format!(
