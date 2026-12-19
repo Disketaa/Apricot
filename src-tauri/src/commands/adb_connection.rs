@@ -550,82 +550,12 @@ fn wsa_running_with_deadline(deadline: Option<Instant>) -> bool {
     result.stdout.to_lowercase().contains("wsaclient.exe")
 }
 
-// Re-check the actual firewall state on every connection, including after WSA restarts.
-fn ensure_meitu_network_isolation(adb: &Path, deadline: Option<Instant>) -> Result<(), String> {
-    let remaining = match deadline {
-        Some(deadline) => command_budget(budget_remaining(deadline)),
-        None => Duration::from_secs(COMMAND_TIMEOUT_SECS),
-    };
-    if remaining.is_zero() {
-        return Err("Не удалось подтвердить сетевую изоляцию Meitu: истекло время проверки".into());
-    }
-    let script = r#"
-        cmd connectivity airplane-mode enable >/dev/null 2>&1
-        users=$(pm list users) || exit 1
-        user_ids=$(printf '%s\n' "$users" | sed -n 's/^[[:space:]]*UserInfo{\([0-9][0-9]*\):.*/\1/p')
-        [ -n "$user_ids" ] || { echo 'Android user IDs not found' >&2; exit 1; }
-        found=0
-        for android_user in $user_ids; do
-          packages=$(pm list packages -U --user "$android_user" com.mt.mtxx.mtxx) || exit 1
-          [ -n "$packages" ] || continue
-          meitu_uid=$(printf '%s\n' "$packages" | sed -n 's/^package:com\.mt\.mtxx\.mtxx uid:\([0-9][0-9]*\)$/\1/p')
-          case "$meitu_uid" in ''|*[!0-9]*) echo "Meitu UID not found for user $android_user" >&2; exit 1;; esac
-          [ "$((meitu_uid / 100000))" -eq "$android_user" ] || { echo "Wrong Meitu UID for user $android_user" >&2; exit 1; }
-          for firewall in iptables ip6tables; do
-            su -c "$firewall -C OUTPUT -m owner --uid-owner $meitu_uid -j REJECT 2>/dev/null || $firewall -I OUTPUT 1 -m owner --uid-owner $meitu_uid -j REJECT" || { echo "$firewall: failed to install rule for UID $meitu_uid" >&2; exit 1; }
-            su -c "$firewall -C OUTPUT -m owner --uid-owner $meitu_uid -j REJECT" || { echo "$firewall: rule verification failed for UID $meitu_uid" >&2; exit 1; }
-          done
-          echo "Meitu firewall verified user=$android_user uid=$meitu_uid"
-          found=1
-        done
-        [ "$found" -eq 1 ] || { echo 'Meitu is not installed' >&2; exit 1; }
-        echo MEITU_FIREWALL_OK
-    "#;
-    let mut cmd = adb_cmd(adb);
-    cmd.args(["shell", script]);
-    let result = run_command(&mut cmd, remaining);
-    let applied = result.success
-        && result
-            .stdout
-            .lines()
-            .any(|line| line.trim() == "MEITU_FIREWALL_OK");
-    log_connection(
-        "ADB",
-        &format!(
-            "Meitu firewall exit_code={:?} duration_ms={} verified={applied}",
-            result.exit_code, result.duration_ms
-        ),
-    );
-    if applied {
-        Ok(())
-    } else {
-        Err(format!(
-            "Не удалось подтвердить сетевую изоляцию Meitu (IPv4 и IPv6): {}",
-            describe_result(&result)
-        ))
-    }
-}
-
-fn connected(
-    adb: &Path,
-    attempt: u32,
-    start: Instant,
-    deadline: Instant,
-    verify_firewall: bool,
-) -> Result<(), String> {
+fn connected(adb: &Path, attempt: u32, start: Instant, deadline: Instant) -> Result<(), String> {
     wait_for_android_services(adb, deadline)?;
-    if verify_firewall {
-        ensure_meitu_network_isolation(adb, Some(deadline))?;
-    }
-    let firewall_status = if verify_firewall {
-        "Meitu firewall verified"
-    } else {
-        "firewall check skipped"
-    };
     log_connection(
         "ADB",
         &format!(
-            "connection established attempt={attempt} elapsed_ms={} target={ADB_TARGET} {firewall_status}",
+            "connection established attempt={attempt} elapsed_ms={} target={ADB_TARGET}",
             start.elapsed().as_millis()
         ),
     );
@@ -678,16 +608,10 @@ pub(crate) fn format_connection_error(
 }
 
 pub fn ensure_adb_connected(adb: &Path) -> Result<(), String> {
-    ensure_adb_connected_impl(adb, true)
+    ensure_adb_connected_impl(adb)
 }
 
-/// Checks ADB and Android services without repeating the firewall script.
-/// The project preparation phase calls the full check after profile creation.
-pub fn ensure_adb_device_ready(adb: &Path) -> Result<(), String> {
-    ensure_adb_connected_impl(adb, false)
-}
-
-fn ensure_adb_connected_impl(adb: &Path, verify_firewall: bool) -> Result<(), String> {
+fn ensure_adb_connected_impl(adb: &Path) -> Result<(), String> {
     if app_shutting_down() {
         log_connection("ADB", "connection refused: application shutting down");
         return Err("Application is shutting down".to_string());
@@ -756,7 +680,7 @@ fn ensure_adb_connected_impl(adb: &Path, verify_firewall: bool) -> Result<(), St
         }
         log_probe("initial-get-state", attempt, start, state, &state_result);
         if state == AdbConnectionState::Ready {
-            return connected(adb, attempt, start, deadline, verify_firewall);
+            return connected(adb, attempt, start, deadline);
         }
 
         // Step 4: connect to the single allowed target.
@@ -804,7 +728,7 @@ fn ensure_adb_connected_impl(adb: &Path, verify_firewall: bool) -> Result<(), St
             command_budget(budget_remaining(deadline)),
         ) {
             ConnectionDecision::Success => {
-                return connected(adb, attempt, start, deadline, verify_firewall);
+                return connected(adb, attempt, start, deadline);
             }
             ConnectionDecision::Fail => break,
             ConnectionDecision::LaunchWsa => {

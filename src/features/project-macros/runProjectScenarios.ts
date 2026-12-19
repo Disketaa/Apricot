@@ -98,7 +98,8 @@ export async function runProjectScenarios(
   const total = targets.length;
   const plannedMs = scenarios.reduce((sum, scenario) => sum + scenario.plannedMs, 0);
   // Opening Meitu and exporting each result also take time outside the macro.
-  const workerLimit = Math.min(workerCount === 2 ? 2 : 1, total);
+  const requestedWorkers = Number.isFinite(workerCount) ? Math.floor(workerCount) : 1;
+  const workerLimit = Math.min(Math.max(1, requestedWorkers), 8, total);
   const estimatedEndAt = Date.now() + Math.ceil(total / workerLimit) * (plannedMs + 23_000);
   const targetIds = targets.map((photo) => photo.id);
   const pendingIds = new Set(targetIds);
@@ -249,14 +250,18 @@ export async function runProjectScenarios(
   };
 
   try {
+    const workerIds = Array.from({ length: workerLimit }, (_, worker) => worker);
+    for (const worker of workerIds) {
+      activePhotos.set(worker, targets[worker].id);
+    }
     setProcessing(
       true,
       { stage: "Запуск Meitu…", percent: 2, etaSeconds: 0 },
-      null,
+      targetIds[0],
       { current: 0, total, estimatedEndAt },
-      targetIds
+      targetIds.slice(workerLimit),
+      [...activePhotos.values()]
     );
-    const workerIds = Array.from({ length: workerLimit }, (_, worker) => worker);
     startedWorkers.push(...workerIds);
     let preparedWorkers: number[] = [];
     if (!signal.aborted) {
@@ -278,7 +283,7 @@ export async function runProjectScenarios(
     }
 
     // The first photo of each worker is opened sequentially. openProjectPhotoInMeitu
-    // returns only after the editor.ready barrier, so no macro starts before both.
+    // returns only after the editor.ready barrier, so no macro starts before all workers are ready.
     for (const worker of preparedWorkers) {
       if (signal.aborted || runtimeFailed || next >= total) break;
       const index = next++;

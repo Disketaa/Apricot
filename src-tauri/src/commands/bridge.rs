@@ -5,7 +5,7 @@ use tauri::Emitter;
 
 use crate::commands::adb_connection::{
     ADB_TARGET, COMMAND_TIMEOUT_SECS, adb_cmd, adb_connect_probe, adb_path, describe_result,
-    ensure_adb_connected, ensure_adb_device_ready, is_adb_device_ready, run_command, wsa_running,
+    ensure_adb_connected, is_adb_device_ready, run_command, wsa_running,
 };
 
 #[derive(Clone, Serialize)]
@@ -146,8 +146,13 @@ fn worker_context() -> String {
     )
 }
 
-fn ensure_other_worker_idle() -> Result<(), String> {
-    worker::ensure_operation_idle(&MEITU_OPERATION, 1 - worker::index())
+fn ensure_other_workers_idle() -> Result<(), String> {
+    for worker_id in 0..worker::MAX_WORKERS {
+        if worker_id != worker::index() {
+            worker::ensure_operation_idle(&MEITU_OPERATION, worker_id)?;
+        }
+    }
+    Ok(())
 }
 
 #[tauri::command]
@@ -158,7 +163,7 @@ pub async fn stop_meitu() -> Result<(), String> {
         let _system = PROJECT_SYSTEM_OPERATION
             .write()
             .map_err(|error| error.to_string())?;
-        ensure_other_worker_idle()?;
+        ensure_other_workers_idle()?;
         force_stop_meitu()?;
         cleanup_batch_inputs()
     })
@@ -293,13 +298,21 @@ fn prepare_project_display(adb: &Path) -> Result<(u32, bool), String> {
 
 fn project_worker_phase<T>(
     worker_id: usize,
+    stage: &str,
     phase: impl FnOnce() -> Result<T, String>,
 ) -> Result<T, String> {
     let _scope = worker::enter(Some(worker_id))?;
-    let _operation = worker::operation(&MEITU_OPERATION)
+    let result = worker::operation(&MEITU_OPERATION)
         .try_lock()
-        .map_err(|_| "Meitu operation already in progress")?;
-    phase()
+        .map_err(|_| "Meitu operation already in progress".to_owned())
+        .and_then(|_operation| phase());
+    result.map_err(|error| project_preparation_error(stage, error))
+}
+
+fn project_preparation_error(stage: &str, error: String) -> String {
+    let message = format!("{} preparation stage={stage}: {error}", worker_context());
+    eprintln!("[android] {message}");
+    message
 }
 
 #[tauri::command]
@@ -348,20 +361,22 @@ pub async fn prepare_meitu_project_batch(
         let mut workers = project_workers;
         workers.sort_unstable();
         workers.dedup();
-        if workers.is_empty() || workers.len() > 2 || workers.iter().any(|id| *id > 1) {
-            return Err("Meitu: expected one or two valid workers".into());
+        if workers.is_empty()
+            || workers.len() > worker::MAX_WORKERS
+            || workers.iter().any(|id| *id >= worker::MAX_WORKERS)
+        {
+            return Err("Meitu: expected one to eight valid workers".into());
         }
-        super::meitu_trace::start_run();
         let _system = PROJECT_SYSTEM_OPERATION
             .write()
             .map_err(|error| error.to_string())?;
         let adb = adb_path()?;
         let mut messages = Vec::new();
 
-        // ADB readiness is shared; firewall verification happens after profiles.
-        ensure_adb_device_ready(&adb)?;
+        // ADB readiness is shared by all project workers.
+        ensure_adb_connected(&adb).map_err(|error| project_preparation_error("ADB", error))?;
         for worker_id in &workers {
-            messages.push(project_worker_phase(*worker_id, || {
+            messages.push(project_worker_phase(*worker_id, "profile", || {
                 worker::ensure_profile(&adb)?;
                 Ok(format!(
                     "worker_id={} user_id={} profile=ready",
@@ -371,9 +386,8 @@ pub async fn prepare_meitu_project_batch(
             })?);
         }
 
-        ensure_adb_connected(&adb)?;
         for worker_id in &workers {
-            messages.push(project_worker_phase(*worker_id, || {
+            messages.push(project_worker_phase(*worker_id, "session cleanup", || {
                 let before = prepare_project_session(&adb)?;
                 Ok(format!(
                     "worker_id={} user_id={} {before}",
@@ -385,10 +399,10 @@ pub async fn prepare_meitu_project_batch(
 
         // These overrides apply to the package across all Android users.
         // Apply them once, with Meitu stopped and before encoders start.
-        ensure_meitu_resizable(&adb)?;
+        ensure_meitu_resizable(&adb).map_err(|error| project_preparation_error("compat", error))?;
         *PROJECT_RUNTIME_ERROR.lock().map_err(|e| e.to_string())? = None;
         for worker_id in &workers {
-            messages.push(project_worker_phase(*worker_id, || {
+            messages.push(project_worker_phase(*worker_id, "display", || {
                 let (display, created) = prepare_project_display(&adb)?;
                 check_project_runtime()?;
                 Ok(format!(
@@ -448,12 +462,12 @@ pub async fn finish_meitu_project_batch(project_worker: Option<usize>) -> Result
         let _operation = worker::operation(&MEITU_OPERATION)
             .try_lock()
             .map_err(|_| "Meitu operation already in progress")?;
-        ensure_other_worker_idle()?;
+        ensure_other_workers_idle()?;
         let _system = PROJECT_SYSTEM_OPERATION.try_write().map_err(|_| {
             "Cannot finish Meitu batch while another operation is active".to_string()
         })?;
         let adb = adb_path()?;
-        if worker::index() == 1 && worker::user() == 0 {
+        if worker::index() != 0 && worker::user() == 0 {
             return Ok(String::new());
         }
         let storage = batch_storage(&adb);
@@ -532,13 +546,16 @@ pub(crate) fn stop_meitu_on_exit() {
         diag("Meitu exit cleanup skipped: another operation is active");
         return;
     };
-    if let Ok(_secondary) = worker::enter(Some(1)) {
+    for worker_id in 1..worker::MAX_WORKERS {
+        let Ok(_scope) = worker::enter(Some(worker_id)) else {
+            continue;
+        };
         let _ = cancel_meitu_replay();
         if let Ok(_operation) = worker::operation(&MEITU_OPERATION).try_lock()
             && worker::user() != 0
         {
-            if ensure_other_worker_idle().is_err() {
-                diag("Meitu exit profile cleanup skipped: primary worker is active");
+            if ensure_other_workers_idle().is_err() {
+                diag("Meitu exit profile cleanup skipped: another worker is active");
                 return;
             }
             if force_stop_meitu()
@@ -552,7 +569,7 @@ pub(crate) fn stop_meitu_on_exit() {
     let Ok(_operation) = MEITU_OPERATION.try_lock() else {
         return;
     };
-    if ensure_other_worker_idle().is_err() || display_id().is_err() {
+    if ensure_other_workers_idle().is_err() || display_id().is_err() {
         return;
     }
     match force_stop_meitu().and_then(|_| cleanup_batch_inputs()) {
@@ -617,9 +634,8 @@ pub async fn open_meitu_consent() -> Result<(), String> {
             .write()
             .map_err(|error| error.to_string())?;
         let adb = adb_path()?;
-        ensure_adb_device_ready(&adb)?;
-        worker::ensure_profile(&adb)?;
         ensure_adb_connected(&adb)?;
+        worker::ensure_profile(&adb)?;
         let mut command = adb_cmd(&adb);
         command.args([
             "shell",
@@ -3097,8 +3113,8 @@ pub struct ReplayStepProgress {
     completed: bool,
 }
 
-static ACTIVE_REPLAYS: [std::sync::Mutex<Option<bool>>; 2] =
-    [std::sync::Mutex::new(None), std::sync::Mutex::new(None)];
+static ACTIVE_REPLAYS: [std::sync::Mutex<Option<bool>>; worker::MAX_WORKERS] =
+    [const { std::sync::Mutex::new(None) }; worker::MAX_WORKERS];
 fn active_replay() -> &'static std::sync::Mutex<Option<bool>> {
     &ACTIVE_REPLAYS[worker::index()]
 }
@@ -3230,11 +3246,6 @@ pub async fn replay_meitu_macro(
                 return Ok(());
             }
             eprintln!("[macro] step={}/{} type={}", index + 1, count, step.step_type.as_deref().unwrap_or("tap"));
-            let trace = if project_progress.is_some() && index == 0 && matches!(step.step_type.as_deref(), None | Some("tap")) {
-                super::meitu_trace::before_tap(worker::index(), rel_pt(frame, step.x, step.y))
-            } else {
-                None
-            };
             let input_started = Instant::now();
             let input_result = match step.step_type.as_deref() {
                 None | Some("tap") => {
@@ -3268,9 +3279,6 @@ pub async fn replay_meitu_macro(
                 Some(_) => return Err("Некорректный тип шага макроса".into()),
             };
             let input_ms = input_started.elapsed().as_millis();
-            if let Some(trace) = trace {
-                trace.after_tap(input_result.is_ok());
-            }
             eprintln!(
                 "[macro.perf] step={} geometry_ms={geometry_ms} wake_ms=0 input_ms={input_ms} frame_wait_ms=0 delay_ms={delay_ms} total_ms={}",
                 index + 1,

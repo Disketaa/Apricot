@@ -15,9 +15,10 @@ export function ProjectApplyAction() {
   const [cancelling, setCancelling] = useState(false);
   const [resultMessage, setResultMessage] = useState("");
   const [activeWorkers, setActiveWorkers] = useState(0);
-  const [workerCount, setWorkerCount] = useState(() =>
-    localStorage.getItem("apricot.projectMacroWorkers") === "2" ? 2 : 1
-  );
+  const [workerCount, setWorkerCount] = useState(() => {
+    const stored = Number(localStorage.getItem("apricot.projectMacroWorkers"));
+    return Number.isInteger(stored) && stored >= 1 && stored <= 8 ? stored : 1;
+  });
   const activePhotoId = useEditorStore((state) => state.activePhotoId);
   const photos = useEditorStore((state) => state.photos);
   const selectedIds = useEditorStore((state) => state.selectedPhotoIds);
@@ -44,7 +45,7 @@ export function ProjectApplyAction() {
           label="Параллельная обработка"
           value={workerCount}
           min={1}
-          max={2}
+          max={8}
           defaultValue={1}
           disabled={isProcessing || batchAbort.current !== null}
           onChange={(value) => {

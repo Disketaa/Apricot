@@ -7,24 +7,16 @@ use super::meitu_display::AndroidDisplay;
 use super::meitu_video::{HEIGHT, WIDTH};
 
 static DISPLAY: Mutex<Option<AndroidDisplay>> = Mutex::new(None);
-static SECOND_DISPLAY: Mutex<Option<AndroidDisplay>> = Mutex::new(None);
+static SECONDARY_DISPLAYS: [Mutex<Option<AndroidDisplay>>; super::meitu_worker::MAX_WORKERS - 1] =
+    [const { Mutex::new(None) }; super::meitu_worker::MAX_WORKERS - 1];
 static PREVIEW: Mutex<Option<Preview>> = Mutex::new(None);
 fn display_slot() -> &'static Mutex<Option<AndroidDisplay>> {
-    if super::meitu_worker::index() == 0 {
+    let index = super::meitu_worker::index();
+    if index == 0 {
         &DISPLAY
     } else {
-        &SECOND_DISPLAY
+        &SECONDARY_DISPLAYS[index - 1]
     }
-}
-
-pub(super) fn trace_source() -> Option<(
-    u32,
-    u32,
-    std::sync::Arc<Mutex<super::meitu_video::LatestFrame>>,
-)> {
-    let slot = display_slot().try_lock().ok()?;
-    let display = slot.as_ref()?;
-    Some((display.user_id, display.id, display.latest.clone()))
 }
 
 pub(super) const EDITOR_FRAME: [i32; 4] = [0, 0, WIDTH as i32, HEIGHT as i32 - 1];
@@ -165,8 +157,8 @@ pub(super) fn display_id() -> Result<u32, String> {
 }
 
 pub(super) fn project_video_error() -> Option<String> {
-    [&DISPLAY, &SECOND_DISPLAY]
-        .into_iter()
+    std::iter::once(&DISPLAY)
+        .chain(SECONDARY_DISPLAYS.iter())
         .enumerate()
         .find_map(|(worker_id, slot)| {
             let slot = slot.lock().ok()?;
