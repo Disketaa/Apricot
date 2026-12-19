@@ -154,9 +154,28 @@ public final class ApricotDisplay {
             BufferedReader commands = new BufferedReader(new InputStreamReader(input, "UTF-8"));
             String command;
             while ((command = commands.readLine()) != null) {
-                if ("latest".equals(command)) {
+                if (command.startsWith("latest")) {
                     // Non-blocking monitoring snapshot: report whatever frame is
-                    // cached right now without waiting for fresh content.
+                    // cached right now without waiting for fresh content. The
+                    // consumer passes its last seen sequence; an older or equal
+                    // cached frame answers with a lightweight UNCHANGED header
+                    // instead of transferring the full RGBA payload again.
+                    long lastSequence = 0;
+                    if (!"latest".equals(command)) {
+                        String argument = command.substring("latest".length()).trim();
+                        if (argument.isEmpty()) {
+                            output.writeBytes("ERROR unsupported command\n");
+                            output.flush();
+                            continue;
+                        }
+                        try {
+                            lastSequence = Long.parseLong(argument);
+                        } catch (NumberFormatException error) {
+                            output.writeBytes("ERROR invalid latest sequence\n");
+                            output.flush();
+                            continue;
+                        }
+                    }
                     byte[] frame;
                     long sequence;
                     synchronized (ApricotDisplay.class) {
@@ -170,6 +189,11 @@ public final class ApricotDisplay {
                     }
                     if (frame == null) {
                         output.writeBytes("EMPTY\n");
+                        output.flush();
+                        continue;
+                    }
+                    if (sequence <= lastSequence) {
+                        output.writeBytes("UNCHANGED " + sequence + "\n");
                         output.flush();
                         continue;
                     }

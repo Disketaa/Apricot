@@ -22,6 +22,16 @@ static STAY_AWAKE: Mutex<Option<(usize, String)>> = Mutex::new(None);
 // Cached project frame: (width, height, rgba, sequence).
 type CachedFrame = (u32, u32, Vec<u8>, u64);
 
+// Answer to a `latest` probe, filtered on the device side by the consumer's
+// last seen sequence.
+enum LatestSnapshot {
+    // The display has not produced any frame yet.
+    Empty,
+    // The cached sequence is not newer than the consumer's last seen one.
+    Unchanged(u64),
+    Frame(CachedFrame),
+}
+
 struct ProjectChannel {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -30,13 +40,16 @@ struct ProjectChannel {
 
 impl ProjectChannel {
     // Reads the current cached frame without waiting for fresh content.
-    // Returns Ok(None) while the display has not produced any frame yet.
-    fn latest(&mut self) -> Result<Option<CachedFrame>, String> {
+    // `last_sequence` is the consumer's last seen sequence: the device answers
+    // with a lightweight UNCHANGED header when its cached sequence is not
+    // newer, so a static screen costs no RGBA transfer. Returns
+    // LatestSnapshot::Empty while the display has not produced any frame yet.
+    fn latest(&mut self, last_sequence: u64) -> Result<LatestSnapshot, String> {
         if self.broken {
             return Err("ImageReader capture channel is closed".into());
         }
         self.writer
-            .write_all(b"latest\n")
+            .write_all(format!("latest {last_sequence}\n").as_bytes())
             .and_then(|_| self.writer.flush())
             .map_err(|error| {
                 self.broken = true;
@@ -57,10 +70,17 @@ impl ProjectChannel {
         }
         let header = header.trim_end();
         if header == "EMPTY" {
-            return Ok(None);
+            return Ok(LatestSnapshot::Empty);
         }
         if let Some(error) = header.strip_prefix("ERROR ") {
             return Err(error.to_owned());
+        }
+        if let Some(rest) = header.strip_prefix("UNCHANGED ") {
+            let sequence = rest
+                .trim()
+                .parse::<u64>()
+                .map_err(|error| format!("Invalid ImageReader sequence: {error}"))?;
+            return Ok(LatestSnapshot::Unchanged(sequence));
         }
         let fields = header
             .strip_prefix("FRAME ")
@@ -94,7 +114,7 @@ impl ProjectChannel {
             self.broken = true;
             format!("ImageReader payload read: {error}")
         })?;
-        Ok(Some((width, height, rgba, sequence)))
+        Ok(LatestSnapshot::Frame((width, height, rgba, sequence)))
     }
 
     fn capture(&mut self, timeout: Duration) -> Result<(u32, u32, Vec<u8>, u64), String> {
@@ -469,14 +489,28 @@ impl AndroidDisplay {
 
     // Non-blocking monitoring snapshot. Returns None when the shared channel
     // is busy with a diagnostic capture, so monitoring never queues behind it.
-    // Fresh frames update the shared `latest` cache reused by diagnostics.
-    pub fn try_latest_frame(&self) -> Option<Result<Option<TimedPixels>, String>> {
+    // `last_sequence` is the consumer's last seen sequence; the device skips
+    // the RGBA transfer when its cached frame is not newer. Fresh frames
+    // update the shared `latest` cache reused by diagnostics.
+    pub fn try_latest_frame(
+        &self,
+        last_sequence: u64,
+    ) -> Option<Result<Option<TimedPixels>, String>> {
         let channel = self.project_channel.as_ref()?;
         let mut guard = channel.try_lock().ok()?;
-        let result = guard.latest();
+        let result = guard.latest(last_sequence);
         Some(match result {
-            Ok(None) => Ok(None),
-            Ok(Some((width, height, rgba, sequence))) => {
+            Ok(LatestSnapshot::Empty) => Ok(None),
+            Ok(LatestSnapshot::Unchanged(sequence)) => {
+                if let Ok(mut latest) = self.latest.lock() {
+                    latest.error = None;
+                    if latest.sequence < sequence {
+                        latest.sequence = sequence;
+                    }
+                }
+                Ok(None)
+            }
+            Ok(LatestSnapshot::Frame((width, height, rgba, sequence))) => {
                 if let Ok(mut latest) = self.latest.lock() {
                     if latest.sequence < sequence {
                         latest.rgba = rgba.clone();
@@ -669,7 +703,122 @@ impl Drop for AndroidDisplay {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::net::TcpListener;
+    use std::net::{TcpListener, TcpStream};
+
+    type ProbedFrame = Option<Result<Option<TimedPixels>, String>>;
+
+    // Connects a ProjectChannel to a scripted peer and probes `latest` once
+    // with the given consumer sequence.
+    fn probe_latest(
+        script: impl FnOnce(&mut TcpStream, &str) + Send + 'static,
+        sequence: u64,
+    ) -> (ProbedFrame, LatestFrame) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut commands = BufReader::new(stream.try_clone().unwrap());
+            let mut command = String::new();
+            commands.read_line(&mut command).unwrap();
+            script(&mut stream, &command);
+            stream.flush().unwrap();
+        });
+
+        let client = TcpStream::connect(address).unwrap();
+        let display = std::mem::ManuallyDrop::new(AndroidDisplay {
+            id: 1,
+            user_id: 0,
+            latest: Arc::default(),
+            adb: PathBuf::new(),
+            remote: String::new(),
+            port: None,
+            server: None,
+            socket: None,
+            control: None,
+            threads: Vec::new(),
+            keeps_device_awake: false,
+            started: Instant::now(),
+            drop_reason: "test",
+            project: true,
+            project_channel: Some(Mutex::new(ProjectChannel {
+                reader: BufReader::new(client.try_clone().unwrap()),
+                writer: client,
+                broken: false,
+            })),
+        });
+
+        let result = display.try_latest_frame(sequence);
+        let cached = display.latest.lock().unwrap().clone();
+        server.join().unwrap();
+        (result, cached)
+    }
+
+    #[test]
+    fn latest_unchanged_response_skips_payload_transfer() {
+        let (result, cached) = probe_latest(
+            |stream, command| {
+                assert_eq!(command, "latest 42\n");
+                stream.write_all(b"UNCHANGED 42\n").unwrap();
+            },
+            42,
+        );
+        // Unchanged is not an error and not an initial empty state: no pixels.
+        assert!(matches!(result, Some(Ok(None))));
+        assert_eq!(cached.sequence, 42);
+        assert!(cached.rgba.is_empty());
+        assert!(cached.error.is_none());
+    }
+
+    #[test]
+    fn latest_newer_sequence_transfers_frame_and_updates_cache() {
+        let (result, cached) = probe_latest(
+            |stream, command| {
+                assert_eq!(command, "latest 41\n");
+                stream.write_all(b"FRAME 42 2 3 24\n").unwrap();
+                let pixels: Vec<u8> = (0..24).collect();
+                stream.write_all(&pixels).unwrap();
+            },
+            41,
+        );
+        let Some(Ok(Some((width, height, rgba, sequence, received)))) = result else {
+            panic!("expected a frame, got {result:?}");
+        };
+        assert_eq!((width, height, sequence), (2, 3, 42));
+        assert_eq!(rgba, (0..24).collect::<Vec<u8>>());
+        assert!(received.is_some());
+        assert_eq!(cached.sequence, 42);
+        assert_eq!(cached.rgba, rgba);
+    }
+
+    #[test]
+    fn latest_before_first_frame_reports_empty_state() {
+        let (result, cached) = probe_latest(
+            |stream, command| {
+                assert_eq!(command, "latest 0\n");
+                stream.write_all(b"EMPTY\n").unwrap();
+            },
+            0,
+        );
+        assert!(matches!(result, Some(Ok(None))));
+        assert_eq!(cached.sequence, 0);
+        assert!(cached.error.is_none());
+    }
+
+    #[test]
+    fn latest_capture_error_is_distinguished_from_unchanged() {
+        let (result, cached) = probe_latest(
+            |stream, command| {
+                assert_eq!(command, "latest 7\n");
+                stream.write_all(b"ERROR ImageReader: boom\n").unwrap();
+            },
+            7,
+        );
+        let Some(Err(error)) = result else {
+            panic!("expected an error, got {result:?}");
+        };
+        assert_eq!(error, "display=1 latest: ImageReader: boom");
+        assert_eq!(cached.error.as_deref(), Some("ImageReader: boom"));
+    }
 
     #[test]
     fn static_image_reader_frame_preserves_metadata() {

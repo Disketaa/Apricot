@@ -15,7 +15,7 @@ const SESSION: u32 = 1 << 31;
 static NEXT_SEQUENCE: AtomicU64 = AtomicU64::new(1);
 const MAX_PACKET: usize = 4 * 1024 * 1024;
 
-#[derive(Default)]
+#[derive(Default, Clone)]
 pub(super) struct LatestFrame {
     pub rgba: Vec<u8>,
     pub sequence: u64,

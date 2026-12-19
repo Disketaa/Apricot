@@ -80,11 +80,15 @@ enum SystemOperationGuard {
 fn lock_system_operation(write: bool) -> Result<SystemOperationGuard, String> {
     if write {
         Ok(SystemOperationGuard::Write(
-            PROJECT_SYSTEM_OPERATION.write().map_err(|error| error.to_string())?,
+            PROJECT_SYSTEM_OPERATION
+                .write()
+                .map_err(|error| error.to_string())?,
         ))
     } else {
         Ok(SystemOperationGuard::Read(
-            PROJECT_SYSTEM_OPERATION.read().map_err(|error| error.to_string())?,
+            PROJECT_SYSTEM_OPERATION
+                .read()
+                .map_err(|error| error.to_string())?,
         ))
     }
 }

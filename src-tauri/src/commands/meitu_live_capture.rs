@@ -379,7 +379,10 @@ fn benchmark_preview_frame_sync(
     let Some(display) = slot.as_ref() else {
         return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
     };
-    let frame = match display.try_latest_frame() {
+    // The device skips the RGBA transfer when its cached sequence is not newer
+    // than the worker preview's last seen one; an empty payload means
+    // "unchanged".
+    let frame = match display.try_latest_frame(last_sequence) {
         Some(Ok(Some(frame))) => Some(frame),
         Some(Ok(None)) => None,
         Some(Err(error)) => return Err(error),
