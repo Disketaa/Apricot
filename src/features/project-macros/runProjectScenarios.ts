@@ -111,12 +111,21 @@ export async function runProjectScenarios(
       { current: 1, total, estimatedEndAt },
       targetIds.slice(1)
     );
-    for (let worker = 0; worker < workerLimit && !signal.aborted; worker++) {
+    const prepareWorker = async (worker: number) => {
+      if (signal.aborted) return false;
       startedWorkers.push(worker);
-      addLog(`Обработчик ${worker + 1}: ${await startMeituProjectBatch(worker)}`);
-    }
+      try {
+        addLog(`Обработчик ${worker + 1}: ${await startMeituProjectBatch(worker)}`);
+        return true;
+      } catch (error) {
+        const failure = `Не запустился обработчик ${worker + 1}: ${errorMessage(error)}`;
+        failures.push(failure);
+        addLog(failure);
+        return false;
+      }
+    };
     const processQueue = async (worker: number) => {
-      while (!signal.aborted && !failures.length && next < total) {
+      while (!signal.aborted && next < total) {
         const index = next++;
         const photo = targets[index];
         reportActiveWorkers(++activeWorkers);
@@ -189,12 +198,20 @@ export async function runProjectScenarios(
           const failure = `${photo.name}: ${errorMessage(error)}`;
           failures.push(failure);
           addLog(failure);
+          break;
         } finally {
           reportActiveWorkers(--activeWorkers);
         }
       }
     };
-    await Promise.all(startedWorkers.map(processQueue));
+    const primaryReady = await prepareWorker(0);
+    await Promise.all([
+      primaryReady && processQueue(0),
+      workerLimit === 2 &&
+        (async () => {
+          if (await prepareWorker(1)) await processQueue(1);
+        })(),
+    ]);
   } finally {
     for (const worker of startedWorkers.reverse()) {
       try {

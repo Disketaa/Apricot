@@ -23,9 +23,10 @@ pub(super) struct LatestFrame {
     pub error: Option<String>,
 }
 
-pub(super) fn receive(socket: TcpStream, latest: Arc<Mutex<LatestFrame>>) {
+pub(super) fn receive(socket: TcpStream, latest: Arc<Mutex<LatestFrame>>, display_id: u32) {
     if let Err(error) = decode(&socket, &latest) {
         let _ = socket.shutdown(Shutdown::Both);
+        eprintln!("[android] display={display_id} video ended: {error}");
         if let Ok(mut frame) = latest.lock() {
             frame.rgba.clear();
             frame.error = Some(error.to_string());

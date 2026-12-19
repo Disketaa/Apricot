@@ -338,15 +338,19 @@ fn ensure_meitu_running(adb: &Path, _small: bool) -> Result<bool, String> {
             return Err(format!("display={id}: {}", describe_result(&result)));
         }
     }
-    let deadline = Instant::now() + Duration::from_secs(8);
-    while pixels().is_none() {
-        if Instant::now() >= deadline {
-            stop_display();
-            return Err(format!(
-                "display={id}: no decoded frame after starting Meitu"
-            ));
+    // The managed profile's launcher can stay blank. The project photo
+    // opener verifies fresh editor pixels before it permits replay.
+    if worker::index() == 0 {
+        let deadline = Instant::now() + Duration::from_secs(8);
+        while pixels().is_none() {
+            if Instant::now() >= deadline {
+                stop_display();
+                return Err(format!(
+                    "display={id}: no decoded frame after starting Meitu"
+                ));
+            }
+            std::thread::sleep(Duration::from_millis(40));
         }
-        std::thread::sleep(Duration::from_millis(40));
     }
     eprintln!("[audit] launch.activity_and_frame_ms={}", phase.elapsed().as_millis());
     Ok(started)

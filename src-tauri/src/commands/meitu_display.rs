@@ -100,11 +100,17 @@ impl AndroidDisplay {
                 "max_fps=30",
             ])
             .stdout(Stdio::piped())
-            .stderr(Stdio::null())
+            .stderr(Stdio::piped())
             .spawn()
             .map_err(|error| format!("Starting scrcpy: {error}"))?;
         let stdout = server.stdout.take().expect("piped scrcpy stdout");
+        let stderr = server.stderr.take().expect("piped scrcpy stderr");
         display.server = Some(server);
+        display.threads.push(thread::spawn(move || {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                eprintln!("[android] scrcpy stderr: {line}");
+            }
+        }));
         let (send, receive) = mpsc::channel();
         display.threads.push(thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
@@ -158,12 +164,11 @@ impl AndroidDisplay {
             .recv_timeout(Duration::from_secs(5))
             .map_err(|error| format!("scrcpy virtual display ID: {error}"))?;
         let latest = display.latest.clone();
+        let id = display.id;
         display
             .threads
-            .push(thread::spawn(move || meitu_video::receive(socket, latest)));
-        if super::meitu_worker::index() == 0 {
-            display.keep_awake()?;
-        }
+            .push(thread::spawn(move || meitu_video::receive(socket, latest, id)));
+        display.keep_awake()?;
         Ok(display)
     }
 
