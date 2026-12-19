@@ -220,7 +220,6 @@ public final class ApricotDisplay {
             BufferedReader commands = new BufferedReader(new InputStreamReader(input, "UTF-8"));
             String command;
             while ((command = commands.readLine()) != null) {
-                System.err.println("[apricot.display] cmd=" + command + " t=" + System.nanoTime());
                 try {
                     handleCommand(command, output);
                 } catch (Throwable error) {

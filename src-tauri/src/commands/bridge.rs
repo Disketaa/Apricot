@@ -57,11 +57,7 @@ fn diag(message: &str) {
 }
 
 static MEITU_OPERATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
-/// Deliberate policy: Meitu exports are serialized across workers even though
-/// each export drives its own display and per-profile storage. This keeps the
-/// export flow reproducible while the read side of PROJECT_SYSTEM_OPERATION
-/// still lets unrelated workers open photos and replay macros concurrently.
-static MEITU_EXPORT_OPERATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+static EXPORT_SEQUENCE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 // System operations are exclusive; macro replays share the read side.
 static PROJECT_SYSTEM_OPERATION: std::sync::RwLock<()> = std::sync::RwLock::new(());
 
@@ -260,12 +256,20 @@ fn force_stop_meitu_for_user(adb: &Path, android_user: u32) -> Result<(), String
 struct ProjectBatch {
     inputs: Vec<String>,
     export: Option<String>,
+    export_pending: bool,
+}
+
+impl ProjectBatch {
+    fn export_blocked(&self) -> bool {
+        self.export_pending || self.export.is_some()
+    }
 }
 
 const fn empty_batch() -> std::sync::Mutex<ProjectBatch> {
     std::sync::Mutex::new(ProjectBatch {
         inputs: Vec::new(),
         export: None,
+        export_pending: false,
     })
 }
 static PROJECT_BATCHES: [std::sync::Mutex<ProjectBatch>; worker::MAX_WORKERS] =
@@ -305,14 +309,11 @@ fn batch_storage(adb: &Path) -> String {
 }
 
 fn prepare_project_session(adb: &Path) -> Result<String, String> {
-    if project_batch()
-        .lock()
-        .map_err(|e| e.to_string())?
-        .export
-        .is_some()
-    {
+    let batch = project_batch().lock().map_err(|e| e.to_string())?;
+    if batch.export_blocked() {
         return Err("Meitu: an unconfirmed export remains for recovery".into());
     }
+    drop(batch);
     let phase = Instant::now();
     let before = batch_storage(adb);
     eprintln!("[audit] batch.storage_ms={}", phase.elapsed().as_millis());
@@ -473,6 +474,9 @@ pub async fn confirm_meitu_project_export(project_worker: Option<usize>) -> Resu
                 .export
                 .as_deref()
                 .ok_or("Нет экспорта Meitu для подтверждения")?;
+            if !export_path_in_storage(path, &worker::storage()) {
+                return Err("Meitu export is outside the worker storage".into());
+            }
             let started = Instant::now();
             remove_android_file(&adb, path)?;
             eprintln!(
@@ -480,6 +484,7 @@ pub async fn confirm_meitu_project_export(project_worker: Option<usize>) -> Resu
                 started.elapsed().as_millis()
             );
             batch.export = None;
+            batch.export_pending = false;
             Ok(())
         })();
         result.map_err(|error| {
@@ -1507,6 +1512,13 @@ enum ProjectSaveAction {
 const QUICK_SAVE_LABELS: &[&str] = &["Быстрое сохранение", "Quick Save", "Quick save"];
 const ANDROID_SCREEN: [i32; 4] = [0, 0, 374, 806];
 
+fn export_timestamp_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
 fn project_save_action(xml: &str, frame: [i32; 4]) -> Option<ProjectSaveAction> {
     let toolbar = [
         frame[0] + (frame[2] - frame[0]) / 2,
@@ -1614,6 +1626,11 @@ fn start_project_export(
                     if project {
                         meitu_visual_trace::capture("export", 4, "before", "quick-save");
                     }
+                    eprintln!(
+                        "[export] {} save_input_ms={}",
+                        worker_context(),
+                        export_timestamp_ms()
+                    );
                     let quick_save_result = adb_tap_xy(adb, point.0, point.1);
                     if project {
                         meitu_visual_trace::capture("export", 5, "after", "quick-save");
@@ -1631,6 +1648,11 @@ fn start_project_export(
             if project {
                 meitu_visual_trace::capture("export", 2, "before", "save");
             }
+            eprintln!(
+                "[export] {} save_input_ms={}",
+                worker_context(),
+                export_timestamp_ms()
+            );
             let save_result = adb_tap_xy(adb, point.0, point.1);
             if project {
                 meitu_visual_trace::capture("export", 3, "after", "save");
@@ -1659,19 +1681,55 @@ fn recent_meitu_exports(adb: &Path) -> Result<Vec<String>, String> {
     Ok(output.lines().map(str::to_owned).collect())
 }
 
+fn export_path_in_storage(path: &str, storage: &str) -> bool {
+    let Some(relative) = path.strip_prefix(storage).and_then(|p| p.strip_prefix('/')) else {
+        return false;
+    };
+    let mut parts = relative.split('/');
+    matches!(parts.next(), Some("DCIM" | "Pictures" | "MTXX"))
+        && parts.all(|part| !part.is_empty() && part != "." && part != "..")
+}
+
+fn new_export_candidate(
+    before: &[String],
+    current: Vec<String>,
+    storage: &str,
+) -> Result<Option<String>, String> {
+    let mut candidates = Vec::new();
+    for file in current {
+        let path = file
+            .splitn(3, '|')
+            .nth(2)
+            .ok_or("Invalid Meitu export inventory")?;
+        if !export_path_in_storage(path, storage) {
+            return Err("Meitu export is outside the worker storage".into());
+        }
+        if !before
+            .iter()
+            .any(|old| old.splitn(3, '|').nth(2) == Some(path))
+        {
+            candidates.push(file);
+        }
+    }
+    match candidates.len() {
+        0 => Ok(None),
+        1 => Ok(candidates.pop()),
+        _ => Err(
+            "Meitu создала несколько файлов. Экспорт нельзя однозначно связать с кадром.".into(),
+        ),
+    }
+}
+
 fn save_project_scenario_photo(
     adb: &Path,
     logs: &mut Vec<String>,
     project: bool,
 ) -> Result<String, String> {
-    if project
-        && project_batch()
-            .lock()
-            .map_err(|e| e.to_string())?
-            .export
-            .is_some()
-    {
-        return Err("Meitu: an unconfirmed export remains for recovery".into());
+    if project {
+        let batch = project_batch().lock().map_err(|e| e.to_string())?;
+        if batch.export_blocked() {
+            return Err("Meitu: an unconfirmed export remains for recovery".into());
+        }
     }
     let labels = ["Сохранить", "Save"];
     let export_all = Instant::now();
@@ -1683,6 +1741,12 @@ fn save_project_scenario_photo(
     );
     let export_started = Instant::now();
     eprintln!("[export] {} start", worker_context());
+    if project {
+        project_batch()
+            .lock()
+            .map_err(|e| e.to_string())?
+            .export_pending = true;
+    }
     let (save, mut confirmed) = start_project_export(adb, logs, project)?;
     if project {
         meitu_visual_trace::capture("export", 6, "before", "wait-for-export");
@@ -1696,16 +1760,8 @@ fn save_project_scenario_photo(
         if project {
             check_project_runtime()?;
         }
-        let mut candidates = recent_meitu_exports(adb)?
-            .into_iter()
-            .filter(|file| !before.contains(file));
-        let current = candidates.next();
-        if candidates.next().is_some() {
-            return Err(
-                "Meitu создала несколько файлов. Экспорт нельзя однозначно связать с кадром."
-                    .into(),
-            );
-        }
+        let current =
+            new_export_candidate(&before, recent_meitu_exports(adb)?, &worker::storage())?;
         if let Some(file) = current.as_deref()
             && previous.as_deref() == Some(file)
         {
@@ -1727,7 +1783,13 @@ fn save_project_scenario_photo(
                     .duration_since(std::time::UNIX_EPOCH)
                     .map_err(|error| error.to_string())?
                     .as_nanos();
-                let local = directory.join(format!("scenario_{stamp}.{extension}"));
+                let sequence = EXPORT_SEQUENCE.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                let token = format!(
+                    "{}-{}-{stamp}-{sequence}",
+                    std::process::id(),
+                    worker::index()
+                );
+                let local = directory.join(format!("scenario_{token}.{extension}"));
                 eprintln!(
                     "[audit] {} export.save_and_wait_ms={}",
                     worker_context(),
@@ -1735,8 +1797,7 @@ fn save_project_scenario_photo(
                 );
                 let pull_started = Instant::now();
                 let staged = if worker::index() != 0 {
-                    let stage =
-                        format!("/data/local/tmp/apricot-export-{}-{stamp}", worker::index());
+                    let stage = format!("/data/local/tmp/apricot-export-{token}");
                     worker::root(
                         adb,
                         &format!(
@@ -1776,9 +1837,10 @@ fn save_project_scenario_photo(
                     project_batch().lock().map_err(|e| e.to_string())?.export =
                         Some(remote.to_owned());
                     eprintln!(
-                        "[export] {} complete elapsed_ms={}",
+                        "[export] {} complete elapsed_ms={} finished_ms={}",
                         worker_context(),
-                        export_started.elapsed().as_millis()
+                        export_started.elapsed().as_millis(),
+                        export_timestamp_ms()
                     );
                     if project {
                         meitu_visual_trace::capture("export", 7, "after", "export");
@@ -2991,12 +3053,8 @@ pub async fn save_meitu_photo(
             let _operation = worker::operation(&MEITU_OPERATION)
                 .try_lock()
                 .map_err(|_| "Meitu operation already in progress")?;
-            // Lock order: worker operation -> export -> system. Exports of
-            // different workers serialize here; a project export holds only
-            // the read system side, so it never blocks another worker's open
-            // or replay. Non-project export drives the shared worker-0
-            // display and keeps the exclusive side.
-            let _export = MEITU_EXPORT_OPERATION.lock().map_err(|e| e.to_string())?;
+            // The worker lock protects its display, batch state and storage.
+            // Non-project operations still take the exclusive system lock.
             let _system = lock_system_operation(!project_scenario)?;
             let mut logs = Vec::new();
             let adb = adb_path()?;
@@ -3577,6 +3635,75 @@ mod meitu_window_tests {
             ),
             None
         );
+    }
+
+    #[test]
+    fn parallel_export_inventory_is_worker_isolated() {
+        let before = vec!["1|10|/data/media/10/DCIM/old.jpg".to_string()];
+        let current = vec![
+            "2|20|/data/media/10/DCIM/old.jpg".to_string(),
+            "2|30|/data/media/10/Pictures/new.jpg".to_string(),
+        ];
+        assert_eq!(
+            new_export_candidate(&before, current.clone(), "/data/media/10").unwrap(),
+            Some(current[1].clone())
+        );
+        assert!(new_export_candidate(&before, current, "/data/media/11").is_err());
+        assert!(!export_path_in_storage(
+            "/data/media/10/DCIM/../other.jpg",
+            "/data/media/10"
+        ));
+        assert!(!export_path_in_storage(
+            "/data/media/100/DCIM/photo.jpg",
+            "/data/media/10"
+        ));
+        assert!(
+            new_export_candidate(
+                &[],
+                vec![
+                    "1|1|/data/media/10/DCIM/a.jpg".into(),
+                    "1|1|/data/media/10/DCIM/b.jpg".into()
+                ],
+                "/data/media/10"
+            )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parallel_export_failure_blocks_only_its_worker() {
+        let failed = ProjectBatch {
+            export_pending: true,
+            ..Default::default()
+        };
+        let other = ProjectBatch::default();
+        assert!(failed.export_blocked());
+        assert!(!other.export_blocked());
+    }
+
+    #[test]
+    fn parallel_export_worker_locks_overlap_and_reject_duplicates() {
+        let primary = std::sync::Arc::new(std::sync::Mutex::new(()));
+        let (entered_tx, entered_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel();
+        let thread_primary = primary.clone();
+        let handle = std::thread::spawn(move || {
+            let _scope = worker::enter_project(Some(6)).unwrap();
+            let _operation = worker::operation(&thread_primary).try_lock().unwrap();
+            let _system = lock_system_operation(false).unwrap();
+            entered_tx.send(()).unwrap();
+            release_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        {
+            let _scope = worker::enter_project(Some(7)).unwrap();
+            let _operation = worker::operation(&primary).try_lock().unwrap();
+            let _system = lock_system_operation(false).unwrap();
+            let _same_worker = worker::enter_project(Some(6)).unwrap();
+            assert!(worker::operation(&primary).try_lock().is_err());
+        }
+        release_tx.send(()).unwrap();
+        handle.join().unwrap();
     }
 
     #[test]
