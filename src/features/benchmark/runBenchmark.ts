@@ -4,6 +4,7 @@ import {
   confirmMeituProjectExport,
   finishMeituProjectBatch,
   MAX_MEITU_WORKERS,
+  type MeituMacroStep,
   type MeituProcessResult,
   openProjectPhotoInMeitu,
   prepareMeituProjectBatch,
@@ -22,8 +23,44 @@ export interface BenchmarkRunResult {
   resultPaths: string[];
 }
 
+export type BenchmarkWorkerStage =
+  | "preparing"
+  | "opening"
+  | "ready"
+  | "running"
+  | "exporting"
+  | "completed"
+  | "failed"
+  | "cancelled";
+
+export interface BenchmarkWorkerState {
+  runId: string;
+  worker: number;
+  stage: BenchmarkWorkerStage;
+  actionIndex: number;
+  actionTotal: number;
+  actionType: string;
+  actionName: string;
+  startedAt: number | null;
+  finishedAt: number | null;
+  error: string | null;
+  resultPath: string | null;
+}
+
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
+}
+
+function actionLabel(step: MeituMacroStep): { type: string; name: string } {
+  return step.type === "swipe"
+    ? {
+        type: "swipe",
+        name: `Свайп (${Math.round(step.x * 100) / 100}, ${Math.round(step.y * 100) / 100}) → (${Math.round((step.x2 ?? 0) * 100) / 100}, ${Math.round((step.y2 ?? 0) * 100) / 100})`,
+      }
+    : {
+        type: "tap",
+        name: `Тап (${Math.round(step.x * 100) / 100}, ${Math.round(step.y * 100) / 100})`,
+      };
 }
 
 export async function runBenchmark(
@@ -31,7 +68,8 @@ export async function runBenchmark(
   referencePath: string,
   workerCount: number,
   signal: AbortSignal,
-  reportActiveWorkers: (count: number) => void
+  reportActiveWorkers: (count: number) => void,
+  reportWorkerStates?: (states: BenchmarkWorkerState[]) => void
 ): Promise<BenchmarkRunResult> {
   const { isProcessing, isUpdatingPhotos, setProcessing, addLog } = useEditorStore.getState();
   if (isProcessing || isUpdatingPhotos) {
@@ -53,8 +91,32 @@ export async function runBenchmark(
   let completed = 0;
   let activeWorkers = 0;
 
+  // Per-worker state keyed by run ID + worker ID. Every patch merges into the
+  // worker's own record, so one worker's progress never overwrites another's.
+  const workerStates = new Map<number, BenchmarkWorkerState>();
+  const reportWorkers = () => reportWorkerStates?.([...workerStates.values()]);
+  const setWorkerState = (worker: number, patch: Partial<BenchmarkWorkerState>): void => {
+    const current = workerStates.get(worker) ?? {
+      runId,
+      worker,
+      stage: "preparing" as BenchmarkWorkerStage,
+      actionIndex: 0,
+      actionTotal: steps.length,
+      actionType: "",
+      actionName: "",
+      startedAt: null,
+      finishedAt: null,
+      error: null,
+      resultPath: null,
+    };
+    workerStates.set(worker, { ...current, ...patch, runId, worker });
+    reportWorkers();
+  };
+
   const onAbort = () => {
-    void cancelMeituReplay().catch((error: unknown) =>
+    // Pass the run ID so a cancel that lands before a worker registers its
+    // replay is remembered and rejects that replay instead of being lost.
+    void cancelMeituReplay({ runId }).catch((error: unknown) =>
       addLog(`Не удалось отменить воспроизведение: ${errorMessage(error)}`)
     );
   };
@@ -63,9 +125,25 @@ export async function runBenchmark(
   const setStage = (stage: string, percent: number) =>
     setProcessing(true, { stage, percent, etaSeconds: 0, determinate: percent > 0 });
 
+  const markCancelled = (worker: number) =>
+    setWorkerState(worker, { stage: "cancelled", finishedAt: Date.now() });
+
   try {
     setStage("Подготовка воркеров…", 2);
     const workerIds = Array.from({ length: workerLimit }, (_, worker) => worker);
+    if (signal.aborted) {
+      workerIds.forEach(markCancelled);
+      return {
+        workers: workerLimit,
+        completed,
+        failures,
+        cancelled: true,
+        resultPaths,
+      };
+    }
+    workerIds.forEach((worker) =>
+      setWorkerState(worker, { stage: "preparing", startedAt: Date.now() })
+    );
     let preparedWorkers: number[] = [];
     try {
       const preparation = await prepareMeituProjectBatch(workerIds);
@@ -74,47 +152,131 @@ export async function runBenchmark(
       startedWorkers.push(...preparedWorkers);
     } catch (error) {
       failures.push(`Не запустился обработчик: ${errorMessage(error)}`);
+      workerIds.forEach((worker) =>
+        setWorkerState(worker, {
+          stage: "failed",
+          finishedAt: Date.now(),
+          error: errorMessage(error),
+        })
+      );
+    }
+    if (signal.aborted) {
+      preparedWorkers.forEach(markCancelled);
+      return {
+        workers: workerLimit,
+        completed,
+        failures,
+        cancelled: true,
+        resultPaths,
+      };
     }
 
     // Open the same reference photo in every worker sequentially; each open
     // returns only after the editor.ready barrier, so no replay starts early.
     const opened = new Map<number, MeituProcessResult>();
     for (const worker of preparedWorkers) {
-      if (signal.aborted) break;
+      if (signal.aborted) {
+        markCancelled(worker);
+        continue;
+      }
+      setWorkerState(worker, { stage: "opening" });
       try {
         const result = await openProjectPhotoInMeitu(referencePath, worker);
         result.logs.forEach(addLog);
         opened.set(worker, result);
+        if (signal.aborted) {
+          markCancelled(worker);
+          continue;
+        }
+        setWorkerState(worker, { stage: "ready" });
       } catch (error) {
         failures.push(`Воркер ${worker + 1}: ${errorMessage(error)}`);
+        setWorkerState(worker, {
+          stage: "failed",
+          finishedAt: Date.now(),
+          error: errorMessage(error),
+        });
       }
     }
     const readyWorkers = preparedWorkers.filter((worker) => opened.has(worker));
+    setStage(`Выполнение сценария: воркеров ${readyWorkers.length}…`, 40);
 
     const runWorker = async (worker: number): Promise<void> => {
       reportActiveWorkers(++activeWorkers);
       try {
-        if (signal.aborted) return;
-        setStage(`Воркер ${worker + 1}: воспроизведение…`, 40);
+        if (signal.aborted) {
+          markCancelled(worker);
+          return;
+        }
+        setWorkerState(worker, { stage: "running", startedAt: Date.now(), actionIndex: 0 });
         await replayMeituMacro(snapshot.steps, snapshot.width, snapshot.height, {
           projectWorker: worker,
+          runId,
+          onStep: (progress) => {
+            // Ignore stale events from a previous run or another worker.
+            if (progress.runId !== runId || progress.projectWorker !== worker) return;
+            const step = snapshot.steps[progress.index];
+            if (!step) return;
+            const label = actionLabel(step);
+            setWorkerState(worker, {
+              stage: "running",
+              actionIndex: progress.index + 1,
+              actionType: label.type,
+              actionName: label.name,
+            });
+          },
         });
-        if (signal.aborted) return;
-        setStage(`Воркер ${worker + 1}: сохранение результата…`, 80);
+        if (signal.aborted) {
+          markCancelled(worker);
+          return;
+        }
+        setWorkerState(worker, { stage: "exporting" });
         const exported = await saveMeituPhoto(true, worker);
         exported.logs.forEach(addLog);
         if (!exported.processedPath) throw new Error("Meitu не вернула сохранённое фото.");
+        if (signal.aborted) {
+          markCancelled(worker);
+          return;
+        }
+        // A stored export is a success on its own: Android-side export
+        // confirmation problems must not erase the stored result.
         const stored = await storeBenchmarkExport(exported.processedPath, runId, worker);
         resultPaths.push(stored);
-        await confirmMeituProjectExport(worker);
         completed++;
+        setWorkerState(worker, {
+          stage: "completed",
+          finishedAt: Date.now(),
+          resultPath: stored,
+          error: null,
+        });
+        if (signal.aborted) return;
+        try {
+          await confirmMeituProjectExport(worker);
+        } catch (confirmError: unknown) {
+          addLog(
+            `Воркер ${worker + 1}: подтверждение экспорта не удалось: ${errorMessage(confirmError)}`
+          );
+        }
       } catch (error) {
         failures.push(`Воркер ${worker + 1}: ${errorMessage(error)}`);
+        setWorkerState(worker, {
+          stage: signal.aborted ? "cancelled" : "failed",
+          finishedAt: Date.now(),
+          error: errorMessage(error),
+        });
       } finally {
         reportActiveWorkers(--activeWorkers);
       }
     };
+    // Wait for every started worker task to settle before shared cleanup runs.
     await Promise.all(readyWorkers.map(runWorker));
+    if (signal.aborted) {
+      for (const worker of readyWorkers) {
+        const state = workerStates.get(worker);
+        if (state && !["completed", "failed", "cancelled"].includes(state.stage))
+          markCancelled(worker);
+      }
+    }
   } finally {
     signal.removeEventListener("abort", onAbort);
     for (const worker of startedWorkers.reverse()) {

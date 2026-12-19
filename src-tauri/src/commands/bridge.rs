@@ -159,7 +159,7 @@ fn ensure_other_workers_idle() -> Result<(), String> {
 
 #[tauri::command]
 pub async fn stop_meitu() -> Result<(), String> {
-    let _ = cancel_meitu_replay(None);
+    let _ = cancel_meitu_replay(None, None);
     tauri::async_runtime::spawn_blocking(|| {
         let _operation = MEITU_OPERATION.lock().map_err(|error| error.to_string())?;
         let _system = PROJECT_SYSTEM_OPERATION
@@ -544,7 +544,7 @@ fn clear_meitu_session_temp(adb: &Path, android_user: u32) -> Result<(), String>
 }
 
 pub(crate) fn stop_meitu_on_exit() {
-    let _ = cancel_meitu_replay(None);
+    let _ = cancel_meitu_replay(None, None);
     let Ok(_system) = PROJECT_SYSTEM_OPERATION.try_write() else {
         diag("Meitu exit cleanup skipped: another operation is active");
         return;
@@ -553,7 +553,7 @@ pub(crate) fn stop_meitu_on_exit() {
         let Ok(_scope) = worker::enter(Some(worker_id)) else {
             continue;
         };
-        let _ = cancel_meitu_replay(None);
+        let _ = cancel_meitu_replay(None, None);
         if let Ok(_operation) = worker::operation(&MEITU_OPERATION).try_lock()
             && worker::user() != 0
         {
@@ -3163,40 +3163,61 @@ impl ProjectReplayProgress {
 }
 
 #[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReplayStepProgress {
     index: usize,
     completed: bool,
+    project_worker: Option<usize>,
+    run_id: Option<String>,
 }
 
-static ACTIVE_REPLAYS: [std::sync::Mutex<Option<bool>>; worker::MAX_WORKERS] =
-    [const { std::sync::Mutex::new(None) }; worker::MAX_WORKERS];
-fn active_replay() -> &'static std::sync::Mutex<Option<bool>> {
+#[derive(Default)]
+struct ReplaySlot {
+    active: bool,
+    cancelled: bool,
+    // Cancel recorded before a replay registered: consumed by the next start
+    // of the same run, so a cancel never misses a registering replay.
+    pending_cancel_run: Option<String>,
+}
+static ACTIVE_REPLAYS: [std::sync::Mutex<ReplaySlot>; worker::MAX_WORKERS] = [const {
+    std::sync::Mutex::new(ReplaySlot {
+        active: false,
+        cancelled: false,
+        pending_cancel_run: None,
+    })
+};
+    worker::MAX_WORKERS];
+fn active_replay() -> &'static std::sync::Mutex<ReplaySlot> {
     &ACTIVE_REPLAYS[worker::index()]
 }
 
 struct ActiveReplay;
 
 impl ActiveReplay {
-    fn start() -> Result<Self, String> {
-        let mut active = active_replay().lock().map_err(|e| e.to_string())?;
-        if active.is_some() {
+    fn start(run_id: Option<String>) -> Result<Self, String> {
+        let mut slot = active_replay().lock().map_err(|e| e.to_string())?;
+        if slot.active {
             return Err("Meitu уже воспроизводит сценарий".into());
         }
-        *active = Some(false);
+        if slot.pending_cancel_run.as_ref() == run_id.as_ref() {
+            slot.pending_cancel_run = None;
+            return Err("Воспроизведение отменено".into());
+        }
+        slot.active = true;
+        slot.cancelled = false;
         Ok(Self)
     }
 
     fn cancelled(&self) -> bool {
-        active_replay()
-            .lock()
-            .map_or(true, |active| *active == Some(true))
+        active_replay().lock().map_or(true, |slot| slot.cancelled)
     }
 }
 
 impl Drop for ActiveReplay {
     fn drop(&mut self) {
-        if let Ok(mut active) = active_replay().lock() {
-            *active = None;
+        if let Ok(mut slot) = active_replay().lock() {
+            slot.active = false;
+            slot.cancelled = false;
         }
     }
 }
@@ -3207,24 +3228,33 @@ pub fn set_meitu_visual_trace(enabled: bool) {
 }
 
 #[tauri::command]
-pub fn cancel_meitu_replay(project_worker: Option<usize>) -> Result<(), String> {
-    let cancel = |active: &mut Option<bool>| {
-        if let Some(cancelled) = active.as_mut() {
-            *cancelled = true;
+pub fn cancel_meitu_replay(
+    project_worker: Option<usize>,
+    run_id: Option<String>,
+) -> Result<(), String> {
+    let cancel = |slot: &mut ReplaySlot, run_id: &Option<String>| {
+        if slot.active {
+            slot.cancelled = true;
+        } else if let Some(run) = run_id {
+            // No replay yet on this worker: remember the cancel so a replay of
+            // the same run cannot register afterwards.
+            slot.pending_cancel_run = Some(run.clone());
         }
     };
     if let Some(worker_id) = project_worker {
         if worker_id >= worker::MAX_WORKERS {
             return Err("Meitu: unknown project worker".into());
         }
-        let mut active = ACTIVE_REPLAYS[worker_id].lock().map_err(|e| e.to_string())?;
-        cancel(&mut active);
+        let mut slot = ACTIVE_REPLAYS[worker_id]
+            .lock()
+            .map_err(|e| e.to_string())?;
+        cancel(&mut slot, &run_id);
         return Ok(());
     }
     // Without an explicit worker, cancel every active replay (used by batch cancel).
     for slot in ACTIVE_REPLAYS.iter() {
-        if let Ok(mut active) = slot.lock() {
-            cancel(&mut active);
+        if let Ok(mut slot) = slot.lock() {
+            cancel(&mut slot, &run_id);
         }
     }
     Ok(())
@@ -3241,6 +3271,7 @@ pub async fn replay_meitu_macro(
     project_progress: Option<ProjectReplayProgress>,
     step_progress: tauri::ipc::Channel<ReplayStepProgress>,
     project_worker: Option<usize>,
+    run_id: Option<String>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _scope = if project_worker.is_some() {
@@ -3260,7 +3291,7 @@ pub async fn replay_meitu_macro(
         if project_worker.is_some() {
             check_project_transport(&adb)?;
         }
-        let replay = ActiveReplay::start()?;
+        let replay = ActiveReplay::start(run_id.clone())?;
         let replay_started = Instant::now();
         eprintln!("[macro] replay.start display={} actions={}", display_id()?, steps.len());
         let count = steps.len();
@@ -3280,7 +3311,12 @@ pub async fn replay_meitu_macro(
                 return Err("Некорректный шаг макроса".into());
             }
             if project_progress.is_none() {
-                let _ = step_progress.send(ReplayStepProgress { index, completed: false });
+                let _ = step_progress.send(ReplayStepProgress {
+                    index,
+                    completed: false,
+                    project_worker,
+                    run_id: run_id.clone(),
+                });
             }
             let delay = Duration::from_millis(step.delay_ms);
             let started = Instant::now();
@@ -3386,7 +3422,12 @@ pub async fn replay_meitu_macro(
                 input_result?;
             }
             if project_progress.is_none() {
-                let _ = step_progress.send(ReplayStepProgress { index, completed: true });
+                let _ = step_progress.send(ReplayStepProgress {
+                    index,
+                    completed: true,
+                    project_worker,
+                    run_id: run_id.clone(),
+                });
             }
             completed += step.planned_ms();
             if let Some(progress) = &project_progress {

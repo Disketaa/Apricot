@@ -170,9 +170,15 @@ export const sendMeituPreviewTouch = (
 interface ReplayStepProgress {
   index: number;
   completed: boolean;
+  projectWorker: number | null;
+  runId: string | null;
 }
 
-export const cancelMeituReplay = () => loggedInvoke<void>("cancel_meitu_replay");
+export const cancelMeituReplay = (options: { projectWorker?: number; runId?: string } = {}) =>
+  loggedInvoke<void>("cancel_meitu_replay", {
+    projectWorker: options.projectWorker,
+    runId: options.runId,
+  });
 
 export const replayMeituMacro = (
   steps: MeituMacroStep[],
@@ -182,6 +188,7 @@ export const replayMeituMacro = (
     captureSessionId?: string;
     projectProgress?: ProjectReplayProgress;
     projectWorker?: number;
+    runId?: string;
     onStep?: (progress: ReplayStepProgress) => void;
   } = {}
 ) => {
@@ -193,6 +200,7 @@ export const replayMeituMacro = (
     captureSessionId: options.captureSessionId,
     projectProgress: options.projectProgress,
     projectWorker: options.projectWorker,
+    runId: options.runId,
     stepProgress,
   });
 };

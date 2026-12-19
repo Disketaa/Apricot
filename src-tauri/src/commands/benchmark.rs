@@ -9,7 +9,12 @@ pub async fn store_benchmark_export(
 ) -> Result<String, String> {
     use tauri::Manager;
     tauri::async_runtime::spawn_blocking(move || {
-        if run_id.is_empty() || run_id.len() > 64 || !run_id.chars().all(|c| c.is_ascii_alphanumeric() || c == '-') {
+        if run_id.is_empty()
+            || run_id.len() > 64
+            || !run_id
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-')
+        {
             return Err("Некорректный идентификатор запуска benchmark".into());
         }
         let source_path = Path::new(&source);

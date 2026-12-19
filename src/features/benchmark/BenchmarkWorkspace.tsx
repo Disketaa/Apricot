@@ -1,4 +1,8 @@
-import { type BenchmarkRunResult, runBenchmark } from "@features/benchmark/runBenchmark";
+import {
+  type BenchmarkRunResult,
+  type BenchmarkWorkerState,
+  runBenchmark,
+} from "@features/benchmark/runBenchmark";
 import { MACRO_ICONS, resolveMacroAppearance } from "@features/macro-appearance/macroAppearance";
 import { loadMacros } from "@features/meitu/macroModel";
 import {
@@ -7,14 +11,16 @@ import {
   MAX_MEITU_WORKERS,
 } from "@shared/lib/tauri";
 import { studioAccentStyle } from "@shared/tokens/studioAccent";
-import { StudioButton, StudioSection, StudioSlider } from "@shared/ui";
+import { StudioButton, StudioSection, StudioSlider, StudioToggle } from "@shared/ui";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { Play, Smartphone, Square } from "lucide-react";
+import { Play, Smartphone, Square, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
 
 const WORKERS_STORAGE_KEY = "apricot.benchmarkWorkers";
+// Actual Android frame aspect ratio of the Meitu worker display.
+const FRAME_ASPECT = "aspect-[374/806]";
 
 const loadWorkerCount = (): number => {
   try {
@@ -56,8 +62,15 @@ export function BenchmarkWorkspace() {
   const [workerCount, setWorkerCount] = useState(loadWorkerCount);
   const [running, setRunning] = useState(false);
   const [activeWorkers, setActiveWorkers] = useState(0);
+  const [workerStates, setWorkerStates] = useState<BenchmarkWorkerState[]>([]);
   const [summary, setSummary] = useState("");
+  const [monitoring, setMonitoring] = useState(true);
+  const [runKey, setRunKey] = useState(0);
+  const [enlargedWorker, setEnlargedWorker] = useState<number | null>(null);
   const abortRef = useRef<AbortController | null>(null);
+  // Tile canvases by worker index: the lightbox mirrors the tile's canvas so
+  // each worker keeps exactly one outstanding preview request.
+  const previewCanvases = useRef(new Map<number, HTMLCanvasElement>());
 
   const start = () => {
     const scenario = scenarios.find((item) => item.id === scenarioId);
@@ -67,7 +80,17 @@ export function BenchmarkWorkspace() {
     setRunning(true);
     setSummary("");
     setActiveWorkers(0);
-    void runBenchmark(scenario, referencePath, workerCount, controller.signal, setActiveWorkers)
+    setWorkerStates([]);
+    setEnlargedWorker(null);
+    setRunKey((key) => key + 1);
+    void runBenchmark(
+      scenario,
+      referencePath,
+      workerCount,
+      controller.signal,
+      setActiveWorkers,
+      setWorkerStates
+    )
       .then((result) => setSummary(formatSummary(result)))
       .catch((error: unknown) =>
         setSummary(`Ошибка замера: ${error instanceof Error ? error.message : String(error)}`)
@@ -111,7 +134,7 @@ export function BenchmarkWorkspace() {
   const referenceSrc = referencePath ? convertFileSrc(referencePath) : null;
 
   return (
-    <div className="mx-auto flex w-full max-w-4xl flex-col gap-6">
+    <div className="flex w-full flex-col gap-6">
       <header className="flex flex-col gap-1">
         <span className="text-xs font-medium tracking-wide text-white/40">APRICOT / БЕНЧМАРК</span>
         <h1 className="text-2xl font-semibold text-white">Замер сценария</h1>
@@ -223,32 +246,68 @@ export function BenchmarkWorkspace() {
       </div>
 
       <StudioSection title="Превью воркеров" defaultOpen>
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(96px,1fr))] gap-4">
-          {Array.from({ length: workerCount }, (_, index) => (
-            <WorkerPreview key={index} index={index + 1} worker={index} running={running} />
-          ))}
+        <div className="mb-2 max-w-64">
+          <StudioToggle label="Мониторинг экранов" checked={monitoring} onChange={setMonitoring} />
+        </div>
+        <div className="grid grid-cols-[repeat(auto-fill,minmax(240px,1fr))] gap-4">
+          {Array.from({ length: workerCount }, (_, index) => {
+            const state = workerStates.find((item) => item.worker === index);
+            return (
+              <WorkerPreview
+                key={`${runKey}-${index}`}
+                index={index + 1}
+                worker={index}
+                running={running}
+                monitoring={monitoring}
+                state={state}
+                registerCanvas={(canvas) => {
+                  if (canvas) previewCanvases.current.set(index, canvas);
+                  else previewCanvases.current.delete(index);
+                }}
+                onEnlarge={() => setEnlargedWorker(index)}
+              />
+            );
+          })}
         </div>
       </StudioSection>
+
+      {enlargedWorker !== null ? (
+        <PreviewLightbox
+          index={enlargedWorker + 1}
+          sourceCanvas={previewCanvases.current.get(enlargedWorker) ?? null}
+          state={workerStates.find((item) => item.worker === enlargedWorker)}
+          onClose={() => setEnlargedWorker(null)}
+        />
+      ) : null}
     </div>
   );
 }
 
+const STAGE_LABELS: Record<BenchmarkWorkerState["stage"], string> = {
+  preparing: "Подготовка",
+  opening: "Открытие фото",
+  ready: "Готов",
+  running: "Воспроизведение",
+  exporting: "Сохранение",
+  completed: "Завершён",
+  failed: "Ошибка",
+  cancelled: "Отменён",
+};
+
+function formatElapsed(from: number, to: number): string {
+  const seconds = Math.max(0, Math.floor((to - from) / 1000));
+  const minutes = Math.floor(seconds / 60);
+  return minutes ? `${minutes}:${String(seconds % 60).padStart(2, "0")}` : `${seconds} с`;
+}
+
 const PREVIEW_INTERVAL_MS = 200;
 
-function WorkerPreview({
-  index,
-  worker,
-  running,
-}: {
-  index: number;
-  worker: number;
-  running: boolean;
-}) {
+function useWorkerFramePolling(worker: number, active: boolean) {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const [hasFrame, setHasFrame] = useState(false);
 
   useEffect(() => {
-    if (!running) return;
+    if (!active) return;
     let disposed = false;
     let timer = 0;
     let inFlight = false;
@@ -289,18 +348,55 @@ function WorkerPreview({
       disposed = true;
       if (timer) window.clearTimeout(timer);
     };
-  }, [running, worker]);
+  }, [active, worker]);
+
+  return { canvasRef, hasFrame };
+}
+
+function WorkerPreview({
+  index,
+  worker,
+  running,
+  monitoring,
+  state,
+  onEnlarge,
+  registerCanvas,
+}: {
+  index: number;
+  worker: number;
+  running: boolean;
+  monitoring: boolean;
+  state: BenchmarkWorkerState | undefined;
+  onEnlarge: () => void;
+  registerCanvas: (canvas: HTMLCanvasElement | null) => void;
+}) {
+  const { canvasRef, hasFrame } = useWorkerFramePolling(worker, running && monitoring);
+  const [now, setNow] = useState(() => Date.now());
+
+  useEffect(() => {
+    if (!state || ["completed", "failed", "cancelled"].includes(state.stage)) return;
+    const ticker = window.setInterval(() => setNow(Date.now()), 1000);
+    return () => window.clearInterval(ticker);
+  }, [state]);
+
+  useEffect(() => {
+    registerCanvas(canvasRef.current);
+    return () => registerCanvas(null);
+  }, [registerCanvas, hasFrame]);
 
   return (
     <div className="flex min-w-0 flex-col gap-2">
-      <div
-        className={`relative aspect-[9/16] w-full overflow-hidden rounded-[8px] bg-[#1C1C1E] ring-1 ring-inset ${
-          running ? "ring-[#FB9F3A]/60" : "ring-white/[0.08]"
+      <button
+        type="button"
+        title="Увеличить"
+        onClick={onEnlarge}
+        className={`relative ${FRAME_ASPECT} w-full cursor-zoom-in overflow-hidden rounded-[8px] bg-[#1C1C1E] text-left ring-1 ring-inset transition-colors ${
+          running ? "ring-[#FB9F3A]/60" : "ring-white/[0.08] hover:ring-white/25"
         }`}
       >
         <canvas
           ref={canvasRef}
-          className={`h-full w-full object-cover ${hasFrame ? "" : "hidden"}`}
+          className={`h-full w-full object-contain ${hasFrame ? "" : "hidden"}`}
         />
         {!hasFrame ? (
           <div className="flex h-full w-full items-center justify-center text-white/30">
@@ -310,6 +406,115 @@ function WorkerPreview({
         <span className="absolute top-2 left-2 rounded-full bg-black/60 px-2 py-0.5 text-[11px] font-medium text-white/80 tabular-nums">
           {`Воркер ${index}`}
         </span>
+        {state ? (
+          <span
+            className={`absolute bottom-2 left-2 rounded-full bg-black/60 px-2 py-0.5 text-[11px] text-white/80 ${
+              state.stage === "failed" ? "text-red-300" : ""
+            }`}
+          >
+            {STAGE_LABELS[state.stage]}
+          </span>
+        ) : null}
+      </button>
+      {state ? (
+        <div className="flex min-w-0 flex-col gap-0.5 px-1 text-[11px] text-white/60">
+          <span className="truncate tabular-nums">
+            {state.stage === "running" && state.actionName
+              ? `Действие ${state.actionIndex}/${state.actionTotal}: ${state.actionName}`
+              : STAGE_LABELS[state.stage]}
+          </span>
+          {state.startedAt ? (
+            <span className="tabular-nums">
+              {formatElapsed(state.startedAt, state.finishedAt ?? now)}
+            </span>
+          ) : null}
+          {state.error ? (
+            <span className="truncate text-red-400" title={state.error}>
+              {state.error}
+            </span>
+          ) : null}
+          {state.resultPath ? (
+            <span className="truncate" title={state.resultPath}>
+              {referenceFileName(state.resultPath)}
+            </span>
+          ) : null}
+        </div>
+      ) : null}
+    </div>
+  );
+}
+
+function PreviewLightbox({
+  index,
+  sourceCanvas,
+  state,
+  onClose,
+}: {
+  index: number;
+  sourceCanvas: HTMLCanvasElement | null;
+  state: BenchmarkWorkerState | undefined;
+  onClose: () => void;
+}) {
+  const canvasRef = useRef<HTMLCanvasElement>(null);
+  const [hasFrame, setHasFrame] = useState(false);
+
+  // Mirror the tile's canvas locally: the tile keeps the single outstanding
+  // preview request for this worker, the lightbox just copies pixels.
+  useEffect(() => {
+    if (!sourceCanvas) return;
+    const repaint = () => {
+      const surface = canvasRef.current;
+      const context = surface?.getContext("2d", { alpha: false });
+      if (!surface || !context || sourceCanvas.width === 0) return;
+      if (surface.width !== sourceCanvas.width) surface.width = sourceCanvas.width;
+      if (surface.height !== sourceCanvas.height) surface.height = sourceCanvas.height;
+      context.drawImage(sourceCanvas, 0, 0);
+      setHasFrame(true);
+    };
+    repaint();
+    const ticker = window.setInterval(repaint, PREVIEW_INTERVAL_MS);
+    return () => window.clearInterval(ticker);
+  }, [sourceCanvas]);
+
+  useEffect(() => {
+    const onKey = (event: KeyboardEvent) => {
+      if (event.key === "Escape") onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [onClose]);
+
+  return (
+    <div
+      className="fixed inset-0 z-50 flex flex-col items-center justify-center gap-4 bg-black/80 p-8"
+      role="dialog"
+      aria-label={`Превью воркера ${index}`}
+      onClick={onClose}
+    >
+      <div className="flex items-center gap-3 text-sm text-white/80">
+        <span className="font-medium tabular-nums">{`Воркер ${index}`}</span>
+        {state ? <span>{STAGE_LABELS[state.stage]}</span> : null}
+        <button
+          type="button"
+          aria-label="Закрыть"
+          className="rounded-full p-1 text-white/60 hover:text-white"
+          onClick={onClose}
+        >
+          <X size={20} strokeWidth={1.5} />
+        </button>
+      </div>
+      <div
+        className={`relative ${FRAME_ASPECT} h-[80vh] w-auto overflow-hidden rounded-[8px] bg-[#1C1C1E] ring-1 ring-inset ring-white/[0.12]`}
+      >
+        <canvas
+          ref={canvasRef}
+          className={`h-full w-full object-contain ${hasFrame ? "" : "hidden"}`}
+        />
+        {!hasFrame ? (
+          <div className="flex h-full w-full items-center justify-center text-white/30">
+            <Smartphone size={36} strokeWidth={1.5} />
+          </div>
+        ) : null}
       </div>
     </div>
   );
