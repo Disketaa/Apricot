@@ -1,5 +1,5 @@
 import { MeituMacroPanel } from "@features/meitu/MeituMacroPanel";
-import { createProject, deleteProject, listProjects } from "@shared/lib/tauri";
+import { createProject, deleteProject, listProjects, openMeituConsent } from "@shared/lib/tauri";
 import type { Project } from "@shared/types";
 import {
   StudioButton,
@@ -28,6 +28,18 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
   const [busy, setBusy] = useState(false);
   const [loading, setLoading] = useState(true);
   const [version, setVersion] = useState("");
+  const [openingMeitu, setOpeningMeitu] = useState(false);
+  const openMeitu = async () => {
+    setOpeningMeitu(true);
+    setError("");
+    try {
+      await openMeituConsent();
+    } catch (e) {
+      setError(String(e));
+    } finally {
+      setOpeningMeitu(false);
+    }
+  };
   const setProject = useEditorStore((state) => state.setProject);
   const current = useEditorStore((state) => state.project);
   useEffect(() => {
@@ -113,6 +125,13 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
             active={tab === "macros"}
             alignLeft
             onClick={() => setTab("macros")}
+          />
+          <StudioButton
+            label="Открыть Meitu · профиль 2"
+            variant="secondary"
+            alignLeft
+            disabled={processing || openingMeitu}
+            onClick={() => void openMeitu()}
           />
         </div>
         {current && (

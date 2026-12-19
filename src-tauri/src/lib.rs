@@ -55,6 +55,7 @@ pub fn run() {
             commands::bridge::finish_meitu_project_batch,
             commands::bridge::check_bridge_status,
             commands::bridge::ensure_meitu_launched,
+            commands::bridge::open_meitu_consent,
             commands::bridge::open_photo_in_meitu,
             commands::bridge::apply_meitu_auto,
             commands::bridge::save_meitu_photo,

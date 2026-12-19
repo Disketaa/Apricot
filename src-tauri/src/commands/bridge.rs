@@ -98,6 +98,10 @@ pub async fn stop_meitu() -> Result<(), String> {
 
 #[track_caller]
 fn force_stop_meitu() -> Result<(), String> {
+    if keep_meitu_open() {
+        diag("Meitu force-stop skipped: APRICOT_KEEP_MEITU_OPEN=1");
+        return Ok(());
+    }
     eprintln!(
         "[android] worker={} force-stop requested by {}",
         worker::index(),
@@ -111,7 +115,14 @@ fn force_stop_meitu() -> Result<(), String> {
     Ok(())
 }
 
+fn keep_meitu_open() -> bool {
+    std::env::var("APRICOT_KEEP_MEITU_OPEN").as_deref() == Ok("1")
+}
+
 fn cleanup_batch_inputs() -> Result<(), String> {
+    if keep_meitu_open() {
+        return Ok(());
+    }
     let adb = adb_path()?;
     let mut batch = project_batch().lock().map_err(|error| error.to_string())?;
     while let Some(path) = batch.inputs.last() {
@@ -521,6 +532,42 @@ fn ensure_meitu_running(adb: &Path) -> Result<bool, String> {
     );
     Ok(started)
 }
+#[tauri::command]
+pub async fn open_meitu_consent() -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(|| {
+        let _scope = worker::enter(Some(1))?;
+        let _operation = worker::operation(&MEITU_OPERATION)
+            .try_lock()
+            .map_err(|_| "Meitu operation already in progress")?;
+        let _system = PROJECT_SYSTEM_OPERATION
+            .write()
+            .map_err(|error| error.to_string())?;
+        let adb = adb_path()?;
+        ensure_adb_device_ready(&adb)?;
+        worker::ensure_profile(&adb)?;
+        ensure_adb_connected(&adb)?;
+        let mut command = adb_cmd(&adb);
+        command.args([
+            "shell",
+            "am",
+            "start",
+            "--user",
+            &worker::user().to_string(),
+            "--display",
+            "0",
+            "-n",
+            "com.mt.mtxx.mtxx/.alias.MainActivity",
+        ]);
+        let result = run_command(&mut command, Duration::from_secs(COMMAND_TIMEOUT_SECS));
+        if !result.success || result.stdout.contains("Error:") {
+            return Err(describe_result(&result));
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 #[tauri::command]
 pub async fn ensure_meitu_launched() -> Result<bool, String> {
     tauri::async_runtime::spawn_blocking(|| {

@@ -248,22 +248,19 @@ pub(super) fn ensure_profile(adb: &Path) -> Result<(), String> {
             "android.permission.READ_MEDIA_IMAGES",
         ],
     )?;
-    let permission = command(
-        adb,
-        &[
-            "shell",
-            "pm",
-            "check-permission",
-            "--user",
-            &id_text,
-            "android.permission.READ_MEDIA_IMAGES",
-            "com.mt.mtxx.mtxx",
-        ],
-    )?;
-    if permission.trim() != "granted" {
-        return Err(format!(
-            "Meitu media permission not granted for user {id}: {permission}"
-        ));
+    let permission = command(adb, &["shell", "dumpsys", "package", "com.mt.mtxx.mtxx"])?;
+    let user_header = format!("User {id}:");
+    let granted = permission
+        .lines()
+        .skip_while(|line| !line.trim().starts_with(&user_header))
+        .skip(1)
+        .take_while(|line| !line.trim().starts_with("User "))
+        .any(|line| {
+            line.trim()
+                .starts_with("android.permission.READ_MEDIA_IMAGES: granted=true")
+        });
+    if !granted {
+        return Err(format!("Meitu media permission not granted for user {id}"));
     }
     save_profile_mapping(id)?;
     PROFILE.store(id, Ordering::Release);
