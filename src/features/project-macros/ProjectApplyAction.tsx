@@ -1,3 +1,4 @@
+import { MAX_MEITU_WORKERS } from "@shared/lib/tauri";
 import { StudioButton, StudioSlider } from "@shared/ui";
 import { useRef, useState } from "react";
 
@@ -17,7 +18,7 @@ export function ProjectApplyAction() {
   const [activeWorkers, setActiveWorkers] = useState(0);
   const [workerCount, setWorkerCount] = useState(() => {
     const stored = Number(localStorage.getItem("apricot.projectMacroWorkers"));
-    return Number.isInteger(stored) && stored >= 1 && stored <= 8 ? stored : 1;
+    return Number.isInteger(stored) && stored >= 1 && stored <= MAX_MEITU_WORKERS ? stored : 1;
   });
   const activePhotoId = useEditorStore((state) => state.activePhotoId);
   const photos = useEditorStore((state) => state.photos);
@@ -45,7 +46,7 @@ export function ProjectApplyAction() {
           label="Параллельная обработка"
           value={workerCount}
           min={1}
-          max={8}
+          max={MAX_MEITU_WORKERS}
           defaultValue={1}
           disabled={isProcessing || batchAbort.current !== null}
           onChange={(value) => {

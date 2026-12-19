@@ -91,14 +91,62 @@ pub(super) fn require_profile() -> Result<(), String> {
     Ok(())
 }
 
-const PROFILE_NAME: &str = "ApricotBatch";
+const MANAGED: &str = "android.os.usertype.profile.MANAGED";
+const SECONDARY: &str = "android.os.usertype.full.SECONDARY";
 
 fn profile_name(worker: usize) -> String {
     if worker == 1 {
-        PROFILE_NAME.to_owned()
+        "ApricotBatch".into()
     } else {
-        format!("{PROFILE_NAME}{worker}")
+        format!("ApricotBatch{worker}")
     }
+}
+
+fn type_has_capacity(dump: &str, user_type: &str) -> bool {
+    let count = dump
+        .lines()
+        .filter(|line| line.trim().strip_prefix("Type: ") == Some(user_type))
+        .count();
+    let details: Vec<_> = dump
+        .lines()
+        .map(str::trim)
+        .skip_while(|line| line.strip_prefix("mName: ") != Some(user_type))
+        .skip(1)
+        .take_while(|line| !line.starts_with("mName: "))
+        .collect();
+    let value = |field| details.iter().find_map(|line| line.strip_prefix(field));
+    let capacity = |field| {
+        value(field)
+            .and_then(|limit| limit.parse::<i32>().ok())
+            .is_some_and(|max| max == -1 || (max > 0 && count < max as usize))
+    };
+    value("mEnabled: ") == Some("true")
+        && capacity("mMaxAllowed: ")
+        && (user_type != MANAGED || capacity("mMaxAllowedPerParent: "))
+}
+
+fn creation_type(adb: &Path, dump: &str, worker: usize) -> Result<&'static str, String> {
+    let max = command(adb, &["shell", "pm", "get-max-users"])?;
+    let limit = max
+        .split_whitespace()
+        .last()
+        .and_then(|value| value.parse::<usize>().ok())
+        .ok_or_else(|| format!("Cannot verify Android user limit: {max}"))?;
+    let count = dump
+        .lines()
+        .filter(|line| line.trim_start().starts_with("UserInfo{"))
+        .count();
+    // Android permits one managed profile on single-user builds.
+    if count < limit.max(2) && type_has_capacity(dump, MANAGED) {
+        return Ok(MANAGED);
+    }
+    if worker > 1 && count < limit && type_has_capacity(dump, SECONDARY) {
+        return Ok(SECONDARY);
+    }
+    Err(format!(
+        "Android has no verified user capacity for {} ({count} users, limit {limit})",
+        profile_name(worker)
+    ))
 }
 
 fn discover_profile(dump: &str, expected_name: &str) -> Result<Option<u32>, String> {
@@ -138,7 +186,12 @@ fn discover_profile(dump: &str, expected_name: &str) -> Result<Option<u32>, Stri
         let parent = rest
             .split_whitespace()
             .find_map(|part| part.strip_prefix("parentId="));
-        if id == 0 || kind != Some("android.os.usertype.profile.MANAGED") || parent != Some("0") {
+        let valid = match kind {
+            Some(MANAGED) => parent == Some("0"),
+            Some(SECONDARY) if expected_name != "ApricotBatch" => parent.is_none(),
+            _ => false,
+        };
+        if id == 0 || !valid {
             return Err(format!(
                 "Apricot profile {expected_name} user {id} has unexpected type or parent"
             ));
@@ -164,18 +217,13 @@ pub(super) fn ensure_profile(adb: &Path) -> Result<(), String> {
     let id = if let Some(id) = discover_profile(&dump, &expected_name)? {
         id
     } else {
-        let output = command(
-            adb,
-            &[
-                "shell",
-                "pm",
-                "create-user",
-                "--profileOf",
-                "0",
-                "--managed",
-                &expected_name,
-            ],
-        )?;
+        let user_type = creation_type(adb, &dump, index())?;
+        let mut args = vec!["shell", "pm", "create-user", "--user-type", user_type];
+        if user_type == MANAGED {
+            args.extend(["--profileOf", "0"]);
+        }
+        args.push(&expected_name);
+        let output = command(adb, &args)?;
         let id: u32 = output
             .lines()
             .find_map(|line| line.trim().strip_prefix("Success: created user id "))
@@ -272,6 +320,24 @@ mod tests {
         format!(
             "UserInfo{{{id}:{name}:1030}} serialNo=26 isPrimary=false parentId=0\n  Type: android.os.usertype.profile.MANAGED\n"
         )
+    }
+
+    #[test]
+    fn managed_capacity_and_secondary_identity_are_independent() {
+        let dump = users(&format!(
+            "{}UserInfo{{27:ApricotBatch7:400}} serialNo=27\n  Type: {SECONDARY}\n",
+            managed(10)
+        ));
+        let dump = format!(
+            "{dump}mName: {MANAGED}\nmEnabled: true\nmMaxAllowed: -1\nmMaxAllowedPerParent: 1\n\
+             mName: {SECONDARY}\nmEnabled: true\nmMaxAllowed: -1\nmMaxAllowedPerParent: -1\n"
+        );
+        assert!(!type_has_capacity(&dump, MANAGED));
+        assert!(type_has_capacity(&dump, SECONDARY));
+        assert_eq!(discover_profile(&dump, "ApricotBatch7"), Ok(Some(27)));
+        assert!(
+            discover_profile(&dump.replace("serialNo=27", "parentId=0"), "ApricotBatch7").is_err()
+        );
     }
 
     #[test]

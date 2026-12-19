@@ -2,6 +2,7 @@ import { enabledSteps, loadMacros } from "@features/meitu/macroModel";
 import {
   confirmMeituProjectExport,
   finishMeituProjectBatch,
+  MAX_MEITU_WORKERS,
   type MeituProcessResult,
   openProjectPhotoInMeitu,
   prepareMeituProjectBatch,
@@ -99,7 +100,7 @@ export async function runProjectScenarios(
   const plannedMs = scenarios.reduce((sum, scenario) => sum + scenario.plannedMs, 0);
   // Opening Meitu and exporting each result also take time outside the macro.
   const requestedWorkers = Number.isFinite(workerCount) ? Math.floor(workerCount) : 1;
-  const workerLimit = Math.min(Math.max(1, requestedWorkers), 8, total);
+  const workerLimit = Math.min(Math.max(1, requestedWorkers), MAX_MEITU_WORKERS, total);
   const estimatedEndAt = Date.now() + Math.ceil(total / workerLimit) * (plannedMs + 23_000);
   const targetIds = targets.map((photo) => photo.id);
   const pendingIds = new Set(targetIds);

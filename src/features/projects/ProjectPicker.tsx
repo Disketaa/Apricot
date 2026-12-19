@@ -1,5 +1,11 @@
 import { MeituMacroPanel } from "@features/meitu/MeituMacroPanel";
-import { createProject, deleteProject, listProjects, openMeituConsent } from "@shared/lib/tauri";
+import {
+  createProject,
+  deleteProject,
+  listProjects,
+  MAX_MEITU_WORKERS,
+  openMeituConsent,
+} from "@shared/lib/tauri";
 import type { Project } from "@shared/types";
 import {
   StudioButton,
@@ -7,6 +13,7 @@ import {
   StudioGalleryItem,
   StudioGalleryPage,
   StudioScreenTransition,
+  StudioSlider,
 } from "@shared/ui";
 import { getVersion } from "@tauri-apps/api/app";
 import { convertFileSrc } from "@tauri-apps/api/core";
@@ -29,11 +36,12 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
   const [loading, setLoading] = useState(true);
   const [version, setVersion] = useState("");
   const [openingMeitu, setOpeningMeitu] = useState(false);
+  const [profileWorker, setProfileWorker] = useState(1);
   const openMeitu = async () => {
     setOpeningMeitu(true);
     setError("");
     try {
-      await openMeituConsent();
+      await openMeituConsent(profileWorker);
     } catch (e) {
       setError(String(e));
     } finally {
@@ -126,8 +134,17 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
             alignLeft
             onClick={() => setTab("macros")}
           />
+          <StudioSlider
+            label="Профиль Meitu"
+            value={profileWorker + 1}
+            min={2}
+            max={MAX_MEITU_WORKERS}
+            defaultValue={2}
+            disabled={processing || openingMeitu}
+            onChange={(value) => setProfileWorker(value - 1)}
+          />
           <StudioButton
-            label="Открыть Meitu · профиль 2"
+            label="Открыть Meitu"
             variant="secondary"
             alignLeft
             disabled={processing || openingMeitu}

@@ -233,13 +233,14 @@ const fn empty_batch() -> std::sync::Mutex<ProjectBatch> {
         export: None,
     })
 }
-static PROJECT_BATCHES: [std::sync::Mutex<ProjectBatch>; 2] = [empty_batch(), empty_batch()];
+static PROJECT_BATCHES: [std::sync::Mutex<ProjectBatch>; worker::MAX_WORKERS] =
+    [const { empty_batch() }; worker::MAX_WORKERS];
 fn project_batch() -> &'static std::sync::Mutex<ProjectBatch> {
     &PROJECT_BATCHES[worker::index()]
 }
 
 fn remove_android_file(adb: &Path, path: &str) -> Result<(), String> {
-    if worker::index() == 1 {
+    if worker::index() != 0 {
         return worker::root(adb, &format!("rm -f -- {}", worker::quote(path))).map(|_| ());
     }
     let quoted = format!("'{}'", path.replace('\'', "'\\''"));
@@ -254,7 +255,7 @@ fn remove_android_file(adb: &Path, path: &str) -> Result<(), String> {
 }
 
 fn batch_storage(adb: &Path) -> String {
-    if worker::index() == 1 {
+    if worker::index() != 0 {
         return format!("Профиль Android: {}", worker::user());
     }
     let mut command = adb_cmd(adb);
@@ -624,9 +625,13 @@ fn ensure_meitu_running(adb: &Path) -> Result<bool, String> {
     Ok(started)
 }
 #[tauri::command]
-pub async fn open_meitu_consent() -> Result<(), String> {
-    tauri::async_runtime::spawn_blocking(|| {
-        let _scope = worker::enter(Some(1))?;
+pub async fn open_meitu_consent(project_worker: Option<usize>) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let worker_id = project_worker.unwrap_or(1);
+        let _scope = worker::enter(Some(worker_id))?;
+        if worker_id == 0 {
+            return Err("Meitu: select a secondary worker".into());
+        }
         let _operation = worker::operation(&MEITU_OPERATION)
             .try_lock()
             .map_err(|_| "Meitu operation already in progress")?;
@@ -1660,8 +1665,9 @@ fn save_project_scenario_photo(
                     export_started.elapsed().as_millis()
                 );
                 let pull_started = Instant::now();
-                let staged = if worker::index() == 1 {
-                    let stage = format!("/data/local/tmp/apricot-export-{stamp}");
+                let staged = if worker::index() != 0 {
+                    let stage =
+                        format!("/data/local/tmp/apricot-export-{}-{stamp}", worker::index());
                     worker::root(
                         adb,
                         &format!(
@@ -2126,7 +2132,7 @@ pub async fn open_photo_in_meitu(
         }
         let directory_started = Instant::now();
         diag(&format!("{} directory start path={remote_dir:?}", worker_context()));
-        let directory_result = if worker::index() == 1 {
+        let directory_result = if worker::index() != 0 {
             worker::root(&adb, &format!("mkdir -p {remote_dir} && chown 1023:1023 {remote_dir} && chmod 775 {remote_dir}"))
         } else {
             worker::command(&adb, &["shell", "mkdir", "-p", &remote_dir])
@@ -2136,7 +2142,7 @@ pub async fn open_photo_in_meitu(
             worker_context(), directory_started.elapsed().as_millis()
         ));
         directory_result?;
-        let staged = if worker::index() == 1 {
+        let staged = if worker::index() != 0 {
             Some(format!("/data/local/tmp/{file_name}"))
         } else {
             None

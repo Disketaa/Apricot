@@ -46,7 +46,9 @@ export async function ensureMeituLaunched(): Promise<boolean> {
   return loggedInvoke<boolean>("ensure_meitu_launched");
 }
 
-export const openMeituConsent = () => loggedInvoke<void>("open_meitu_consent");
+export const MAX_MEITU_WORKERS = 8;
+export const openMeituConsent = (projectWorker = 1) =>
+  loggedInvoke<void>("open_meitu_consent", { projectWorker });
 
 export async function pickPhotos(): Promise<PhotoItem[]> {
   return invoke<PhotoItem[]>("pick_photos");

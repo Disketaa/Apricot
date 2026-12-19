@@ -126,6 +126,7 @@ pub(super) fn preview_sequence(id: &str) -> Result<u64, String> {
 }
 
 pub(super) fn ensure_display(adb: &std::path::Path) -> Result<(u32, bool), String> {
+    super::meitu_worker::require_profile()?;
     let mut slot = display_slot().lock().map_err(|e| e.to_string())?;
     if let Some(display) = slot.as_ref() {
         let user_id = super::meitu_worker::user();
