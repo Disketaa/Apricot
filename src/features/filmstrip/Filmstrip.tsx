@@ -232,7 +232,7 @@ export const Filmstrip: React.FC = () => {
           />
         </div>
       </div>
-      <div className="relative flex min-h-0 w-full flex-1 flex-col">
+      <div className="relative flex min-h-0 w-full flex-1 flex-col justify-end">
         <GalleryTabs />
         {itemCount === 0 ? (
           <div className="flex h-[88px] shrink-0 items-center rounded-lg bg-[#1C1C1E]/45 px-3 text-xs text-white/45 backdrop-blur-2xl backdrop-saturate-180">
