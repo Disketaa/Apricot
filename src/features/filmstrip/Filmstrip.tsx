@@ -4,7 +4,6 @@ import {
   PhotoFavoriteIndicator,
 } from "@features/photo-favorites/PhotoFavorites";
 import { galleryPhotos } from "@features/photo-favorites/photoFavoritesModel";
-import { CopyDiagnosticsAction } from "@features/project-macros/CopyDiagnosticsAction";
 import { ProjectApplyAction, WORKER_ANIMALS } from "@features/project-macros/ProjectApplyAction";
 import { deleteProjectPhoto, restoreProjectPhoto } from "@shared/lib/tauri";
 import type { PhotoItem } from "@shared/types";
@@ -264,7 +263,6 @@ export const Filmstrip: React.FC = () => {
             disabled={!deletablePhotos.length}
             onClick={requestDelete}
           />
-          {import.meta.env.DEV && <CopyDiagnosticsAction />}
         </div>
       </div>
       <div className="relative flex min-h-0 w-full flex-1 items-center gap-3 px-3">

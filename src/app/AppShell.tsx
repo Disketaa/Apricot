@@ -1,6 +1,7 @@
 import { Filmstrip } from "@features/filmstrip/Filmstrip";
 import { PhotoSelectionSurface } from "@features/filmstrip/PhotoSelectionSurface";
 import { Inspector } from "@features/inspector/Inspector";
+import { CopyDiagnosticsAction } from "@features/project-macros/CopyDiagnosticsAction";
 import { ProjectPicker } from "@features/projects/ProjectPicker";
 import { uploadPhoto } from "@features/projects/uploadPhoto";
 import { Viewport } from "@features/viewport/Viewport";
@@ -142,6 +143,7 @@ export const AppShell: React.FC = () => {
               {folderError}
             </span>
           )}
+          {import.meta.env.DEV && <CopyDiagnosticsAction />}
           <div className="shrink-0">
             <StudioButton
               label="Открыть папку"
