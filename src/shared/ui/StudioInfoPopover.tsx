@@ -16,9 +16,9 @@ export function StudioInfoPopover({ label, children }: { label: string; children
         popover="auto"
         role="note"
         aria-label={label}
-        className="studio-info-popover rounded-xl border p-4 text-left text-xs leading-5 shadow-xl"
+        className="studio-info-popover rounded-xl border p-4 text-left text-xs leading-5 shadow-xl backdrop-blur-xl"
         style={{
-          background: DESIGN_TOKENS.colors.panel,
+          background: `color-mix(in srgb, ${DESIGN_TOKENS.colors.panel} 85%, transparent)`,
           borderColor: DESIGN_TOKENS.colors.divider,
           color: DESIGN_TOKENS.colors.textPrimary,
         }}

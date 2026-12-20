@@ -20,6 +20,7 @@ export const seconds = (n: number) =>
   (n / 1000).toLocaleString("ru-RU", { maximumFractionDigits: 2 }) + " с";
 export function WaitInfo({ wait }: { wait: ActionWait }) {
   const adaptive = wait.mode === "change" || wait.mode === "result";
+  const count = wait.retryCount ?? 0;
   const accent = wait.mode === "change" ? "sky" : wait.mode === "result" ? "mint" : "apricot";
   return (
     <StudioInfoPopover label="Как работает ожидание после действия">
@@ -41,12 +42,32 @@ export function WaitInfo({ wait }: { wait: ActionWait }) {
         )}
       </p>
       {adaptive && (
-        <p
-          className="mt-2 text-sm leading-5 tabular-nums"
-          style={{ color: DESIGN_TOKENS.colors.textSecondary }}
+        <div
+          className="mt-3 space-y-2 border-t pt-3 tabular-nums"
+          style={{
+            borderColor: DESIGN_TOKENS.colors.divider,
+            color: DESIGN_TOKENS.colors.textSecondary,
+          }}
         >
-          Если ожидание займёт больше {seconds(wait.timeoutMs)}, сценарий остановится.
-        </p>
+          {count > 0 ? (
+            <p>
+              Пока область не меняется, повторяю действие с интервалом{" "}
+              <strong className="font-medium" style={{ color: STUDIO_ACCENTS[accent] }}>
+                {seconds(wait.retryIntervalMs ?? 2000)}
+              </strong>
+              . Максимум повторов — {count}.
+              {wait.mode === "result" && " Во время стабилизации повторов нет."}
+            </p>
+          ) : (
+            <p>
+              Повторы выключены. Потяните число рядом со значком повтора вверх, чтобы включить их.
+            </p>
+          )}
+          <p>
+            Общее время ожидания — {seconds(wait.timeoutMs)}. Если за это время условие не
+            выполнится, сценарий остановится.
+          </p>
+        </div>
       )}
     </StudioInfoPopover>
   );
