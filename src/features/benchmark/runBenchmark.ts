@@ -398,6 +398,8 @@ export async function runBenchmark(
         // hostStored=true lets confirmation treat an absent Android file as
         // successful cleanup after ADB reconnection.
         await confirmMeituProjectExport(worker, true);
+        record(worker, "export confirmation", performance.now() - activeStageStarted);
+        setWorkerState(worker, { stage: "completed", finishedAt: Date.now(), error: null });
         return true;
       } catch (error) {
         record(worker, activeStage, performance.now() - activeStageStarted);
