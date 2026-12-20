@@ -1462,19 +1462,6 @@ fn hierarchy_ui_status(xml: Option<&str>) -> Result<MacroEditorUi, String> {
         .ok_or_else(|| "hierarchy unavailable or timed out".into())
 }
 
-fn hierarchy_fallback_allows(loading: bool, hierarchy_failed: bool) -> bool {
-    !(loading && hierarchy_failed)
-}
-
-fn hierarchy_windows_pending(error: &str, display: u32) -> bool {
-    let message =
-        format!("java.lang.IllegalStateException: No accessibility windows on display {display}");
-    !android_runtime_lost(error)
-        && error
-            .lines()
-            .any(|line| line.trim_end().ends_with(&message))
-}
-
 fn editor_state_after_hierarchy(
     window_state: EditorState,
     hierarchy: &Result<MacroEditorUi, String>,
@@ -1501,11 +1488,10 @@ fn synchronous_hierarchy_and_frame<H, F>(
     worker_id: usize,
     target: Option<(u32, u32, String)>,
     inspect: impl FnOnce(usize, Option<(u32, u32, String)>) -> H,
-    capture: impl FnOnce(&H) -> F,
+    capture: impl FnOnce() -> F,
 ) -> (H, F) {
     let hierarchy = inspect(worker_id, target);
-    let frame = capture(&hierarchy);
-    (hierarchy, frame)
+    (hierarchy, capture())
 }
 
 fn inspect_macro_editor_ui(
@@ -1514,17 +1500,11 @@ fn inspect_macro_editor_ui(
     worker_id: usize,
     target: Option<(u32, u32, String)>,
 ) -> (Result<MacroEditorUi, String>, Option<String>) {
-    let display = target.as_ref().map(|(display, _, _)| *display);
     match target
         .ok_or_else(|| "hierarchy has no matching display".to_string())
         .and_then(|target| read_macro_editor_ui_for_target(adb, timeout, worker_id, target))
     {
         Ok(xml) => (hierarchy_ui_status(Some(&xml)), Some(xml)),
-        // WindowManager can see the editor before accessibility publishes its
-        // windows. Keep checking readiness within the original deadline.
-        Err(error) if display.is_some_and(|id| hierarchy_windows_pending(&error, id)) => {
-            (Ok(MacroEditorUi::Loading), None)
-        }
         Err(error) => (Err(error), None),
     }
 }
@@ -2624,6 +2604,7 @@ pub async fn open_photo_in_meitu(
             let mut last_unmet_condition = "IMGMainActivity not observed".to_string();
             let mut hierarchy_error = None;
             let mut last_ui_loading = false;
+            let mut hierarchy_observed_ready = false;
             let mut captured_ui_states = [false; 3];
             let mut consecutive_loading = 0usize;
             let mut next_poll = Instant::now();
@@ -2691,6 +2672,7 @@ pub async fn open_photo_in_meitu(
                         }
 
                         if let Some(dialog) = state.blocking_dialog.as_deref() {
+                            hierarchy_observed_ready = false;
                             last_confirmed_state = EditorState::EditorBlockedByDialog;
                             last_unmet_condition = format!("close blocking dialog: {dialog}");
                             log_editor_state(
@@ -2721,6 +2703,7 @@ pub async fn open_photo_in_meitu(
                         }
 
                         if previous_editor.is_some() && state.editor_window == previous_editor {
+                            hierarchy_observed_ready = false;
                             previous = None;
                             continue;
                         }
@@ -2728,6 +2711,7 @@ pub async fn open_photo_in_meitu(
                             state.state,
                             EditorState::EditorMissing | EditorState::EditorInitializing
                         ) {
+                            hierarchy_observed_ready = false;
                             previous = None;
                             continue;
                         }
@@ -2780,6 +2764,7 @@ pub async fn open_photo_in_meitu(
                                     })
                                 }
                                 };
+                                let hierarchy_was_ready = hierarchy_observed_ready;
                                 let worker_id = worker::index();
                                 let target = hierarchy_target();
                                 let ui_timeout = deadline.saturating_duration_since(Instant::now())
@@ -2790,12 +2775,7 @@ pub async fn open_photo_in_meitu(
                                     let (hierarchy, sample) = synchronous_hierarchy_and_frame(
                                         worker_id, target,
                                         |worker_id, target| inspect_macro_editor_ui(&adb, ui_timeout, worker_id, target),
-                                        |(status, _)| match status {
-                                            Ok(MacroEditorUi::Loading | MacroEditorUi::RestoreDialog) => None,
-                                            Err(error) if last_ui_loading || (project_scenario && android_runtime_lost(error)) => None,
-                                            _ if Instant::now() >= deadline => None,
-                                            _ => capture_sample(),
-                                        },
+                                        capture_sample,
                                     );
                                     (Some(hierarchy), sample)
                                 } else {
@@ -2847,6 +2827,7 @@ pub async fn open_photo_in_meitu(
                                         editor_state_after_hierarchy(state.state, &hierarchy);
                                     match hierarchy {
                                         Ok(MacroEditorUi::RestoreDialog) => {
+                                            hierarchy_observed_ready = false;
                                             last_ui_loading = false;
                                             last_unmet_condition = "restore dialog is visible".into();
                                             log_editor_state(
@@ -2876,6 +2857,7 @@ pub async fn open_photo_in_meitu(
                                             continue;
                                         }
                                         Ok(MacroEditorUi::Loading) => {
+                                            hierarchy_observed_ready = false;
                                             last_ui_loading = true;
                                             last_confirmed_state = EditorState::EditorInitializing;
                                             last_unmet_condition = "editor UI controls are loading".into();
@@ -2883,6 +2865,7 @@ pub async fn open_photo_in_meitu(
                                             continue;
                                         }
                                         Ok(MacroEditorUi::Ready) => {
+                                            hierarchy_observed_ready = true;
                                             last_ui_loading = false;
                                             last_unmet_condition = if project_scenario {
                                                 "waiting for stable editor frame".into()
@@ -2903,8 +2886,11 @@ pub async fn open_photo_in_meitu(
                                     }
                                 }
                                 preview_checkpoint = checkpoint;
-                                if !hierarchy_fallback_allows(last_ui_loading, hierarchy_error.is_some()) {
-                                    return Err(format!("Meitu: editor controls were still loading when hierarchy failed: {}", hierarchy_error.as_deref().unwrap_or("unknown hierarchy error")));
+                                // A concurrent sample is usable only after an earlier
+                                // hierarchy confirmed the editor controls were ready.
+                                if !hierarchy_was_ready && hierarchy_error.is_none() {
+                                    previous = None;
+                                    continue;
                                 }
                                 let Some((sequence, patch)) = sample.filter(|(_, patch)| project_scenario || macro_photo_patch_is_ready(patch)) else {
                                     if hierarchy_error.is_none() {
@@ -2944,6 +2930,7 @@ pub async fn open_photo_in_meitu(
                                 previous = Some((f, sequence, patch));
                             }
                             Some(f) => {
+                                hierarchy_observed_ready = false;
                                 last_actual = Some((f[2] - f[0], f[3] - f[1]));
                                 let message = format!(
                                     "{} размер Android-области Meitu: ожидался {}x{}, фактический {}x{}, surface={}, frame={f:?}",
@@ -2983,11 +2970,13 @@ pub async fn open_photo_in_meitu(
                                 previous = None;
                             }
                             None => {
+                                hierarchy_observed_ready = false;
                                 previous = None;
                             }
                         }
                     }
                     Err(e) => {
+                        hierarchy_observed_ready = false;
                         if project_scenario && android_runtime_lost(&e) {
                             return Err(project_command_error(e));
                         }
@@ -3937,25 +3926,6 @@ mod meitu_window_tests {
     }
 
     #[test]
-    fn hierarchy_error_does_not_override_observed_loading() {
-        assert!(!hierarchy_fallback_allows(true, true));
-        assert!(hierarchy_fallback_allows(false, true));
-        assert!(hierarchy_fallback_allows(false, false));
-    }
-
-    #[test]
-    fn missing_accessibility_windows_only_marks_the_target_display_as_loading() {
-        let error = "worker_id=1 user_id=10 display_id=100 hierarchy timed_out=false duration_ms=815 exit=Some(137): [hierarchy.error] display_id=100 worker_id=1 user_id=10 stage=dump elapsed_ns=18493100 error=java.lang.IllegalStateException: No accessibility windows on display 100\r\nKilled";
-        assert!(hierarchy_windows_pending(error, 100));
-        assert!(!hierarchy_windows_pending(error, 10));
-        assert!(!hierarchy_windows_pending("exit=Some(137): Killed", 100));
-        assert!(!hierarchy_windows_pending(
-            &format!("{error}\nerror: device offline"),
-            100
-        ));
-    }
-
-    #[test]
     fn parallel_export_worker_locks_overlap_and_reject_duplicates() {
         let primary = std::sync::Arc::new(std::sync::Mutex::new(()));
         let (entered_tx, entered_rx) = std::sync::mpsc::channel();
@@ -4081,7 +4051,7 @@ mod meitu_window_tests {
                 inspected.set(true);
                 (worker, target)
             },
-            |_| {
+            || {
                 assert!(inspected.get());
                 42
             },
@@ -4092,7 +4062,7 @@ mod meitu_window_tests {
             3,
             Some((15, 12, "worker-3.jar".into())),
             |worker, target| (worker, target),
-            |_| (),
+            || (),
         );
         assert_eq!(next, (3, Some((15, 12, "worker-3.jar".into()))));
     }
