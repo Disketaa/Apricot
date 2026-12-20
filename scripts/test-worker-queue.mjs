@@ -6,6 +6,7 @@ import {
   runWithWorkerRecovery,
 } from "../src/features/project-macros/workerQueue.ts";
 import { timingSummary } from "../src/features/benchmark/benchmarkStats.ts";
+import { isProjectRuntimeLoss } from "../src/features/project-macros/projectExportRecovery.ts";
 
 const jobs = [];
 const queue = createWorkerQueue(9, () => false);
@@ -263,6 +264,68 @@ assert.deepEqual(isolatedProcessed.map(([, photoId]) => photoId).sort(), [
 ]);
 assert.equal(new Set(isolatedProcessed.map(([, photoId]) => photoId)).size, 3);
 assert.ok(isolatedProcessed.every(([worker]) => worker === 1));
+
+// Integration: a replay runtime loss is a shared stop, not a worker-local
+// retry. The healthy worker's in-flight photo may finish, but no queued photo
+// may be dispatched after the shared failure.
+{
+  const replayPhotoIds = ["replay-a", "replay-b", "replay-c", "replay-d"];
+  let runtimeFailed = false;
+  let notifyRuntimeLoss;
+  const runtimeObserved = new Promise((resolve) => {
+    notifyRuntimeLoss = resolve;
+  });
+  const replayQueue = createWorkerQueue(replayPhotoIds.length, () => runtimeFailed);
+  const processed = [];
+  const processPhoto = async (worker, job) => {
+    const photoId = replayPhotoIds[job];
+    const result = await runWithWorkerRecovery(
+      async () => {
+        if (worker === 0 && job === 0) {
+          throw new Error("Meitu Android runtime lost: replay failed");
+        }
+        await runtimeObserved;
+        processed.push([worker, photoId]);
+        return true;
+      },
+      async () => {
+        throw new Error("recovery must not run for shared runtime loss");
+      },
+      (error) => !isProjectRuntimeLoss(error),
+      () => runtimeFailed
+    );
+    if (result.status === "failed") {
+      if (isProjectRuntimeLoss(result.photoError) || isProjectRuntimeLoss(result.error)) {
+        runtimeFailed = true;
+        notifyRuntimeLoss();
+      }
+      return false;
+    }
+    if (result.status === "cancelled") return false;
+    return result.value && !runtimeFailed;
+  };
+  await Promise.all([0, 1].map((worker) => runQueuedWorker(worker, replayQueue, processPhoto)));
+  assert.equal(runtimeFailed, true);
+  assert.deepEqual(processed, [[1, "replay-b"]]);
+}
+
+// A recovery-side runtime loss is shared too, independently of the photo's
+// export outcome.
+{
+  const result = await runWithWorkerRecovery(
+    async () => {
+      throw new Error("confirmation failed");
+    },
+    async () => {
+      throw new Error("Meitu Android runtime lost: recovery failed");
+    },
+    () => true,
+    () => false
+  );
+  assert.equal(result.status, "failed");
+  assert.equal(isProjectRuntimeLoss(result.photoError), false);
+  assert.equal(isProjectRuntimeLoss(result.error), true);
+}
 
 assert.equal(timingSummary([10, 30, 20]), "10/20/30");
 assert.equal(timingSummary([]), "unavailable");

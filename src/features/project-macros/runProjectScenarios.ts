@@ -18,7 +18,11 @@ import {
   openProjectPhotoWithRecovery,
   recoverProjectPhotoSession,
 } from "./openProjectPhotoWithRecovery";
-import { findPersistedProjectExportPath, shouldStopProjectRuntime } from "./projectExportRecovery";
+import {
+  findPersistedProjectExportPath,
+  isProjectRuntimeLoss,
+  shouldStopProjectRuntime,
+} from "./projectExportRecovery";
 import {
   appliedChainSignature,
   canApplyProjectMacroChain,
@@ -240,15 +244,48 @@ export async function runProjectScenarios(
     photo: PhotoItem
   ): Promise<boolean> => {
     let context: PhotoAttemptContext = { stage: "open", hostStored: false };
+    let attemptNumber = 0;
+    let lastAttemptError: unknown;
     reportActiveWorkers(++activeWorkers);
     assignWorkerPhoto(worker, photo);
     try {
       const result = await runWithWorkerRecovery(
         async () => {
+          attemptNumber += 1;
+          const attemptStarted = performance.now();
           context = { stage: "open", hostStored: false };
-          return processPhotoAttempt(worker, photo, context);
+          try {
+            const value = await processPhotoAttempt(worker, photo, context);
+            addLog(
+              `[worker] worker_id=${worker} photo=${photo.name} attempt=${attemptNumber} outcome=${value ? "success" : "stopped"} duration_ms=${Math.round(performance.now() - attemptStarted)}`
+            );
+            return value;
+          } catch (error) {
+            lastAttemptError = error;
+            addLog(
+              `[worker] worker_id=${worker} photo=${photo.name} attempt=${attemptNumber} outcome=failed stage=${context.stage} error=${errorMessage(error)} duration_ms=${Math.round(performance.now() - attemptStarted)}`
+            );
+            throw error;
+          }
         },
-        (resetRecovery) => recoverProjectPhotoSession(worker, resetRecovery),
+        async (resetRecovery) => {
+          const recoveryStarted = performance.now();
+          addLog(
+            `[worker] worker_id=${worker} photo=${photo.name} recovery_reset=${resetRecovery} original_error=${errorMessage(lastAttemptError)}`
+          );
+          try {
+            const detail = await recoverProjectPhotoSession(worker, resetRecovery);
+            addLog(
+              `[worker] worker_id=${worker} photo=${photo.name} cold_restart_ms=${Math.round(performance.now() - recoveryStarted)} outcome=success detail=${detail}`
+            );
+            return detail;
+          } catch (error) {
+            addLog(
+              `[worker] worker_id=${worker} photo=${photo.name} cold_restart_ms=${Math.round(performance.now() - recoveryStarted)} outcome=failed error=${errorMessage(error)} retirement_reason=recovery_failed`
+            );
+            throw error;
+          }
+        },
         (error) => {
           const message = errorMessage(error);
           return (
@@ -270,11 +307,16 @@ export async function runProjectScenarios(
         return result.value && !runtimeFailed && !signal.aborted;
       }
 
+      // Runtime loss is shared regardless of whether the photo was persisted
+      // or whether cleanup is pending. Check both error channels before the
+      // export outcome can classify the photo as a local cleanup failure.
+      if (isProjectRuntimeLoss(result.photoError) || isProjectRuntimeLoss(result.error)) {
+        runtimeFailed = true;
+      }
       const workerContext =
         workerContexts.get(worker) ?? `worker_id=${worker} user_id=unknown display_id=unknown`;
       const outcome = classifyExportJobFailure(context.stage, context.hostStored, signal.aborted);
       if (outcome.pendingCleanup) {
-        if (shouldStopProjectRuntime(errorMessage(result.photoError))) runtimeFailed = true;
         addLog(
           `[export] ${workerContext} stage=${context.stage} photo=${photo.name} saved=true cleanup_pending=${errorMessage(result.photoError)}`
         );
@@ -284,11 +326,22 @@ export async function runProjectScenarios(
         recordFailure(message);
       }
       if (result.error !== result.photoError) {
-        if (shouldStopProjectRuntime(errorMessage(result.error))) runtimeFailed = true;
         addLog(
           `[export] ${workerContext} stage=${context.stage} photo=${photo.name} recovery_error=${errorMessage(result.error)}`
         );
       }
+      const retirementReason = result.workerRetired
+        ? isProjectRuntimeLoss(result.photoError) || isProjectRuntimeLoss(result.error)
+          ? "shared_android_runtime_loss"
+          : result.error !== result.photoError
+            ? `recovery_failed:${errorMessage(result.error)}`
+            : context.hostStored
+              ? "unconfirmed_export_preserved"
+              : `photo_failed:${errorMessage(result.photoError)}`
+        : "session_restored_for_next_photo";
+      addLog(
+        `[worker] worker_id=${worker} photo=${photo.name} retired=${result.workerRetired} retirement_reason=${retirementReason}`
+      );
       pendingIds.delete(photo.id);
       return !result.workerRetired && !runtimeFailed && !signal.aborted;
     } finally {
