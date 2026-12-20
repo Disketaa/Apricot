@@ -235,12 +235,12 @@ export const Filmstrip: React.FC = () => {
       <div className="relative flex min-h-0 w-full flex-1 flex-col">
         <GalleryTabs />
         {itemCount === 0 ? (
-          <div className="flex min-h-0 flex-1 items-center rounded-lg bg-[#1C1C1E]/45 px-3 text-xs text-white/45 backdrop-blur-2xl backdrop-saturate-180">
+          <div className="flex h-[88px] shrink-0 items-center rounded-lg bg-[#1C1C1E]/45 px-3 text-xs text-white/45 backdrop-blur-2xl backdrop-saturate-180">
             {folder === "favorites" && "Пока нет лучших фотографий"}
             {folder === "processed" && "Пока нет обработанных фотографий"}
           </div>
         ) : (
-          <div className="flex min-h-0 flex-1 items-stretch overflow-hidden rounded-lg bg-[#1C1C1E]/45 p-2 backdrop-blur-2xl backdrop-saturate-180">
+          <div className="flex h-[88px] shrink-0 overflow-hidden rounded-lg bg-[#1C1C1E]/45 p-2 backdrop-blur-2xl backdrop-saturate-180">
             {pendingImportCount > 0 && (
               <span role="status" className="sr-only">
                 Импорт фото…

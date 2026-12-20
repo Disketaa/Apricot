@@ -1,7 +1,7 @@
 import { type GalleryFolder, galleryPhotos } from "@features/photo-favorites/photoFavoritesModel";
 import { StudioTab } from "@shared/ui";
 import { Folder, FolderHeart, Wand2 } from "lucide-react";
-import React, { useMemo } from "react";
+import React, { useEffect, useMemo } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
 
@@ -24,11 +24,15 @@ export const GalleryTabs: React.FC = () => {
     [photos]
   );
 
+  useEffect(() => {
+    if (folder !== "all" && counts[folder] === 0) setFolder("all");
+  }, [folder, counts, setFolder]);
+
   return (
     <div
       role="tablist"
       aria-label="Папки галереи"
-      className="ml-2 flex max-w-full shrink-0 items-end gap-1 self-start overflow-x-auto"
+      className="-mb-[5px] ml-2 flex max-w-full shrink-0 items-end gap-1 self-start overflow-x-auto pb-[5px]"
     >
       {TABS.map(({ id, label, icon: Icon }) => (
         <StudioTab
@@ -37,6 +41,7 @@ export const GalleryTabs: React.FC = () => {
           icon={Icon}
           count={counts[id]}
           active={folder === id}
+          disabled={id !== "all" && counts[id] === 0}
           onClick={() => setFolder(id)}
         />
       ))}
