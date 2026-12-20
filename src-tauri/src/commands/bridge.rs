@@ -1538,9 +1538,6 @@ pub async fn open_meitu_consent(project_worker: Option<usize>) -> Result<(), Str
     tauri::async_runtime::spawn_blocking(move || {
         let worker_id = project_worker.unwrap_or(1);
         let _scope = worker::enter(Some(worker_id))?;
-        if worker_id == 0 {
-            return Err("Meitu: select a secondary worker".into());
-        }
         let _operation = worker::operation(&MEITU_OPERATION)
             .try_lock()
             .map_err(|_| "Meitu operation already in progress")?;

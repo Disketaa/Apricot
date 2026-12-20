@@ -4,7 +4,6 @@ import {
   createProject,
   deleteProject,
   listProjects,
-  MAX_MEITU_WORKERS,
   openMeituConsent,
 } from "@shared/lib/tauri";
 import type { Project } from "@shared/types";
@@ -14,7 +13,6 @@ import {
   StudioGalleryItem,
   StudioGalleryPage,
   StudioScreenTransition,
-  StudioSlider,
 } from "@shared/ui";
 import { getVersion } from "@tauri-apps/api/app";
 import { convertFileSrc } from "@tauri-apps/api/core";
@@ -24,6 +22,12 @@ import React, { useEffect, useState } from "react";
 import { useEditorStore } from "@/store/useEditorStore";
 
 import apricotLogo from "../../../src-tauri/icons/128x128.png";
+
+const MEITU_PROFILES = [
+  { worker: 0, label: "Открыть профиль 1 (владелец)" },
+  { worker: 1, label: "Открыть профиль 2" },
+  { worker: 2, label: "Открыть профиль 3" },
+];
 
 export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   const [tab, setTab] = useState<"projects" | "macros" | "benchmark">("projects");
@@ -37,8 +41,7 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
   const [loading, setLoading] = useState(true);
   const [version, setVersion] = useState("");
   const [openingMeitu, setOpeningMeitu] = useState(false);
-  const [profileWorker, setProfileWorker] = useState(1);
-  const openMeitu = async () => {
+  const openMeitu = async (profileWorker: number) => {
     setOpeningMeitu(true);
     setError("");
     try {
@@ -144,22 +147,22 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
             disabled={processing}
             onClick={() => setTab("benchmark")}
           />
-          <StudioSlider
-            label="Профиль Meitu"
-            value={profileWorker + 1}
-            min={2}
-            max={MAX_MEITU_WORKERS}
-            defaultValue={2}
-            disabled={processing || openingMeitu}
-            onChange={(value) => setProfileWorker(value - 1)}
-          />
-          <StudioButton
-            label="Открыть Meitu"
-            variant="secondary"
-            alignLeft
-            disabled={processing || openingMeitu}
-            onClick={() => void openMeitu()}
-          />
+        </div>
+        <hr className="my-4 border-white/[0.08]" />
+        <div className="flex flex-col gap-2" role="group" aria-labelledby="meitu-profiles-heading">
+          <div id="meitu-profiles-heading" className="text-xs font-medium text-white/40">
+            ПРОФИЛИ MEITU
+          </div>
+          {MEITU_PROFILES.map(({ worker, label }) => (
+            <StudioButton
+              key={worker}
+              label={label}
+              variant="secondary"
+              alignLeft
+              disabled={processing || openingMeitu}
+              onClick={() => void openMeitu(worker)}
+            />
+          ))}
         </div>
         {current && (
           <div className="mt-auto flex flex-col gap-2">
