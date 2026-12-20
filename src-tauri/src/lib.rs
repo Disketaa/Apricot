@@ -9,7 +9,7 @@ pub fn run() {
             use tauri::Manager;
 
             if let Some(window) = app.get_webview_window("main") {
-                window.set_title(&format!("Apricot {}", app.package_info().version))?;
+                window.set_title("Apricot")?;
             }
             tauri::async_runtime::spawn_blocking(|| {
                 use commands::adb_connection::{adb_path, ensure_adb_connected};

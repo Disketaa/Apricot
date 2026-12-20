@@ -472,7 +472,7 @@ pub fn complete_app_shutdown() {
     APP_SHUTDOWN_STATE.store(AppShutdownState::ShutdownComplete as u8, Ordering::Release);
 }
 
-fn app_shutting_down() -> bool {
+pub(crate) fn app_shutting_down() -> bool {
     app_shutdown_state() != AppShutdownState::Running
 }
 

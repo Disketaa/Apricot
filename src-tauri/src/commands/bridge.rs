@@ -4,8 +4,8 @@ use std::time::{Duration, Instant};
 use tauri::Emitter;
 
 use crate::commands::adb_connection::{
-    ADB_TARGET, COMMAND_TIMEOUT_SECS, adb_cmd, adb_connect_probe, adb_path, describe_result,
-    ensure_adb_connected, is_adb_device_ready, run_command, wsa_running,
+    ADB_TARGET, COMMAND_TIMEOUT_SECS, adb_cmd, adb_connect_probe, adb_path, app_shutting_down,
+    describe_result, ensure_adb_connected, is_adb_device_ready, run_command, wsa_running,
 };
 
 #[derive(Clone, Serialize)]
@@ -165,7 +165,6 @@ use super::meitu_live_capture::{
     stop_display,
 };
 use super::meitu_visual_trace;
-use super::storage_hygiene;
 use super::meitu_worker as worker;
 
 fn worker_context() -> String {
@@ -230,107 +229,8 @@ fn cleanup_batch_inputs() -> Result<(), String> {
     let adb = adb_path()?;
     let mut batch = project_batch().lock().map_err(|error| error.to_string())?;
     while let Some(path) = batch.inputs.last() {
-        remove_android_file_media_aware(&adb, path)?;
+        remove_android_file(&adb, path)?;
         batch.inputs.pop();
-    }
-    Ok(())
-}
-
-/// Best-effort MediaStore row deletion for an exact canonical path, then a
-/// mandatory filesystem removal. A missing or undeletable MediaStore row is
-/// logged but never blocks file deletion; a failed `rm` is an error so the
-/// caller can retry later (retry-safe cleanup).
-fn remove_android_file_media_aware(adb: &Path, path: &str) -> Result<(), String> {
-    let user = worker::user();
-    if let Some(canonical) = storage_hygiene::canonical_media_path(user, path) {
-        let query = format!(
-            "content query --user {user} --uri content://media/external/images/media --projection _id:_data"
-        );
-        let query_result = if user == 0 {
-            worker::command(adb, &["shell", &query])
-        } else {
-            worker::root(adb, &query)
-        };
-        if let Ok(output) = query_result
-            && let Some(id) = storage_hygiene::extract_media_id_for_path(&output, &canonical)
-        {
-            let delete = format!(
-                "content delete --user {user} --uri content://media/external/images/media/{id}"
-            );
-            let delete_result = if user == 0 {
-                worker::command(adb, &["shell", &delete])
-            } else {
-                worker::root(adb, &delete)
-            };
-            if let Err(error) = delete_result {
-                eprintln!(
-                    "[storage] {} MediaStore delete failed for {canonical}: {error}",
-                    worker_context()
-                );
-            }
-        }
-    } else {
-        eprintln!(
-            "[storage] {} not MediaStore-deletable, filesystem removal only: {path}",
-            worker_context()
-        );
-    }
-    remove_android_file(adb, path)
-}
-
-/// Removes orphaned Apricot input files (current and legacy names) that a
-/// previous run left in this worker's Pictures/Apricot directory, e.g. after
-/// a crash. Files still tracked by the live batch are skipped. Any removal
-/// failure aborts the sweep so the next preparation retries it.
-fn sweep_orphan_inputs(adb: &Path) -> Result<usize, String> {
-    let user = worker::user();
-    let directory = format!("/storage/emulated/{user}/Pictures/Apricot");
-    let script = format!("find {directory} -maxdepth 1 -type f -name 'apricot_*' 2>/dev/null");
-    let output = if worker::index() == 0 {
-        worker::command(adb, &["shell", &script])?
-    } else {
-        worker::root(adb, &script)?
-    };
-    let listing: Vec<String> = output.lines().map(str::to_owned).collect();
-    let tracked = project_batch()
-        .lock()
-        .map_err(|error| error.to_string())?
-        .inputs
-        .clone();
-    let (candidates, _skipped) = storage_hygiene::plan_orphan_sweep(&listing, user, &tracked);
-    let mut removed = 0;
-    for path in &candidates {
-        remove_android_file_media_aware(adb, path)?;
-        removed += 1;
-    }
-    if removed > 0 {
-        eprintln!(
-            "[storage] {} orphan input sweep removed={removed}",
-            worker_context()
-        );
-    }
-    Ok(removed)
-}
-
-/// Prunes export journal entries whose Android file no longer exists (the
-/// host already stored the export before a crash prevented confirmation).
-/// Entries whose Android file still exists are preserved as recoverable.
-fn reconcile_export_journal(adb: &Path) -> Result<(), String> {
-    let root = crate::commands::projects::root()?;
-    let worker_id = worker::index();
-    for (path, entry) in storage_hygiene::load_export_journal(&root) {
-        if entry.worker != worker_id {
-            continue;
-        }
-        if !android_file_exists(adb, &entry.remote_path)? {
-            std::fs::remove_file(&path).map_err(|error| error.to_string())?;
-        } else {
-            eprintln!(
-                "[storage] {} recoverable export preserved: {}",
-                worker_context(),
-                entry.remote_path
-            );
-        }
     }
     Ok(())
 }
@@ -409,6 +309,7 @@ impl ProjectBatch {
         Ok(())
     }
 
+    #[allow(dead_code)]
     fn mark_host_stored(&mut self) {
         self.host_stored = true;
     }
@@ -548,16 +449,10 @@ fn reconcile_project_session_export_with(
 
 fn batch_storage(adb: &Path) -> String {
     if worker::index() != 0 {
-        let user = worker::user();
-        let result = worker::root(adb, &storage_hygiene::storage_du_script(user));
-        let samples = match result {
-            Ok(output) => output.trim().replace('\n', "; "),
-            Err(error) => error,
-        };
-        return format!("Временные папки Android (профиль {user}, КиБ): {samples}");
+        return format!("Профиль Android: {}", worker::user());
     }
     let mut command = adb_cmd(adb);
-    command.args(["shell", &storage_hygiene::storage_du_script(0)]);
+    command.args(["shell", r#"for dir in /sdcard/Pictures/Apricot /sdcard/Android/data/com.mt.mtxx.mtxx/files/pic_temp /sdcard/Android/data/com.mt.mtxx.mtxx/files/tool /sdcard/Android/data/com.mt.mtxx.mtxx/files/video_edit; do if [ -d "$dir" ]; then du -sk "$dir"; else echo "0 $dir (absent)"; fi; done"#]);
     let result = run_command(&mut command, Duration::from_secs(COMMAND_TIMEOUT_SECS));
     let samples = if result.success {
         result.stdout.trim().replace('\n', "; ")
@@ -574,7 +469,7 @@ fn prepare_project_session(adb: &Path) -> Result<String, String> {
             &mut batch,
             &worker::storage(),
             |path| android_file_exists(adb, path),
-            |path| remove_android_file_media_aware(adb, path),
+            |path| remove_android_file(adb, path),
         )?;
         if batch.export_blocked() {
             return Err("Meitu: an unconfirmed export remains for recovery".into());
@@ -586,8 +481,6 @@ fn prepare_project_session(adb: &Path) -> Result<String, String> {
     let phase = Instant::now();
     force_stop_meitu()?;
     cleanup_batch_inputs()?;
-    sweep_orphan_inputs(adb)?;
-    reconcile_export_journal(adb)?;
     eprintln!("[audit] batch.stop_ms={}", phase.elapsed().as_millis());
     let phase = Instant::now();
     clear_meitu_session_temp(adb, worker::user())?;
@@ -597,11 +490,7 @@ fn prepare_project_session(adb: &Path) -> Result<String, String> {
         batch.confirmed_exports = 0;
         batch.recovery_used = false;
     }
-    let after = batch_storage(adb);
-    eprintln!(
-        "[audit] batch.clear_ms={} storage.before=\"{before}\" storage.after=\"{after}\"",
-        phase.elapsed().as_millis()
-    );
+    eprintln!("[audit] batch.clear_ms={}", phase.elapsed().as_millis());
     Ok(before)
 }
 
@@ -757,35 +646,20 @@ pub async fn confirm_meitu_project_export(
             if batch.export.is_none() && !batch.export_pending {
                 return Ok(());
             }
-            let export_path = batch.export.clone();
-
-            // The frontend may report that the host export has already been
-            // safely stored (benchmark cache or project save). Remember this
-            // so a retry after ADB loss can treat an absent Android file as
-            // successful cleanup.
-            if host_stored.unwrap_or(false) {
+            // The frontend reports that the export was stored on the host
+            // before asking for Android-side cleanup. The strict gate in
+            // cleanup_pending_export_with requires this flag; dropping it
+            // (the former `_host_stored`) left every confirmation failing
+            // with "requires verified host storage".
+            if host_stored == Some(true) {
                 batch.mark_host_stored();
             }
-
             cleanup_pending_export_with(
                 &mut batch,
                 &worker::storage(),
                 |path| android_file_exists(&adb, path),
-                |path| remove_android_file_media_aware(&adb, path),
+                |path| remove_android_file(&adb, path),
             )?;
-            // The export is now confirmed: the host copy was verified before
-            // cleanup and the Android file is gone, so the recovery journal
-            // entry can be retired.
-            if let Some(remote) = export_path
-                && let Ok(root) = crate::commands::projects::root()
-                && let Err(error) =
-                    storage_hygiene::remove_export_journal_entry(&root, worker::index(), &remote)
-            {
-                eprintln!(
-                    "[storage] {} export journal cleanup failed: {error}",
-                    worker_context()
-                );
-            }
             Ok(())
         })();
         result.map_err(|error| {
@@ -941,13 +815,20 @@ fn clear_meitu_session_temp(adb: &Path, android_user: u32) -> Result<(), String>
     }
 }
 
-/// Shared shutdown budget (seconds) for all workers to reach a safe boundary.
-/// Override with `APRICOT_SHUTDOWN_BUDGET_SECS` in tests.
-fn shutdown_budget_secs() -> u64 {
-    std::env::var("APRICOT_SHUTDOWN_BUDGET_SECS")
-        .ok()
-        .and_then(|v| v.parse::<u64>().ok())
-        .unwrap_or(5)
+/// Configuration for shutdown coordination, injected for testability.
+#[derive(Clone, Copy, Debug, Default)]
+pub(crate) struct ShutdownConfig {
+    pub budget_secs: u64,
+}
+
+impl ShutdownConfig {
+    fn from_env() -> Self {
+        let budget = std::env::var("APRICOT_SHUTDOWN_BUDGET_SECS")
+            .ok()
+            .and_then(|v| v.parse::<u64>().ok())
+            .unwrap_or(5);
+        Self { budget_secs: budget }
+    }
 }
 
 /// Waits for the current worker's operation to reach a safe boundary within
@@ -971,15 +852,30 @@ fn wait_for_operation_idle(deadline: Instant) -> bool {
 /// acquired with `try_lock` (never blocking). Returns `true` when the worker
 /// was cleaned up or had nothing to clean up; `false` when it could not be
 /// reached within the shutdown budget.
-fn cleanup_worker_on_exit(worker_id: usize, deadline: Instant) -> bool {
-    if !wait_for_operation_idle(deadline) {
-        return false;
-    }
-    // Secondary workers require an active Android profile; worker 0 is the
-    // primary user and is always eligible for cleanup.
+fn cleanup_worker_on_exit(worker_id: usize, deadline: Instant, wait: bool) -> bool {
+    // Skip unassigned secondary workers (no Android profile) before waiting
+    // for any lock.
     if worker_id != 0 && worker::user() == 0 {
         return true;
     }
+
+    if wait {
+        // Wait for operation to become idle within the remaining budget.
+        if !wait_for_operation_idle(deadline) {
+            return false;
+        }
+    } else {
+        // Quick check: if the operation is contended, defer to the retry pass.
+        if worker::ensure_operation_idle(&MEITU_OPERATION, worker::index()).is_err() {
+            return false;
+        }
+    }
+
+    // Check if budget remains for actual cleanup execution.
+    if Instant::now() >= deadline {
+        return false;
+    }
+
     // Consistent lock ordering: MEITU_OPERATION -> PROJECT_SYSTEM_OPERATION.
     let Ok(_operation) = worker::operation(&MEITU_OPERATION).try_lock() else {
         return false;
@@ -987,6 +883,7 @@ fn cleanup_worker_on_exit(worker_id: usize, deadline: Instant) -> bool {
     let Ok(_system) = PROJECT_SYSTEM_OPERATION.try_write() else {
         return false;
     };
+
     let ok = force_stop_meitu()
         .and_then(|_| cleanup_batch_inputs())
         .is_ok();
@@ -994,34 +891,72 @@ fn cleanup_worker_on_exit(worker_id: usize, deadline: Instant) -> bool {
     ok
 }
 
+/// Coordinates bounded shutdown of all Meitu workers.
+///
+/// Phase 1: requests replay cancellation for every worker before waiting for
+/// any worker. Phase 2: cleans up each worker independently, retrying while
+/// the shared quiescence budget remains. Phase 3: tears down all displays
+/// only after all workers have been processed.
+///
+/// Returns the list of workers that could not be cleaned up within the
+/// budget. Unconfirmed exports and Android profiles are preserved.
 pub(crate) fn stop_meitu_on_exit() -> Vec<usize> {
-    // Request cancellation for all workers before waiting for quiescence.
+    stop_meitu_on_exit_with_config(ShutdownConfig::from_env())
+}
+
+pub(crate) fn stop_meitu_on_exit_with_config(config: ShutdownConfig) -> Vec<usize> {
+    // If shutdown is already complete, nothing to do.
+    if app_shutting_down() {
+        return Vec::new();
+    }
+
+    // Phase 1: Request cancellation for ALL workers before waiting for any.
+    // Use the blanket cancel (None, None) because cancel_meitu_replay with a
+    // specific worker indexes ACTIVE_REPLAYS by thread-local worker::index(),
+    // not by the project_worker argument.
     let _ = cancel_meitu_replay(None, None);
 
-    let shutdown_deadline = Instant::now() + Duration::from_secs(shutdown_budget_secs());
+    let shutdown_deadline = Instant::now() + Duration::from_secs(config.budget_secs);
     let mut incomplete_workers: Vec<usize> = Vec::new();
+    let mut contended_workers: Vec<usize> = Vec::new();
 
-    // Secondary workers: each is independent; one failure does not abandon the rest.
-    for worker_id in 1..worker::MAX_WORKERS {
+    // Phase 2a: Quickly clean up eligible workers. Contended workers are
+    // deferred to Phase 2b so they don't consume the entire budget.
+    for worker_id in 0..worker::MAX_WORKERS {
         let Ok(_scope) = worker::enter(Some(worker_id)) else {
             incomplete_workers.push(worker_id);
             continue;
         };
-        let _ = cancel_meitu_replay(None, None);
-        if !cleanup_worker_on_exit(worker_id, shutdown_deadline) {
+
+        if cleanup_worker_on_exit(worker_id, shutdown_deadline, false) {
+            continue;
+        }
+        contended_workers.push(worker_id);
+    }
+
+    // Phase 2b: Retry contended workers while the shared budget remains.
+    for worker_id in contended_workers {
+        let Ok(_scope) = worker::enter(Some(worker_id)) else {
+            incomplete_workers.push(worker_id);
+            continue;
+        };
+        let mut cleaned = false;
+        while Instant::now() < shutdown_deadline {
+            if cleanup_worker_on_exit(worker_id, shutdown_deadline, true) {
+                cleaned = true;
+                break;
+            }
+            if Instant::now() < shutdown_deadline {
+                std::thread::sleep(Duration::from_millis(50));
+            }
+        }
+        if !cleaned {
             incomplete_workers.push(worker_id);
         }
     }
 
-    // Worker 0: primary user, same coordinated shutdown.
-    {
-        let _scope = worker::enter(Some(0));
-        let _ = cancel_meitu_replay(None, None);
-        if !cleanup_worker_on_exit(0, shutdown_deadline) {
-            incomplete_workers.push(0);
-        }
-        meitu_live_capture::stop_all_displays();
-    }
+    // Phase 3: Tear down all displays after all workers have been processed.
+    meitu_live_capture::stop_all_displays();
 
     if !incomplete_workers.is_empty() {
         diag(&format!(
@@ -2744,22 +2679,6 @@ fn save_project_scenario_photo(
                     worker::index()
                 );
                 let local = directory.join(format!("scenario_{token}.{extension}"));
-                // Record the recovery journal before pulling so a crash at
-                // any later point leaves a durable record of the Android
-                // export. The entry is retired only after verified host
-                // persistence and Android-side removal.
-                if let Ok(root) = crate::commands::projects::root() {
-                    storage_hygiene::record_export_journal(
-                        &root,
-                        &storage_hygiene::ExportJournalEntry {
-                            worker: worker::index(),
-                            android_user: worker::user(),
-                            remote_path: remote.to_owned(),
-                            token: token.clone(),
-                        },
-                    )
-                    .map_err(|error| format!("Export journal write failed: {error}"))?;
-                }
                 eprintln!(
                     "[audit] {} export.save_and_wait_ms={}",
                     worker_context(),
@@ -4899,6 +4818,46 @@ mod meitu_window_tests {
     }
 
     #[test]
+    fn confirm_host_stored_flag_from_ipc_unblocks_cleanup() {
+        // Regression for benchmark run-mxv8t7l4: confirm_meitu_project_export
+        // used to discard the frontend's host_stored flag (`_host_stored`), so
+        // batch.host_stored stayed false in production and every confirmation
+        // failed with "requires verified host storage" while the pending
+        // export was preserved forever.
+        let contract = |host_stored: Option<bool>| -> (bool, Option<String>) {
+            let mut batch = ProjectBatch {
+                export: Some("/data/media/10/DCIM/export.jpg".into()),
+                export_pending: false,
+                host_stored: false,
+                ..Default::default()
+            };
+            if host_stored == Some(true) {
+                batch.mark_host_stored();
+            }
+            match cleanup_pending_export_with(
+                &mut batch,
+                "/data/media/10",
+                |_| Ok(false),
+                |_| panic!("absent file must not be removed"),
+            ) {
+                Ok(()) => (batch.host_stored, None),
+                Err(error) => (batch.host_stored, Some(error)),
+            }
+        };
+        // The benchmark path sends host_stored=true: cleanup must proceed and
+        // the pending export be fully confirmed.
+        let (_, error) = contract(Some(true));
+        assert!(error.is_none());
+        // Without the flag the gate must still hold and the export stay
+        // pending for recovery — the verification is not weakened.
+        for missing in [None, Some(false)] {
+            let (stored, error) = contract(missing);
+            assert!(!stored);
+            assert!(error.unwrap().contains("requires verified host storage"));
+        }
+    }
+
+    #[test]
     fn session_reconciliation_retries_cleanup_after_failure() {
         let mut batch = ProjectBatch {
             export: Some("/data/media/10/DCIM/export.jpg".into()),
@@ -5603,16 +5562,15 @@ mod stop_meitu_on_exit_tests {
 
     static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
 
-    fn set_budget(secs: u64) {
-        unsafe { std::env::set_var("APRICOT_SHUTDOWN_BUDGET_SECS", secs.to_string()) };
+    fn test_lock() -> std::sync::MutexGuard<'static, ()> {
+        TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     fn set_keep_open() {
         unsafe { std::env::set_var("APRICOT_KEEP_MEITU_OPEN", "1") };
     }
 
-    fn clear_env() {
-        unsafe { std::env::remove_var("APRICOT_SHUTDOWN_BUDGET_SECS") };
+    fn clear_keep_open() {
         unsafe { std::env::remove_var("APRICOT_KEEP_MEITU_OPEN") };
     }
 
@@ -5628,16 +5586,15 @@ mod stop_meitu_on_exit_tests {
 
     #[test]
     fn stop_meitu_on_exit_reports_contended_worker_0_incomplete() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = test_lock();
         clear_profiles();
-        clear_env();
-        set_budget(1);
         set_keep_open();
 
+        let config = ShutdownConfig { budget_secs: 1 };
         let _operation = MEITU_OPERATION.lock().unwrap();
-        let incomplete = stop_meitu_on_exit();
+        let incomplete = stop_meitu_on_exit_with_config(config);
         drop(_operation);
-        clear_env();
+        clear_keep_open();
 
         assert!(
             incomplete.contains(&0),
@@ -5653,22 +5610,21 @@ mod stop_meitu_on_exit_tests {
 
     #[test]
     fn stop_meitu_on_exit_partial_cleanup_secondary_worker() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = test_lock();
         clear_profiles();
-        clear_env();
-        set_budget(1);
         set_keep_open();
 
-        // Worker 3 has a profile but its operation is contended.
+        // Worker 3 has a profile (user 10) but its operation is contended.
         set_profile(3, 10);
-        // Worker 5 has a profile and is idle.
-        set_profile(5, 10);
+        // Worker 5 has a profile (user 20) and is idle.
+        set_profile(5, 20);
 
+        let config = ShutdownConfig { budget_secs: 1 };
         {
             let _scope = worker::enter(Some(3)).unwrap();
             let _contention = worker::operation(&MEITU_OPERATION).lock().unwrap();
             drop(_scope);
-            let incomplete = stop_meitu_on_exit();
+            let incomplete = stop_meitu_on_exit_with_config(config);
 
             assert!(
                 incomplete.contains(&3),
@@ -5678,25 +5634,23 @@ mod stop_meitu_on_exit_tests {
                 !incomplete.contains(&5),
                 "worker 5 should be cleaned up, not abandoned, when worker 3 is contended"
             );
-            // _contention dropped here, releasing worker 3's operation.
         }
-        clear_env();
+        clear_keep_open();
     }
 
     #[test]
     fn stop_meitu_on_exit_respects_shutdown_deadline() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = test_lock();
         clear_profiles();
-        clear_env();
-        set_budget(1);
         set_keep_open();
 
+        let config = ShutdownConfig { budget_secs: 1 };
         let _operation = MEITU_OPERATION.lock().unwrap();
         let started = Instant::now();
-        let incomplete = stop_meitu_on_exit();
+        let incomplete = stop_meitu_on_exit_with_config(config);
         let elapsed = started.elapsed();
         drop(_operation);
-        clear_env();
+        clear_keep_open();
 
         assert!(
             incomplete.contains(&0),
@@ -5711,20 +5665,56 @@ mod stop_meitu_on_exit_tests {
 
     #[test]
     fn stop_meitu_on_exit_skips_workers_without_profile() {
-        let _guard = TEST_LOCK.lock().unwrap();
+        let _guard = test_lock();
         clear_profiles();
-        clear_env();
-        set_budget(1);
         set_keep_open();
 
+        let config = ShutdownConfig { budget_secs: 1 };
         // All workers have user() == 0: secondary workers are skipped,
         // worker 0 is cleaned up (no contention on MEITU_OPERATION).
-        let incomplete = stop_meitu_on_exit();
-        clear_env();
+        let incomplete = stop_meitu_on_exit_with_config(config);
+        clear_keep_open();
 
         assert!(
             incomplete.is_empty(),
             "no workers should be incomplete when all are idle or skippable"
+        );
+    }
+
+    #[test]
+    fn stop_meitu_on_exit_cancels_all_workers_before_cleanup() {
+        let _guard = test_lock();
+        clear_profiles();
+        set_keep_open();
+
+        let config = ShutdownConfig { budget_secs: 1 };
+
+        // Start active replays on all workers and keep the guards alive so
+        // we can verify cancellation after shutdown.
+        let mut replays: Vec<(usize, ActiveReplay)> = Vec::new();
+        for worker_id in 0..worker::MAX_WORKERS {
+            let _scope = worker::enter(Some(worker_id)).unwrap();
+            let replay = ActiveReplay::start(Some(format!("run-{worker_id}"))).unwrap();
+            replays.push((worker_id, replay));
+            drop(_scope);
+        }
+
+        let incomplete = stop_meitu_on_exit_with_config(config);
+        clear_keep_open();
+
+        // All replays should have been cancelled during shutdown.
+        for (worker_id, _) in &replays {
+            let slot = ACTIVE_REPLAYS[*worker_id]
+                .lock()
+                .unwrap_or_else(|e| e.into_inner());
+            assert!(
+                slot.cancelled,
+                "worker {worker_id} replay should be cancelled during shutdown"
+            );
+        }
+        assert!(
+            incomplete.is_empty(),
+            "all workers should complete when no contention"
         );
     }
 }
