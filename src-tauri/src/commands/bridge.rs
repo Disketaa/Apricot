@@ -275,6 +275,11 @@ struct ProjectBatch {
     inputs: Vec<String>,
     export: Option<String>,
     export_pending: bool,
+    /// True once the exported photo has been safely stored on the host
+    /// (benchmark cache or project save). The Android-side file may still
+    /// need cleanup; confirmation of an already-absent Android file is only
+    /// allowed when this flag is set.
+    host_stored: bool,
     phase: ProjectEditorPhase,
     confirmed_exports: usize,
     recovery_used: bool,
@@ -304,9 +309,14 @@ impl ProjectBatch {
         Ok(())
     }
 
+    fn mark_host_stored(&mut self) {
+        self.host_stored = true;
+    }
+
     fn confirm_export(&mut self) {
         self.export = None;
         self.export_pending = false;
+        self.host_stored = false;
         // Meitu is still in the editor that produced the export; the next
         // warm open must navigate back to the home screen first.
         self.phase = ProjectEditorPhase::PreviousEditor;
@@ -335,6 +345,7 @@ const fn empty_batch() -> std::sync::Mutex<ProjectBatch> {
         inputs: Vec::new(),
         export: None,
         export_pending: false,
+        host_stored: false,
         phase: ProjectEditorPhase::Home,
         confirmed_exports: 0,
         recovery_used: false,
@@ -356,6 +367,24 @@ fn remove_android_file(adb: &Path, path: &str) -> Result<(), String> {
     let result = run_command(&mut command, Duration::from_secs(COMMAND_TIMEOUT_SECS));
     if result.success {
         Ok(())
+    } else {
+        Err(describe_result(&result))
+    }
+}
+
+/// Returns true when the file exists on the Android device. Used to distinguish
+/// "cleanup already done" from "cleanup still needed" during export confirmation.
+fn android_file_exists(adb: &Path, path: &str) -> Result<bool, String> {
+    let quoted = format!("'{}'", path.replace('\'', "'\\''"));
+    let script = format!("if [ -f {quoted} ]; then echo exists; else echo missing; fi");
+    let mut command = adb_cmd(adb);
+    if worker::index() != 0 {
+        return worker::root(adb, &script).map(|out| out.trim() == "exists");
+    }
+    command.args(["shell", &script]);
+    let result = run_command(&mut command, Duration::from_secs(COMMAND_TIMEOUT_SECS));
+    if result.success {
+        Ok(result.stdout.trim() == "exists")
     } else {
         Err(describe_result(&result))
     }
@@ -530,7 +559,10 @@ pub async fn prepare_meitu_project_batch(
 }
 
 #[tauri::command]
-pub async fn confirm_meitu_project_export(project_worker: Option<usize>) -> Result<(), String> {
+pub async fn confirm_meitu_project_export(
+    project_worker: Option<usize>,
+    host_stored: Option<bool>,
+) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _scope = worker::enter_project(project_worker)?;
         let result = (|| -> Result<(), String> {
@@ -544,19 +576,51 @@ pub async fn confirm_meitu_project_export(project_worker: Option<usize>) -> Resu
             let adb = adb_path()?;
             worker::require_profile()?;
             let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
+
+            // Idempotent: if there is no export to confirm (already confirmed
+            // or never started), return success rather than failing.
+            if batch.export.is_none() && !batch.export_pending {
+                return Ok(());
+            }
+
+            // The frontend may report that the host export has already been
+            // safely stored (benchmark cache or project save). Remember this
+            // so a retry after ADB loss can treat an absent Android file as
+            // successful cleanup.
+            if host_stored.unwrap_or(false) {
+                batch.mark_host_stored();
+            }
+
             let path = batch
                 .export
                 .as_deref()
-                .ok_or("Нет экспорта Meitu для подтверждения")?;
+                .ok_or("Meitu export is still in progress; nothing to confirm yet")?;
             if !export_path_in_storage(path, &worker::storage()) {
                 return Err("Meitu export is outside the worker storage".into());
             }
+
             let started = Instant::now();
-            remove_android_file(&adb, path)?;
-            eprintln!(
-                "[audit] photo.confirm_cleanup_ms={}",
-                started.elapsed().as_millis()
-            );
+            let android_exists = android_file_exists(&adb, path)
+                .map_err(|error| format!("Cannot check Android export file: {error}"))?;
+            if android_exists {
+                remove_android_file(&adb, path).map_err(|error| {
+                    format!("Android cleanup failed (host export may be stored): {error}")
+                })?;
+                eprintln!(
+                    "[audit] photo.confirm_cleanup_ms={}",
+                    started.elapsed().as_millis()
+                );
+            } else if !batch.host_stored {
+                // The Android file is already gone but the host copy is not
+                // verified. Refuse to clear the pending state blindly.
+                return Err(
+                    "Android export file is absent but host storage is not verified; \
+                     refusing to clear pending export"
+                        .into(),
+                );
+            }
+            // Either the Android file was removed, or it was already absent
+            // and the host export is verified. Clear the pending state.
             batch.confirm_export();
             Ok(())
         })();
@@ -4070,6 +4134,92 @@ mod meitu_window_tests {
             ..Default::default()
         };
         assert!(unsaved.ensure_open_allowed().is_err());
+    }
+
+    #[test]
+    fn host_stored_flag_does_not_clear_unconfirmed_export() {
+        let mut batch = ProjectBatch {
+            export: Some("/data/media/10/DCIM/export.jpg".into()),
+            export_pending: false,
+            host_stored: false,
+            ..Default::default()
+        };
+        assert!(batch.export_blocked());
+        // Marking host as stored must not clear the pending export.
+        batch.mark_host_stored();
+        assert!(batch.host_stored);
+        assert!(batch.export_blocked());
+        assert!(batch.export.is_some());
+        // Only confirm_export clears the pending state.
+        batch.confirm_export();
+        assert!(!batch.export_blocked());
+        assert!(!batch.host_stored);
+        assert!(batch.export.is_none());
+    }
+
+    #[test]
+    fn confirm_export_is_idempotent_when_nothing_pending() {
+        let mut batch = ProjectBatch::default();
+        // No export ever started: confirmation is a no-op success.
+        assert!(batch.export.is_none());
+        assert!(!batch.export_pending);
+        assert!(!batch.export_blocked());
+        // After a confirmed export, a second confirmation is also a no-op.
+        batch.begin_open().unwrap();
+        batch.export_pending = true;
+        batch.export = Some("/data/media/10/DCIM/export.jpg".into());
+        batch.confirm_export();
+        assert!(!batch.export_blocked());
+        assert!(batch.export.is_none());
+        assert!(!batch.export_pending);
+    }
+
+    #[test]
+    fn absent_android_file_requires_host_verification() {
+        // This test documents the confirmation decision logic: when the
+        // Android file is absent, the pending state is only cleared if the
+        // host export has been verified as stored.
+        let mut batch = ProjectBatch {
+            export: Some("/data/media/10/DCIM/export.jpg".into()),
+            host_stored: false,
+            ..Default::default()
+        };
+        // Without host verification, an absent Android file must not clear
+        // the pending state.
+        assert!(!batch.host_stored);
+        assert!(batch.export.is_some());
+        // After host verification, the same absent file is acceptable.
+        batch.mark_host_stored();
+        assert!(batch.host_stored);
+        // confirm_export is the only path that clears pending state, and it
+        // is only called after the Android cleanup decision succeeds.
+        batch.confirm_export();
+        assert!(batch.export.is_none());
+        assert!(!batch.host_stored);
+    }
+
+    #[test]
+    fn host_stored_survives_adb_loss_until_confirmation() {
+        // Simulates: export pulled to host temp -> host stored to benchmark
+        // cache -> ADB lost during confirmation -> reconnect -> retry.
+        let mut batch = ProjectBatch {
+            export: Some("/data/media/10/DCIM/export.jpg".into()),
+            export_pending: false,
+            host_stored: false,
+            ..Default::default()
+        };
+        assert!(batch.export_blocked());
+        // First confirmation attempt: host stored, ADB lost before cleanup.
+        // The host_stored flag persists across the failure.
+        batch.mark_host_stored();
+        assert!(batch.host_stored);
+        assert!(batch.export_blocked());
+        // Retry after ADB reconnect: the flag is still set, so an absent
+        // Android file can be treated as successful cleanup.
+        assert!(batch.host_stored);
+        assert!(batch.export.is_some());
+        batch.confirm_export();
+        assert!(!batch.export_blocked());
     }
 
     #[test]

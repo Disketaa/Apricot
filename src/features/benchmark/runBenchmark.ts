@@ -361,7 +361,10 @@ export async function runBenchmark(
         const stored = await storeBenchmarkExport(exported.processedPath, runId, worker, job + 1);
         resultPaths.push(stored);
         activeStage = "export confirmation";
-        await confirmMeituProjectExport(worker);
+        // The host export is safely stored in the benchmark cache; pass this
+        // so confirmation can treat an absent Android file as successful
+        // cleanup after ADB reconnection.
+        await confirmMeituProjectExport(worker, true);
         completed++;
         if (openingKind === "warm") successfulWarmExports++;
         const count = (workerCompleted.get(worker) ?? 0) + 1;

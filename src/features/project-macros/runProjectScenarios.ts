@@ -214,7 +214,10 @@ export async function runProjectScenarios(
       commit = savedResult.catch(() => {});
       await savedResult;
       stage = "export confirmation";
-      await confirmMeituProjectExport(worker);
+      // The project save succeeded, so the host export is safely stored.
+      // Pass this so confirmation can treat an absent Android file as
+      // successful cleanup after ADB reconnection.
+      await confirmMeituProjectExport(worker, true);
       return true;
     } catch (error) {
       activePhotos.delete(worker);
