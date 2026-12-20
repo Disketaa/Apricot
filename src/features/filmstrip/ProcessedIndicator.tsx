@@ -41,25 +41,25 @@ export function ProcessedIndicator({ photoId }: { photoId: string }) {
       aria-label={`${label}: ${photo?.name ?? photoId}`}
     >
       {showLoading && <StudioLoadingGradient bandClassName="w-[140%] via-white/[0.12]" />}
-      <div className="absolute inset-x-1 top-1 flex items-center justify-between gap-1">
+      <div className="absolute inset-0 flex flex-col items-center justify-center gap-1">
         {worker !== undefined && animal && Icon && (
           <span
-            className="flex h-6 items-center gap-1 rounded-md border border-white/[0.16] bg-[#1C1C1E]/80 px-1.5 text-[10px] text-white/85 shadow-lg backdrop-blur-xl tabular-nums"
+            className="flex items-center gap-1 rounded-md border border-white/[0.16] bg-[#1C1C1E]/80 px-1.5 py-0.5 text-[10px] text-white/85 shadow-lg backdrop-blur-xl tabular-nums"
             title={`Обработчик ${worker + 1}`}
           >
-            <Icon size={12} strokeWidth={1.5} color={animal.color} aria-hidden="true" />
+            <Icon size={20} strokeWidth={1.5} color={animal.color} aria-hidden="true" />
             <span>{worker + 1}</span>
           </span>
         )}
-        <span className="ml-auto max-w-[calc(100%-28px)] truncate rounded-md bg-[#1C1C1E]/80 px-1.5 py-1 text-[10px] text-white/80 backdrop-blur-xl">
-          {label}
+        <span className="rounded bg-[#1C1C1E]/80 px-1.5 py-0.5 text-[10px] text-white/90 backdrop-blur-xl tabular-nums">
+          {view.percent === undefined ? "—" : `${Math.round(view.percent)}%`}
         </span>
       </div>
       {view.stage !== "queued" && view.stage !== "failed" && (
         <StudioTimedProgress
           durationMs={1400}
           percent={view.percent}
-          indeterminate={view.percent === undefined || view.etaSeconds === undefined}
+          indeterminate={view.percent === undefined}
           label={`Прогресс фото ${photo?.name ?? photoId}`}
         />
       )}
