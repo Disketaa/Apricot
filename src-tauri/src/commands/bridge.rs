@@ -674,7 +674,7 @@ fn batch_storage(adb: &Path) -> String {
         return format!("Профиль Android: {}", worker::user());
     }
     let mut command = adb_cmd(adb);
-    command.args(["shell", r#"for dir in /sdcard/Pictures/Apricot /sdcard/Android/data/com.mt.mtxx.mtxx/files/pic_temp /sdcard/Android/data/com.mt.mtxx.mtxx/files/tool /sdcard/Android/data/com.mt.mtxx.mtxx/files/video_edit; do if [ -d "$dir" ]; then du -sk "$dir"; else echo "0 $dir (absent)"; fi; done"#]);
+    command.args(["shell", &storage_hygiene::storage_du_script(worker::user())]);
     let result = run_command(&mut command, Duration::from_secs(COMMAND_TIMEOUT_SECS));
     let samples = if result.success {
         result.stdout.trim().replace('\n', "; ")
