@@ -524,13 +524,32 @@ fn retry_pending_media_cleanups(adb: &Path) -> Result<(), String> {
 /// failure aborts the sweep so the next preparation retries it.
 fn sweep_orphan_inputs(adb: &Path) -> Result<usize, String> {
     let user = worker::user();
-    let directory = format!("/storage/emulated/{user}/Pictures/Apricot");
-    let script = format!("find {directory} -maxdepth 1 -type f -name 'apricot_*' 2>/dev/null");
-    let output = if worker::index() == 0 {
-        worker::command(adb, &["shell", &script])?
+    let root = if user == 0 {
+        "/storage/emulated/0".to_owned()
     } else {
-        worker::root(adb, &script)?
+        worker::storage()
     };
+    let pictures = format!("{root}/Pictures");
+    let directory = format!("{pictures}/Apricot");
+    // Walk from the profile root and prune unrelated directories. An absent
+    // Pictures/Apricot yields no matches; traversal errors still fail find.
+    let script = format!(
+        "find {root} -maxdepth 3 -path {root} -o -path {pictures} -o -path {directory} \
+         -o -type f -path '{directory}/apricot_*' -print -o -prune"
+    );
+    let output = if user == 0 {
+        worker::command(adb, &["shell", &script])
+    } else {
+        worker::root(adb, &script)
+    }
+    .map_err(|error| {
+        let detail = if error.is_empty() {
+            "ADB shell command failed without output"
+        } else {
+            &error
+        };
+        format!("Cannot list Apricot orphan inputs in {directory}: {detail}")
+    })?;
     let listing: Vec<String> = output.lines().map(str::to_owned).collect();
     let tracked = project_batch()
         .lock()

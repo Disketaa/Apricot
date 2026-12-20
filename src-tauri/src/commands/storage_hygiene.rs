@@ -539,6 +539,24 @@ mod tests {
     }
 
     #[test]
+    fn restart_recovery_plans_only_untracked_inputs_on_secondary_backing_storage() {
+        let orphan = "/data/media/10/Pictures/Apricot/apricot_1_1797727533016462200.jpg";
+        let active = "/data/media/10/Pictures/Apricot/apricot_1_1797730120323385800.jpg";
+        let listing = [
+            orphan.to_owned(),
+            active.to_owned(),
+            "/data/media/11/Pictures/Apricot/apricot_2_1797730120323385800.jpg".to_owned(),
+            "/data/media/10/Pictures/Apricot/MEITU_20261215_204218348.jpg".to_owned(),
+        ];
+        let tracked = [active.replace("/data/media/", "/storage/emulated/")];
+
+        assert_eq!(
+            plan_orphan_sweep(&listing, 10, &tracked),
+            (vec![orphan.to_owned()], vec![active.to_owned()])
+        );
+    }
+
+    #[test]
     fn restart_recovery_plans_legacy_and_current_orphans_only() {
         let listing = vec![
             "/storage/emulated/0/Pictures/Apricot/apricot_0_1797730120323385800.jpg".to_owned(),
