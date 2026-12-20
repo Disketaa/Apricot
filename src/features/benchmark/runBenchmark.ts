@@ -124,6 +124,12 @@ export async function runBenchmark(
   let runtimeFailed = false;
   const workerCompleted = new Map<number, number>();
   const workerRecoveries = new Map<number, string[]>();
+  // Phase 5.5 accounting: explicit warm counters, recovery outcomes and the
+  // distinct inputs the run actually opened.
+  let warmOpenings = 0;
+  let successfulWarmExports = 0;
+  const distinctInputs = new Set<string>();
+  const recoveryOutcomes: { worker: number; reason: string; succeeded: boolean }[] = [];
 
   // Per-worker state keyed by run ID + worker ID. Every patch merges into the
   // worker's own record, so one worker's progress never overwrites another's.
@@ -243,6 +249,7 @@ export async function runBenchmark(
       reportActiveWorkers(++activeWorkers);
       let activeStage = "opening including readiness";
       let activeStageStarted = performance.now();
+      let recoveredBeforeOpen = 0;
       try {
         if (signal.aborted) {
           markCancelled(worker);
@@ -258,6 +265,8 @@ export async function runBenchmark(
         const openingStarted = performance.now();
         const warm = (workerCompleted.get(worker) ?? 0) > 0;
         let restarted = false;
+        recoveredBeforeOpen = recoveryOutcomes.length;
+        distinctInputs.add(referencePath);
         const opened = await openProjectPhotoWithRecovery(
           referencePath,
           worker,
@@ -268,11 +277,16 @@ export async function runBenchmark(
             const reasons = workerRecoveries.get(worker) ?? [];
             reasons.push(reason);
             workerRecoveries.set(worker, reasons);
+            recoveryOutcomes.push({ worker, reason, succeeded: false });
             warnings.push(`Воркер ${worker + 1}: восстановление после ошибки открытия: ${reason}`);
             addLog(detail);
           }
         );
+        // The open (possibly retried after recovery) completed successfully.
+        for (let i = recoveredBeforeOpen; i < recoveryOutcomes.length; i++)
+          recoveryOutcomes[i].succeeded = true;
         const openingKind = warm && !restarted ? "warm" : "cold";
+        if (openingKind === "warm") warmOpenings++;
         record(worker, `${openingKind} opening`, performance.now() - openingStarted);
         if (opened.readinessMs !== null)
           record(worker, `${openingKind} readiness`, opened.readinessMs);
@@ -349,6 +363,7 @@ export async function runBenchmark(
         activeStage = "export confirmation";
         await confirmMeituProjectExport(worker);
         completed++;
+        if (openingKind === "warm") successfulWarmExports++;
         const count = (workerCompleted.get(worker) ?? 0) + 1;
         workerCompleted.set(worker, count);
         setWorkerState(worker, {
@@ -364,6 +379,10 @@ export async function runBenchmark(
         record(worker, activeStage, performance.now() - activeStageStarted);
         if (activeStage === "export") failedExports++;
         if (!signal.aborted) failedPhotos++;
+        // An open that failed even after recovery marks those recoveries failed.
+        if (activeStage === "opening including readiness")
+          for (let i = recoveredBeforeOpen; i < recoveryOutcomes.length; i++)
+            recoveryOutcomes[i].succeeded = false;
         if (errorMessage(error).includes("Meitu Android runtime lost:")) runtimeFailed = true;
         failures.push(
           `Воркер ${worker + 1}, фото ${job + 1}, этап ${activeStage}: ${errorMessage(error)}`
@@ -419,10 +438,17 @@ export async function runBenchmark(
         return `  ${stage}: ${timingSummary(samples)} ms (n=${samples.length})`;
       }
     );
+    const recovered = recoveryOutcomes.filter((outcome) => outcome.succeeded).length;
+    const failedRecoveries = recoveryOutcomes.length - recovered;
+    const warmExportsLine =
+      `Warm openings: ${warmOpenings}; successful warm exports: ${successfulWarmExports}; ` +
+      `recoveries: ${recoveryOutcomes.length} (succeeded ${recovered}, failed ${failedRecoveries}); ` +
+      `distinct input images: ${distinctInputs.size}`;
     const lines = [
       `Apricot benchmark ${runId}`,
       `Build base commit: ${import.meta.env.VITE_APRICOT_COMMIT} (working tree may contain changes)`,
       `Workers: ${workerLimit}; photos: ${totalPhotos}; scenario: ${scenario.name}; monitoring: ${monitoring ? "on" : "off"}`,
+      warmExportsLine,
       `Elapsed: ${elapsed.toFixed(2)} s; throughput: ${(elapsed ? (completed * 60) / elapsed : 0).toFixed(2)} photos/min; photos: ${completed} successful, ${failedPhotos} failed, ${signal.aborted ? totalPhotos - completed - failedPhotos : 0} cancelled, ${signal.aborted ? 0 : totalPhotos - completed - failedPhotos} unprocessed; export failures: ${failedExports}`,
       telemetry
         ? `CPU avg/peak: system ${telemetry.totalCpuAvg.toFixed(1)}/${telemetry.totalCpuPeak.toFixed(1)}%, WSA ${telemetry.wsaCpuAvg.toFixed(1)}/${telemetry.wsaCpuPeak.toFixed(1)}%, Apricot ${telemetry.apricotCpuAvg.toFixed(1)}/${telemetry.apricotCpuPeak.toFixed(1)}%; WSA RAM avg/peak: ${telemetry.wsaMemoryAvgMb.toFixed(1)}/${telemetry.wsaMemoryPeakMb.toFixed(1)} MB${telemetry.wsaVmDetected ? `; VM RAM avg/peak: ${telemetry.wsaVmMemoryAvgMb?.toFixed(1) ?? "?"}/${telemetry.wsaVmMemoryPeakMb?.toFixed(1) ?? "?"} MB` : " (VM unavailable)"}`
@@ -452,7 +478,16 @@ export async function runBenchmark(
       ...Array.from({ length: workerLimit }, (_, worker) => {
         const count = workerCompleted.get(worker) ?? 0;
         const reasons = workerRecoveries.get(worker) ?? [];
-        return `Worker ${worker + 1}: completed=${count}; reuse=${Math.max(0, count - 1 - reasons.length)}; restarts=${reasons.length}; recovery=${reasons.join(" | ") || "none"}`;
+        const outcomes = recoveryOutcomes.filter((outcome) => outcome.worker === worker);
+        const recoveryDetail = outcomes.length
+          ? outcomes
+              .map(
+                (outcome) =>
+                  `${outcome.reason} → ${outcome.succeeded ? "recovered" : "unrecovered"}`
+              )
+              .join(" | ")
+          : "none";
+        return `Worker ${worker + 1}: completed=${count}; reuse=${Math.max(0, count - 1 - reasons.length)}; restarts=${reasons.length}; recovery=${recoveryDetail}`;
       }),
       ...(warnings.length
         ? Array.from(new Set(warnings), (entry) => `Warning: ${entry}`)

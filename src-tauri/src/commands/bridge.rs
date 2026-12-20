@@ -1275,8 +1275,10 @@ fn inspect_calibration_window(
     ))
 }
 
-// True when a visible Meitu activity window other than the editor (the Meitu
-// home screen) is present on this worker's display and user.
+// True when the Meitu home activity (launched as `com.mt.mtxx.mtxx/
+// .alias.MainActivity`) has a visible window on this worker's display and
+// user. The editor window (`com.meitu.mtxx.img.IMGMainActivity`) is excluded
+// positively rather than accepting any non-editor Meitu window.
 fn meitu_home_window_visible(adb: &Path, timeout: Duration) -> Result<bool, String> {
     let mut cmd = adb_cmd(adb);
     cmd.args(["shell", "dumpsys", "window", "windows"]);
@@ -1292,6 +1294,7 @@ fn meitu_home_window_visible(adb: &Path, timeout: Duration) -> Result<bool, Stri
     Ok(display_windows.split("Window #").skip(1).any(|section| {
         section.lines().next().is_some_and(|first| {
             first.contains("com.mt.mtxx.mtxx/")
+                && first.contains("MainActivity")
                 && !first.contains("com.meitu.mtxx.img.IMGMainActivity")
         }) && section.contains("mHasSurface=true")
             && section.contains("mViewVisibility=0x0")
@@ -1319,8 +1322,15 @@ fn transition_previous_editor_to_home(adb: &Path) -> Result<(), String> {
     let mut backs_sent = 0usize;
     let mut last_back: Option<Instant> = None;
     let mut last_note: Option<String> = None;
+    // Same bounded polling cadence as the editor readiness loop.
+    let mut next_poll = Instant::now();
     loop {
         check_project_runtime()?;
+        let delay = next_poll.saturating_duration_since(Instant::now());
+        if !delay.is_zero() {
+            std::thread::sleep(delay);
+        }
+        next_poll = Instant::now() + Duration::from_millis(250);
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(project_command_error(format!(
@@ -1362,13 +1372,41 @@ fn transition_previous_editor_to_home(adb: &Path) -> Result<(), String> {
                     "keyevent",
                     "4",
                 ]);
-                let _ = run_command(&mut back, timeout);
+                let back_deadline = deadline.saturating_duration_since(Instant::now());
+                if back_deadline.is_zero() {
+                    return Err(project_command_error(format!(
+                        "Meitu: the previous editor did not reach the home screen in {} ms",
+                        started.elapsed().as_millis()
+                    )));
+                }
+                let back_result = run_command(
+                    &mut back,
+                    back_deadline.min(Duration::from_secs(COMMAND_TIMEOUT_SECS)),
+                );
+                if !back_result.success {
+                    return Err(project_command_error(format!(
+                        "Meitu: Back to the home screen failed: {}",
+                        describe_result(&back_result)
+                    )));
+                }
                 backs_sent += 1;
                 last_back = Some(Instant::now());
             }
             continue;
         }
-        if meitu_home_window_visible(adb, timeout).map_err(project_command_error)? {
+        let home_deadline = deadline.saturating_duration_since(Instant::now());
+        if home_deadline.is_zero() {
+            return Err(project_command_error(format!(
+                "Meitu: the previous editor did not reach the home screen in {} ms",
+                started.elapsed().as_millis()
+            )));
+        }
+        if meitu_home_window_visible(
+            adb,
+            home_deadline.min(Duration::from_secs(COMMAND_TIMEOUT_SECS)),
+        )
+        .map_err(project_command_error)?
+        {
             project_batch().lock().map_err(|e| e.to_string())?.phase = ProjectEditorPhase::Home;
             diag(&format!(
                 "{} предыдущий редактор закрыт, домашний экран Meitu достигнут за {} мс",
@@ -1987,7 +2025,7 @@ fn save_project_scenario_photo(
         if batch.export_blocked() {
             return Err("Meitu: an unconfirmed export remains for recovery".into());
         }
-        if matches!(batch.phase, ProjectEditorPhase::NewEditorOpening) {
+        if batch.phase != ProjectEditorPhase::EditorActive {
             return Err("Meitu: editor opening has not completed".into());
         }
     }
@@ -3733,10 +3771,9 @@ pub async fn replay_meitu_macro(
         let adb = adb_path()?;
         if project_worker.is_some() {
             check_project_transport(&adb)?;
-            if matches!(
-                project_batch().lock().map_err(|e| e.to_string())?.phase,
-                ProjectEditorPhase::NewEditorOpening
-            ) {
+            if project_batch().lock().map_err(|e| e.to_string())?.phase
+                != ProjectEditorPhase::EditorActive
+            {
                 return Err("Meitu: editor opening has not completed".into());
             }
         }
