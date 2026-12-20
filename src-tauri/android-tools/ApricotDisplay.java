@@ -173,10 +173,11 @@ public final class ApricotDisplay {
                         }
                     }
                 } finally {
-                    try {
-                        image.getClass().getMethod("close").invoke(image);
-                    } catch (Exception ignored) {
-                    }
+                    // Always release the image: a close failure means image
+                    // ownership cannot be safely relinquished, which is
+                    // terminal. Propagate to the outer handler so consumers
+                    // see the error and recreate the display.
+                    image.getClass().getMethod("close").invoke(image);
                 }
                 if (!conversionOk) {
                     if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
