@@ -1,6 +1,12 @@
 import type { AdjustmentRecipe, PhotoItem, ToolModule } from "@shared/types";
 
-export type GalleryFolder = "all" | "favorites";
+export type GalleryFolder = "all" | "favorites" | "processed";
+
+export interface GallerySelection {
+  activePhotoId: string | null;
+  selectionAnchorId: string | null;
+  selectedPhotoIds: string[];
+}
 
 export const photoFavoritesModule = {
   id: "photo-favorites",
@@ -11,7 +17,40 @@ export const photoFavoritesModule = {
 } as const satisfies ToolModule;
 
 export function galleryPhotos(photos: PhotoItem[], folder: GalleryFolder) {
-  return folder === "favorites" ? photos.filter((photo) => photo.liked) : photos;
+  if (folder === "favorites") return photos.filter((photo) => photo.liked);
+  if (folder === "processed") return photos.filter((photo) => Boolean(photo.processedPath));
+  return photos;
+}
+
+export function nextGalleryIndex(index: number, length: number) {
+  return index < 0 ? 0 : (index + 1) % length;
+}
+
+export function prevGalleryIndex(index: number, length: number) {
+  return index < 0 ? length - 1 : (index - 1 + length) % length;
+}
+
+export function reconcileGallerySelection(
+  photos: PhotoItem[],
+  folder: GalleryFolder,
+  selection: GallerySelection
+): GallerySelection {
+  const visible = galleryPhotos(photos, folder);
+  const ids = new Set(visible.map((photo) => photo.id));
+  const activePhotoId =
+    selection.activePhotoId && ids.has(selection.activePhotoId)
+      ? selection.activePhotoId
+      : (visible[0]?.id ?? null);
+  const selectedPhotoIds = selection.selectedPhotoIds.filter((id) => ids.has(id));
+  return {
+    activePhotoId,
+    selectionAnchorId: activePhotoId,
+    selectedPhotoIds: selectedPhotoIds.length
+      ? selectedPhotoIds
+      : activePhotoId
+        ? [activePhotoId]
+        : [],
+  };
 }
 
 export function indexFavoriteRecipes(

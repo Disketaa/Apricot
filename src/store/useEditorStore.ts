@@ -2,6 +2,9 @@ import {
   type GalleryFolder,
   galleryPhotos,
   indexFavoriteRecipes,
+  nextGalleryIndex,
+  prevGalleryIndex,
+  reconcileGallerySelection,
 } from "@features/photo-favorites/photoFavoritesModel";
 import {
   duplicateMacro,
@@ -138,18 +141,9 @@ export const useEditorStore = create<EditorState>((set, get) => {
     setGalleryFolder: (galleryFolder) =>
       set((state) => {
         if (state.galleryFolder === galleryFolder) return state;
-        const photos = galleryPhotos(state.photos, galleryFolder);
-        const ids = new Set(photos.map((photo) => photo.id));
-        const activePhotoId =
-          state.activePhotoId && ids.has(state.activePhotoId)
-            ? state.activePhotoId
-            : (photos[0]?.id ?? null);
-        const selection = state.selectedPhotoIds.filter((id) => ids.has(id));
         return {
           galleryFolder,
-          activePhotoId,
-          selectionAnchorId: activePhotoId,
-          selectedPhotoIds: selection.length ? selection : activePhotoId ? [activePhotoId] : [],
+          ...reconcileGallerySelection(state.photos, galleryFolder, state),
         };
       }),
     activePhotoId: null,
@@ -176,15 +170,16 @@ export const useEditorStore = create<EditorState>((set, get) => {
         selectionAnchorId: photos[0]?.id ?? null,
       }),
     setActivePhotoId: (activePhotoId) =>
-      set((state) => ({
-        activePhotoId,
-        galleryFolder:
-          activePhotoId &&
-          state.galleryFolder === "favorites" &&
-          !state.photos.find((photo) => photo.id === activePhotoId)?.liked
-            ? "all"
-            : state.galleryFolder,
-      })),
+      set((state) => {
+        const active = state.photos.find((photo) => photo.id === activePhotoId);
+        let galleryFolder = state.galleryFolder;
+        if (
+          (galleryFolder === "favorites" && !active?.liked) ||
+          (galleryFolder === "processed" && !active?.processedPath)
+        )
+          galleryFolder = "all";
+        return { activePhotoId, galleryFolder };
+      }),
     selectPhoto: (id, mode) =>
       set((state) => {
         const photos = galleryPhotos(state.photos, state.galleryFolder);
@@ -323,16 +318,14 @@ export const useEditorStore = create<EditorState>((set, get) => {
         const photos = galleryPhotos(state.photos, state.galleryFolder);
         if (photos.length === 0) return state;
         const idx = photos.findIndex((p) => p.id === state.activePhotoId);
-        const nextIdx = idx < 0 ? 0 : Math.min(photos.length - 1, idx + 1);
-        return { activePhotoId: photos[nextIdx].id };
+        return { activePhotoId: photos[nextGalleryIndex(idx, photos.length)].id };
       }),
     selectPrevPhoto: () =>
       set((state) => {
         const photos = galleryPhotos(state.photos, state.galleryFolder);
         if (photos.length === 0) return state;
         const idx = photos.findIndex((p) => p.id === state.activePhotoId);
-        const prevIdx = idx <= 0 ? 0 : idx - 1;
-        return { activePhotoId: photos[prevIdx].id };
+        return { activePhotoId: photos[prevGalleryIndex(idx, photos.length)].id };
       }),
     setProcessedPath: (photoId, processedPath) =>
       set((state) => ({

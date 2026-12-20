@@ -15,9 +15,10 @@
     "test:benchmark": "node scripts/test-benchmark-inputs.mjs",
     "test:benchmark-export": "node scripts/test-export-outcomes.mjs",
     "test:taskbar": "node scripts/test-taskbar-progress.mjs",
+    "test:gallery": "node scripts/test-gallery-navigation.mjs",
     "lint:js": "oxlint src scripts vite.config.ts && eslint src && node scripts/check-english-comments.mjs",
     "lint:rust": "cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings",
-    "lint": "npm run typecheck && npm run lint:js && npm run test:timeline && npm run test:benchmark && npm run test:benchmark-export && npm run test:taskbar && npm run lint:rust",
+    "lint": "npm run typecheck && npm run lint:js && npm run test:timeline && npm run test:benchmark && npm run test:benchmark-export && npm run test:taskbar && npm run test:gallery && npm run lint:rust",
     "format": "node scripts/format.mjs",
     "format:check": "node scripts/format.mjs --check"
   },

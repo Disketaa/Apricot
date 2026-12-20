@@ -2,7 +2,7 @@ import { setProjectPhotosLiked } from "@shared/lib/tauri";
 import { studioAccentStyle } from "@shared/tokens/studioAccent";
 import type { PhotoItem } from "@shared/types";
 import { StudioIconButton } from "@shared/ui";
-import { Folder, FolderHeart, Heart } from "lucide-react";
+import { Heart } from "lucide-react";
 import { useCallback, useEffect, useMemo, useRef, useState } from "react";
 import { useShallow } from "zustand/react/shallow";
 
@@ -11,46 +11,6 @@ import { isPhotoLocked, useEditorStore } from "@/store/useEditorStore";
 function favoriteTargets(photos: PhotoItem[], activeId: string | null, selectedIds: string[]) {
   const ids = new Set(selectedIds.length > 1 ? selectedIds : activeId ? [activeId] : selectedIds);
   return photos.filter((photo) => ids.has(photo.id));
-}
-
-export function GalleryFolders() {
-  const folder = useEditorStore((state) => state.galleryFolder);
-  const setFolder = useEditorStore((state) => state.setGalleryFolder);
-  const photos = useEditorStore((state) => state.photos);
-  const favoriteCount = useMemo(() => photos.filter((photo) => photo.liked).length, [photos]);
-
-  return (
-    <div
-      role="group"
-      aria-label="Папки галереи"
-      className="flex shrink-0 flex-col gap-1 self-stretch justify-center border-r border-white/10 pr-3"
-    >
-      <StudioIconButton
-        icon={Folder}
-        label="Все фотографии"
-        variant="ghost"
-        pressed={folder === "all"}
-        onClick={() => setFolder("all")}
-      />
-      <div className="relative">
-        <StudioIconButton
-          icon={FolderHeart}
-          label={`Понравившиеся (${favoriteCount})`}
-          variant="ghost"
-          pressed={folder === "favorites"}
-          accent={folder === "favorites" ? "rose" : undefined}
-          onClick={() => setFolder("favorites")}
-        />
-        <span
-          aria-hidden="true"
-          style={studioAccentStyle("rose")}
-          className={`pointer-events-none absolute right-0 bottom-0 rounded px-1 text-[8px] leading-3 tabular-nums text-[var(--studio-accent)] bg-black/80 transition-opacity duration-200 motion-reduce:transition-none ${favoriteCount ? "opacity-100" : "opacity-0"}`}
-        >
-          {favoriteCount}
-        </span>
-      </div>
-    </div>
-  );
 }
 
 export function PhotoFavoriteAction() {

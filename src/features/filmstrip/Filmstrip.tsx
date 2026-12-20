@@ -1,5 +1,4 @@
 import {
-  GalleryFolders,
   PhotoFavoriteAction,
   PhotoFavoriteIndicator,
 } from "@features/photo-favorites/PhotoFavorites";
@@ -16,6 +15,7 @@ import React, { useEffect, useMemo, useRef, useState } from "react";
 import { isPhotoLocked, useEditorStore } from "@/store/useEditorStore";
 
 import { FilmstripThumbnail } from "./FilmstripThumbnail";
+import { GalleryTabs } from "./GalleryTabs";
 import {
   FILMSTRIP_PHOTO_GAP,
   FILMSTRIP_PHOTO_SIZE,
@@ -266,7 +266,7 @@ export const Filmstrip: React.FC = () => {
         </div>
       </div>
       <div className="relative flex min-h-0 w-full flex-1 items-center gap-3 px-3">
-        <GalleryFolders />
+        <GalleryTabs />
         {pendingImportCount > 0 && (
           <span role="status" className="sr-only">
             Импорт фото…
@@ -275,6 +275,7 @@ export const Filmstrip: React.FC = () => {
         {itemCount === 0 ? (
           <div className="flex h-full min-w-0 flex-1 items-center px-3 text-xs text-white/45">
             {folder === "favorites" && "Пока нет понравившихся фотографий"}
+            {folder === "processed" && "Пока нет обработанных фотографий"}
           </div>
         ) : (
           <>
