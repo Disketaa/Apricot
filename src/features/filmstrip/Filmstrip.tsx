@@ -188,7 +188,8 @@ export const Filmstrip: React.FC = () => {
       <div className="relative mt-auto flex w-full shrink-0 flex-col">
         <div
           data-gallery-actions
-          className="absolute bottom-full left-1/2 mb-2 flex h-12 max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-4 rounded-xl border border-white/[0.12] bg-[#1C1C1E]/55 px-3 shadow-xl backdrop-blur-2xl backdrop-saturate-180"
+          style={{ bottom: FILMSTRIP_PHOTO_SIZE + FILMSTRIP_PHOTO_GAP * 2 }}
+          className="absolute left-1/2 mb-2 flex h-12 max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-4 rounded-xl border border-white/[0.12] bg-[#1C1C1E]/55 px-3 shadow-xl backdrop-blur-2xl backdrop-saturate-180"
         >
           <div className="flex shrink-0 items-center gap-4 text-xs font-medium text-white/60 tabular-nums">
             <span
