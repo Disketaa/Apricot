@@ -1,7 +1,7 @@
 import { MAX_MEITU_WORKERS } from "@shared/lib/tauri";
 import { STUDIO_ACCENTS } from "@shared/tokens/studioAccent";
 import { StudioButton, StudioKnob } from "@shared/ui";
-import { Bird, Cat, Dog, Fish, type LucideIcon,Rabbit, Rat, Squirrel, Turtle } from "lucide-react";
+import { Bird, Cat, Dog, Fish, type LucideIcon, Rabbit, Rat, Squirrel, Turtle } from "lucide-react";
 import { useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";

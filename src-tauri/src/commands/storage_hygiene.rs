@@ -227,7 +227,9 @@ pub fn record_export_journal(
     project_root: &Path,
     entry: &ExportJournalEntry,
 ) -> Result<PathBuf, String> {
-    let _guard = JOURNAL_IO_LOCK.lock().map_err(|_| "journal lock poisoned")?;
+    let _guard = JOURNAL_IO_LOCK
+        .lock()
+        .map_err(|_| "journal lock poisoned")?;
     let directory = journal_dir(project_root);
     std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
     let path = journal_entry_path(project_root, entry);
@@ -302,7 +304,9 @@ pub fn mark_export_journal_host_verified(
     host_path: Option<&str>,
     host_verified: bool,
 ) -> Result<bool, String> {
-    let _guard = JOURNAL_IO_LOCK.lock().map_err(|_| "journal lock poisoned")?;
+    let _guard = JOURNAL_IO_LOCK
+        .lock()
+        .map_err(|_| "journal lock poisoned")?;
     let mut updated = false;
     let (entries, failures) = load_export_journal(project_root);
     for failure in &failures {
@@ -342,7 +346,9 @@ pub fn reconcile_export_journal_host_path(
     source_path: &str,
     persisted_path: &str,
 ) -> Result<bool, String> {
-    let _guard = JOURNAL_IO_LOCK.lock().map_err(|_| "journal lock poisoned")?;
+    let _guard = JOURNAL_IO_LOCK
+        .lock()
+        .map_err(|_| "journal lock poisoned")?;
     let token = export_journal_token_from_staged_path(source_path);
     let mut updated = false;
     let (entries, failures) = load_export_journal(project_root);
@@ -356,8 +362,7 @@ pub fn reconcile_export_journal_host_path(
     for (path, mut entry) in entries {
         let token_match = token.as_deref() == Some(entry.token.as_str());
         let legacy_match = entry.host_path.as_deref() == Some(source_path);
-        if !(token_match || legacy_match)
-            || !verify_host_copy(persisted_path, entry.expected_size)
+        if !(token_match || legacy_match) || !verify_host_copy(persisted_path, entry.expected_size)
         {
             continue;
         }
@@ -381,7 +386,9 @@ pub fn mark_export_journal_cleanup_deferred(
     android_user: u32,
     remote_path: &str,
 ) -> Result<bool, String> {
-    let _guard = JOURNAL_IO_LOCK.lock().map_err(|_| "journal lock poisoned")?;
+    let _guard = JOURNAL_IO_LOCK
+        .lock()
+        .map_err(|_| "journal lock poisoned")?;
     let mut updated = false;
     let (entries, failures) = load_export_journal(project_root);
     for failure in &failures {
@@ -416,7 +423,9 @@ pub fn remove_export_journal_entry(
     android_user: u32,
     remote_path: &str,
 ) -> Result<bool, String> {
-    let _guard = JOURNAL_IO_LOCK.lock().map_err(|_| "journal lock poisoned")?;
+    let _guard = JOURNAL_IO_LOCK
+        .lock()
+        .map_err(|_| "journal lock poisoned")?;
     let mut removed = false;
     let (entries, failures) = load_export_journal(project_root);
     for failure in &failures {
@@ -928,18 +937,22 @@ Row: 1 _id=1000009000, _data=/storage/emulated/10/DCIM/Camera/dup.jpg
     #[test]
     fn staged_path_token_extraction() {
         assert_eq!(
-            export_journal_token_from_staged_path(
-                "C:\\proj\\.meitu-temp\\scenario_123-1-99-7.jpg"
-            )
-            .as_deref(),
+            export_journal_token_from_staged_path("C:\\proj\\.meitu-temp\\scenario_123-1-99-7.jpg")
+                .as_deref(),
             Some("123-1-99-7")
         );
         assert_eq!(
             export_journal_token_from_staged_path("/tmp/scenario_abc.png").as_deref(),
             Some("abc")
         );
-        assert_eq!(export_journal_token_from_staged_path("/tmp/photo.jpg"), None);
-        assert_eq!(export_journal_token_from_staged_path("/tmp/scenario_x"), None);
+        assert_eq!(
+            export_journal_token_from_staged_path("/tmp/photo.jpg"),
+            None
+        );
+        assert_eq!(
+            export_journal_token_from_staged_path("/tmp/scenario_x"),
+            None
+        );
         assert_eq!(
             export_journal_token_from_staged_path("/tmp/scenario_.jpg"),
             None
@@ -990,16 +1003,17 @@ Row: 1 _id=1000009000, _data=/storage/emulated/10/DCIM/Camera/dup.jpg
         );
         let (entries, _) = load_export_journal(&root);
         assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].1.host_path.as_deref(), Some(persisted_str.as_str()));
+        assert_eq!(
+            entries[0].1.host_path.as_deref(),
+            Some(persisted_str.as_str())
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]
     fn unmatched_or_wrong_size_reconciliation_preserves_entries() {
-        let root = std::env::temp_dir().join(format!(
-            "apricot-reconcile-preserve-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("apricot-reconcile-preserve-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("mkdir");
         let token = "42-0-7-2".to_owned();
@@ -1046,10 +1060,8 @@ Row: 1 _id=1000009000, _data=/storage/emulated/10/DCIM/Camera/dup.jpg
 
     #[test]
     fn concurrent_worker_exports_reconcile_in_isolation() {
-        let root = std::env::temp_dir().join(format!(
-            "apricot-reconcile-workers-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("apricot-reconcile-workers-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("mkdir");
         let mut entries = Vec::new();
@@ -1103,10 +1115,8 @@ Row: 1 _id=1000009000, _data=/storage/emulated/10/DCIM/Camera/dup.jpg
     #[test]
     #[allow(clippy::permissions_set_readonly_false)]
     fn failed_journal_persistence_preserves_recovery_data() {
-        let root = std::env::temp_dir().join(format!(
-            "apricot-reconcile-readonly-{}",
-            std::process::id()
-        ));
+        let root =
+            std::env::temp_dir().join(format!("apricot-reconcile-readonly-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(&root).expect("mkdir");
         let token = "9-0-3-1".to_owned();

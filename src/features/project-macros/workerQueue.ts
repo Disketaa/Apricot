@@ -2,7 +2,9 @@
 export function preparedProjectWorkers(requested: number[], messages: string[]) {
   const ready = new Set<number>();
   for (const message of messages) {
-    const match = /^worker_id=(\d+) user_id=\d+ display_id=\d+ created=(?:true|false)$/.exec(message);
+    const match = /^worker_id=(\d+) user_id=\d+ display_id=\d+ created=(?:true|false)$/.exec(
+      message
+    );
     if (match) ready.add(Number(match[1]));
   }
   return requested.filter((worker) => ready.has(worker));
