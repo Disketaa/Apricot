@@ -1,5 +1,7 @@
-import { MAX_MEITU_WORKERS, setMeituVisualTrace } from "@shared/lib/tauri";
-import { StudioButton, StudioSlider, StudioToggle } from "@shared/ui";
+import { MAX_MEITU_WORKERS } from "@shared/lib/tauri";
+import { STUDIO_ACCENTS } from "@shared/tokens/studioAccent";
+import { StudioButton, StudioKnob } from "@shared/ui";
+import { Bird, Cat, Dog, Fish, type LucideIcon,Rabbit, Rat, Squirrel, Turtle } from "lucide-react";
 import { useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
@@ -11,6 +13,17 @@ import {
 } from "./projectMacroModel";
 import { runProjectScenarios } from "./runProjectScenarios";
 
+export const WORKER_ANIMALS: { icon: LucideIcon; color: string }[] = [
+  { icon: Rabbit, color: STUDIO_ACCENTS.apricot },
+  { icon: Cat, color: STUDIO_ACCENTS.rose },
+  { icon: Dog, color: STUDIO_ACCENTS.sky },
+  { icon: Bird, color: STUDIO_ACCENTS.mint },
+  { icon: Fish, color: STUDIO_ACCENTS.apricot },
+  { icon: Turtle, color: STUDIO_ACCENTS.rose },
+  { icon: Squirrel, color: STUDIO_ACCENTS.sky },
+  { icon: Rat, color: STUDIO_ACCENTS.mint },
+];
+
 export function ProjectApplyAction() {
   const batchAbort = useRef<AbortController | null>(null);
   const [cancelling, setCancelling] = useState(false);
@@ -20,7 +33,10 @@ export function ProjectApplyAction() {
     const stored = Number(localStorage.getItem("apricot.projectMacroWorkers"));
     return Number.isInteger(stored) && stored >= 1 && stored <= MAX_MEITU_WORKERS ? stored : 1;
   });
-  const [visualTrace, setVisualTrace] = useState(false);
+  const [popupVisible, setPopupVisible] = useState(false);
+  const popupTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const AnimalIcon = WORKER_ANIMALS[workerCount - 1]?.icon ?? Rat;
+  const animalColor = WORKER_ANIMALS[workerCount - 1]?.color ?? STUDIO_ACCENTS.neutral;
   const activePhotoId = useEditorStore((state) => state.activePhotoId);
   const photos = useEditorStore((state) => state.photos);
   const selectedIds = useEditorStore((state) => state.selectedPhotoIds);
@@ -42,22 +58,37 @@ export function ProjectApplyAction() {
 
   return (
     <div className="flex min-w-0 items-center gap-3">
-      <div className="w-44 shrink-0">
-        <StudioSlider
+      <div className="relative shrink-0">
+        {popupVisible && (
+          <span
+            role="status"
+            className="pointer-events-none absolute -top-9 left-1/2 z-50 flex -translate-x-1/2 items-center gap-1 rounded-lg border border-white/[0.12] bg-[#1C1C1E]/90 px-2 py-1 text-xs text-white/80 shadow-lg backdrop-blur-xl tabular-nums"
+          >
+            <AnimalIcon size={14} strokeWidth={1.5} color={animalColor} aria-hidden="true" />
+            {workerCount}
+          </span>
+        )}
+        <StudioKnob
           label="Параллельная обработка"
           value={workerCount}
           min={1}
           max={MAX_MEITU_WORKERS}
-          defaultValue={1}
+          step={1}
+          accent="apricot"
           disabled={isProcessing || batchAbort.current !== null}
+          inline={{
+            icon: <AnimalIcon size={16} strokeWidth={1.5} color={animalColor} aria-hidden="true" />,
+            text: String(workerCount),
+            title: null,
+          }}
           onChange={(value) => {
             setWorkerCount(value);
             localStorage.setItem("apricot.projectMacroWorkers", String(value));
+            setPopupVisible(true);
+            if (popupTimer.current !== null) clearTimeout(popupTimer.current);
+            popupTimer.current = setTimeout(() => setPopupVisible(false), 900);
           }}
         />
-      </div>
-      <div className="w-40 shrink-0">
-        <StudioToggle label="Visual trace" checked={visualTrace} onChange={setVisualTrace} />
       </div>
       {isProcessing && batchAbort.current && (
         <span role="status" className="shrink-0 text-xs tabular-nums">
@@ -103,7 +134,6 @@ export function ProjectApplyAction() {
             batchAbort.current = controller;
             setResultMessage("");
             try {
-              await setMeituVisualTrace(visualTrace);
               const result = await runProjectScenarios(
                 activePhotoId,
                 workerCount,

@@ -10,7 +10,7 @@ interface Props {
   max?: number;
   step?: number;
   disabled?: boolean;
-  inline?: { icon: React.ReactNode; text: string };
+  inline?: { icon: React.ReactNode; text: string; title?: string | null };
 }
 
 // Vertical pixels per one step of the knob.
@@ -129,7 +129,7 @@ export const StudioKnob: React.FC<Props> = ({
     return (
       <span
         {...slider}
-        title={label}
+        title={inline.title === undefined ? label : (inline.title ?? undefined)}
         className="flex h-6 touch-none items-center gap-1 whitespace-nowrap text-xs tabular-nums cursor-ns-resize aria-disabled:cursor-default aria-disabled:opacity-40 motion-safe:transition-opacity duration-[180ms]"
       >
         {inline.icon}

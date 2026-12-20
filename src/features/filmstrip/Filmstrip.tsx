@@ -28,7 +28,7 @@ function WorkerAnimalBadge({ worker }: { worker: number }) {
   const Icon = animal.icon;
   return (
     <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
-      <span className="worker-animal-badge flex h-8 w-8 items-center justify-center rounded-full border border-white/[0.12] bg-[#1C1C1E]/80 shadow-lg backdrop-blur-md">
+      <span className="worker-animal-badge flex h-9 w-9 items-center justify-center rounded-2xl border border-white/[0.16] bg-[#1C1C1E]/45 shadow-[0_4px_12px_rgba(0,0,0,0.18),inset_0_1px_0_rgba(255,255,255,0.1)] backdrop-blur-xl backdrop-saturate-150">
         <Icon size={18} strokeWidth={1.5} color={animal.color} aria-hidden="true" />
       </span>
     </div>
