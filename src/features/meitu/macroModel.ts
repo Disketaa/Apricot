@@ -151,6 +151,8 @@ export const saveMacros = (macros: NamedMacro[]): void => {
 export const defaultWait = (ms = 0): ActionWait => ({
   mode: ms > 0 ? "fixed" : "immediate",
   fixedMs: ms,
+  retryCount: 0,
+  retryIntervalMs: 2000,
   stabilityMs: 1500,
   timeoutMs: 5000,
 });
@@ -159,6 +161,11 @@ export const minTimeout = (wait: ActionWait) =>
 export function limitWait(wait: ActionWait): ActionWait {
   const bounded = {
     ...wait,
+    retryCount: Math.max(0, Math.min(10, Math.round(wait.retryCount ?? 0))),
+    retryIntervalMs: Math.max(
+      500,
+      Math.min(5000, Math.round((wait.retryIntervalMs ?? 2000) / 500) * 500)
+    ),
     stabilityMs: Math.max(300, Math.min(3000, Math.round(wait.stabilityMs))),
     fixedMs: Math.max(0, Math.min(30000, Math.round(wait.fixedMs))),
   };

@@ -9,6 +9,8 @@ interface Props {
   min?: number;
   max?: number;
   step?: number;
+  disabled?: boolean;
+  inline?: { icon: React.ReactNode; text: string };
 }
 
 // Vertical pixels per one step of the knob.
@@ -42,8 +44,10 @@ export const StudioKnob: React.FC<Props> = ({
   min = 0,
   max = 30000,
   step = 250,
+  disabled = false,
+  inline,
 }) => {
-  const svgRef = useRef<SVGSVGElement>(null);
+  const controlRef = useRef<SVGSVGElement | HTMLSpanElement>(null);
   const dragRef = useRef<{ y: number; value: number } | null>(null);
   const changeTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const [changing, setChanging] = useState(false);
@@ -57,7 +61,7 @@ export const StudioKnob: React.FC<Props> = ({
   );
 
   const applyChange = (next: number) => {
-    if (next === value) return;
+    if (disabled || next === value) return;
     setChanging(true);
     if (changeTimer.current !== null) clearTimeout(changeTimer.current);
     changeTimer.current = setTimeout(() => {
@@ -69,58 +73,77 @@ export const StudioKnob: React.FC<Props> = ({
 
   // Native non-passive listener: preventDefault works, hover over the knob only.
   useEffect(() => {
-    const element = svgRef.current;
-    if (!element) return;
-    const handleWheel = (event: WheelEvent) => {
+    const element = controlRef.current;
+    if (disabled || !element) return;
+    const handleWheel = (event: Event) => {
+      if (!(event instanceof WheelEvent)) return;
       event.preventDefault();
       const direction = event.deltaY < 0 ? 1 : -1;
       applyChange(clamp(value + direction * step, min, max));
     };
     element.addEventListener("wheel", handleWheel, { passive: false });
     return () => element.removeEventListener("wheel", handleWheel);
-  }, [value, step, min, max, onChange]);
+  }, [value, step, min, max, onChange, disabled, inline]);
 
   const endDrag = () => {
     dragRef.current = null;
   };
 
+  const slider = {
+    ref: (node: SVGSVGElement | HTMLSpanElement | null) => {
+      controlRef.current = node;
+    },
+    role: "slider",
+    tabIndex: disabled ? -1 : 0,
+    "aria-disabled": disabled,
+    "aria-label": label,
+    "aria-valuemin": min,
+    "aria-valuemax": max,
+    "aria-valuenow": value,
+    "aria-valuetext": inline?.text ?? `${secondsText(value)} с`,
+    onPointerDown: (event: React.PointerEvent) => {
+      if (disabled || event.button !== 0) return;
+      event.currentTarget.setPointerCapture(event.pointerId);
+      dragRef.current = { y: event.clientY, value };
+    },
+    onPointerMove: (event: React.PointerEvent) => {
+      const drag = dragRef.current;
+      if (!drag) return;
+      const steps = Math.round((drag.y - event.clientY) / PIXELS_PER_STEP);
+      applyChange(clamp(drag.value + steps * step, min, max));
+    },
+    onPointerUp: endDrag,
+    onPointerCancel: endDrag,
+    onKeyDown: (event: React.KeyboardEvent) => {
+      if (event.key === "ArrowUp" || event.key === "ArrowRight") {
+        event.preventDefault();
+        applyChange(clamp(value + step, min, max));
+      }
+      if (event.key === "ArrowDown" || event.key === "ArrowLeft") {
+        event.preventDefault();
+        applyChange(clamp(value - step, min, max));
+      }
+    },
+  };
+  if (inline) {
+    return (
+      <span
+        {...slider}
+        title={label}
+        className="flex h-6 touch-none items-center gap-1 whitespace-nowrap text-xs tabular-nums cursor-ns-resize aria-disabled:cursor-default aria-disabled:opacity-40 motion-safe:transition-opacity duration-[180ms]"
+      >
+        {inline.icon}
+        {inline.text}
+      </span>
+    );
+  }
   return (
     <svg
-      ref={svgRef}
+      {...slider}
       width="48"
       height="48"
       viewBox="0 0 48 48"
-      role="slider"
-      tabIndex={0}
-      aria-label={label}
-      aria-valuemin={min}
-      aria-valuemax={max}
-      aria-valuenow={value}
-      aria-valuetext={`${secondsText(value)} с`}
       className="cursor-ns-resize touch-none outline-none"
-      onPointerDown={(event) => {
-        if (event.button !== 0) return;
-        event.currentTarget.setPointerCapture(event.pointerId);
-        dragRef.current = { y: event.clientY, value };
-      }}
-      onPointerMove={(event) => {
-        const drag = dragRef.current;
-        if (!drag) return;
-        const steps = Math.round((drag.y - event.clientY) / PIXELS_PER_STEP);
-        applyChange(clamp(drag.value + steps * step, min, max));
-      }}
-      onPointerUp={endDrag}
-      onPointerCancel={endDrag}
-      onKeyDown={(event) => {
-        if (event.key === "ArrowUp" || event.key === "ArrowRight") {
-          event.preventDefault();
-          applyChange(clamp(value + step, min, max));
-        }
-        if (event.key === "ArrowDown" || event.key === "ArrowLeft") {
-          event.preventDefault();
-          applyChange(clamp(value - step, min, max));
-        }
-      }}
     >
       <circle
         cx="24"

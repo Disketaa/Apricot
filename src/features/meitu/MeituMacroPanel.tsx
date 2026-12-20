@@ -15,6 +15,7 @@ import {
   stopMeitu,
   tapMeituPreview,
 } from "@shared/lib/tauri";
+import { DESIGN_TOKENS } from "@shared/tokens/designTokens";
 import { studioAccentStyle } from "@shared/tokens/studioAccent";
 import {
   StudioButton,
@@ -59,7 +60,15 @@ import {
 } from "./macroTimeline";
 import { MacroTimeline } from "./MacroTimelineView";
 import { useMeituLiveCapture } from "./useMeituLiveCapture";
-import { Area, seconds, WaitInfo, WaitKnob, waitLabel, WaitTransition } from "./WaitEditor";
+import {
+  Area,
+  RetryControls,
+  seconds,
+  WaitInfo,
+  WaitKnob,
+  waitLabel,
+  WaitTransition,
+} from "./WaitEditor";
 
 // Fixed Meitu editor geometry required before a click can be recorded.
 const MEITU_EDITOR_WIDTH = 374;
@@ -291,7 +300,10 @@ export const MeituMacroPanel: React.FC = () => {
   const activeWait = macro.steps.find((s) => s.id === replayStepId)?.wait;
   const status =
     phase && activeWait
-      ? (phase.stableMs === null
+      ? (phase.retryCount && phase.stableMs === null
+          ? `Повтор ${phase.retryCount}/${activeWait.retryCount} · `
+          : "") +
+        (phase.stableMs === null
           ? activeWait.mode === "change"
             ? "Ожидание изменения…"
             : "Ожидание результата…"
@@ -1098,27 +1110,34 @@ export const MeituMacroPanel: React.FC = () => {
                                 trailing={
                                   <>
                                     <div
-                                      key={step.wait?.mode}
-                                      className="wait-enter mr-1 flex shrink-0 items-center"
+                                      className="mr-1 flex shrink-0 flex-col items-center rounded-md [&_button]:w-full [&_button]:justify-center [&_button:not(:hover)]:bg-transparent"
+                                      style={{ backgroundColor: DESIGN_TOKENS.colors.divider }}
                                     >
-                                      <StudioButton
-                                        label={waitLabel(step.wait)}
-                                        description="Переключить ожидание после действия"
-                                        variant="text"
+                                      <div key={step.wait?.mode} className="wait-enter w-full">
+                                        <StudioButton
+                                          label={waitLabel(step.wait)}
+                                          description="Переключить ожидание после действия"
+                                          variant="text"
+                                          disabled={busy || replaying}
+                                          onClick={() => {
+                                            const wait = nextWait(
+                                              step.wait ?? defaultWait(),
+                                              macro.width / macro.height
+                                            );
+                                            changeWait(step.id, wait);
+                                            setFocusedStepId(step.id);
+                                            choose(
+                                              wait.mode === "change" || wait.mode === "result"
+                                                ? step.id
+                                                : null
+                                            );
+                                          }}
+                                        />
+                                      </div>
+                                      <RetryControls
+                                        wait={step.wait ?? defaultWait()}
                                         disabled={busy || replaying}
-                                        onClick={() => {
-                                          const wait = nextWait(
-                                            step.wait ?? defaultWait(),
-                                            macro.width / macro.height
-                                          );
-                                          changeWait(step.id, wait);
-                                          setFocusedStepId(step.id);
-                                          choose(
-                                            wait.mode === "change" || wait.mode === "result"
-                                              ? step.id
-                                              : null
-                                          );
-                                        }}
+                                        change={(w) => changeWait(step.id, w)}
                                       />
                                     </div>
                                     <WaitInfo wait={step.wait ?? defaultWait()} />

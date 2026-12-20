@@ -24,6 +24,10 @@ pub struct Wait {
     pub region: Option<Region>,
     pub stability_ms: u64,
     pub timeout_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_count: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub retry_interval_ms: Option<u64>,
 }
 
 pub type Sample = Vec<[u8; 3]>;
@@ -132,9 +136,9 @@ impl Detector {
 pub fn replay(
     wait: Option<Wait>,
     mut capture: impl FnMut(Region) -> Result<Option<Sample>, String>,
-    input: impl FnOnce() -> Result<u64, String>,
+    mut input: impl FnMut() -> Result<u64, String>,
     mut cancelled: impl FnMut() -> Result<bool, String>,
-    mut progress: impl FnMut(u64, Option<u64>),
+    mut progress: impl FnMut(u64, Option<u64>, u64, u64),
     mut clock: impl FnMut() -> u64,
     mut pause: impl FnMut(u64) -> Result<(), String>,
 ) -> Result<Option<(u64, u64)>, String> {
@@ -148,6 +152,15 @@ pub fn replay(
     }
     let input_ms = input()?;
     let start = clock();
+    let limit = w.retry_count.unwrap_or(0).min(10);
+    let interval = w
+        .retry_interval_ms
+        .unwrap_or(2000)
+        .clamp(500, 5000)
+        .next_multiple_of(500);
+    let mut next_retry = interval;
+    let mut retries = 0;
+    let mut retry_ms = 0;
     let mut last_update = None;
     loop {
         if cancelled()? {
@@ -159,20 +172,40 @@ pub fn replay(
         if cancelled()? {
             return Ok(None);
         }
+        // A missing frame cannot authorize input, even if the last frame was unchanged.
+        let fresh = matches!(sample, Ok(Some(_)));
         let result = sample.and_then(|s| state.observe(w, now, s));
         if !matches!(result, Ok(false)) {
             eprintln!(
-                "[macro.wait] mode={:?} first_ms={:?} resets={} elapsed_ms={now} result={result:?}",
+                "[macro.wait] mode={:?} first_ms={:?} resets={} retries={retries} retry_ms={retry_ms} elapsed_ms={now} result={result:?}",
                 w.mode, state.changed, state.resets
             );
             result?;
             return Ok(Some((input_ms, now)));
         }
+        if retries < limit
+            && now >= next_retry
+            && fresh
+            && !state.candidate
+            && state.changed.is_none()
+        {
+            if cancelled()? {
+                return Ok(None);
+            }
+            if clock() - start >= w.timeout_ms.clamp(1000, 15000) {
+                continue;
+            }
+            retries += 1;
+            let duration = input()?;
+            retry_ms += duration;
+            next_retry = clock() - start + interval;
+            eprintln!("[macro.wait] retry={retries}/{limit} at_ms={now} input_ms={duration}");
+        }
         let stable = state.stable(now);
-        let update = (now / 250, stable.is_some(), state.resets);
+        let update = (now / 250, stable.is_some(), state.resets, retries);
         if last_update != Some(update) {
             last_update = Some(update);
-            progress(now, stable);
+            progress(now, stable, retries, retry_ms);
         }
         pause(100u64.saturating_sub(clock() - tick))?;
     }
@@ -187,6 +220,143 @@ mod tests {
     fn image(v: u8) -> Sample {
         vec![[v; 3]; 1000]
     }
+    #[test]
+    fn retry_configuration_round_trip() {
+        let mut w = wait();
+        assert_eq!((w.retry_count, w.retry_interval_ms), (None, None));
+        w.retry_count = Some(2);
+        w.retry_interval_ms = Some(500);
+        let json = serde_json::to_value(w).unwrap();
+        assert_eq!(json["retryCount"], 2);
+        assert_eq!(json["retryIntervalMs"], 500);
+        let decoded: Wait = serde_json::from_value(json).unwrap();
+        assert_eq!(
+            (decoded.retry_count, decoded.retry_interval_ms),
+            (Some(2), Some(500))
+        );
+    }
+
+    #[test]
+    fn slow_retry_uses_the_original_deadline_and_transport_errors_stop_replay() {
+        use std::cell::Cell;
+        for fail in [false, true] {
+            let time = Cell::new(0);
+            let mut attempts = Vec::new();
+            let mut metrics = (0, 0);
+            let result = replay(
+                Some(Wait {
+                    mode: Mode::Change,
+                    retry_count: Some(10),
+                    timeout_ms: 3000,
+                    ..wait()
+                }),
+                |_| Ok(Some(image(0))),
+                || {
+                    attempts.push(time.get());
+                    if attempts.len() == 1 {
+                        return Ok(0);
+                    }
+                    if fail {
+                        return Err("transport".into());
+                    }
+                    time.set(time.get() + 400);
+                    Ok(400)
+                },
+                || Ok(false),
+                |_, _, count, duration| metrics = (count, duration),
+                || time.get(),
+                |ms| {
+                    time.set(time.get() + ms);
+                    Ok(())
+                },
+            );
+            assert_eq!(attempts, [0, 2000]);
+            if fail {
+                assert_eq!(result.unwrap_err(), "transport");
+                assert_eq!(time.get(), 2000);
+            } else {
+                assert_eq!(result.unwrap_err(), "область не изменилась");
+                assert_eq!(metrics, (1, 400));
+                assert_eq!(time.get(), 3000);
+            }
+        }
+    }
+
+    #[test]
+    fn adaptive_retry() {
+        use std::cell::Cell;
+        let legacy = serde_json::to_value(wait()).unwrap();
+        assert!(legacy.get("retryCount").is_none());
+        let run = |mode: Mode, limit: u64, change: u64, cancel: u64, failure: u64, stale: bool| {
+            let mut config = legacy.clone();
+            config["mode"] = serde_json::json!(mode);
+            config["retryCount"] = limit.into();
+            config["retryIntervalMs"] = 500.into();
+            config["timeoutMs"] = 3000.into();
+            let time = Cell::new(0);
+            let mut taps = Vec::new();
+            let result = replay(
+                Some(serde_json::from_value(config).unwrap()),
+                |_| {
+                    let t = time.get();
+                    if t == failure {
+                        return Err("capture".into());
+                    }
+                    if stale && t >= 500 {
+                        return Ok(None);
+                    }
+                    // Motion after confirmation resets stability at 900 ms.
+                    Ok(Some(image(if t < change {
+                        0
+                    } else if t < 900 {
+                        100
+                    } else {
+                        200
+                    })))
+                },
+                || {
+                    taps.push(time.get());
+                    Ok(25)
+                },
+                || Ok(time.get() >= cancel),
+                |_, _, _, _| {},
+                || time.get(),
+                |ms| {
+                    time.set(time.get() + ms);
+                    Ok(())
+                },
+            );
+            (taps, time.get(), result)
+        };
+        let never = u64::MAX;
+        let play = |limit, change| run(Mode::Change, limit, change, never, never, false);
+        assert_eq!(play(0, 1200).0, [0]);
+        assert_eq!(
+            play(2, 1700),
+            (vec![0, 500, 1000], 1800, Ok(Some((25, 1800))))
+        );
+        assert_eq!(play(2, 700).0, [0, 500]);
+        assert_eq!(play(2, 300).0, [0]);
+        assert_eq!(play(2, 500).0, [0]);
+        assert_eq!(
+            run(Mode::Result, 5, 600, never, never, false),
+            (vec![0, 500], 2400, Ok(Some((25, 2400))))
+        );
+        let (taps, elapsed, result) = play(10, never);
+        assert_eq!(taps, [0, 500, 1000, 1500, 2000, 2500]);
+        assert_eq!(elapsed, 3000);
+        assert!(result.is_err());
+        assert_eq!(
+            run(Mode::Change, 2, never, 500, never, false),
+            (vec![0], 500, Ok(None))
+        );
+        assert_eq!(
+            run(Mode::Change, 2, never, never, 500, false),
+            (vec![0], 500, Err("capture".into()))
+        );
+        assert_eq!(run(Mode::Change, 2, never, never, never, true).0, [0]);
+    }
+
     #[test]
     fn replay_pipeline() {
         use std::cell::Cell;
@@ -215,7 +385,7 @@ mod tests {
                     Ok(25)
                 },
                 || Ok(time.get() >= cancel_at),
-                |_, _| {},
+                |_, _, _, _| {},
                 || time.get(),
                 |ms| {
                     time.set(time.get() + ms);

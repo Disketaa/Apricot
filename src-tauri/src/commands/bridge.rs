@@ -4768,6 +4768,8 @@ pub struct ReplayStepProgress {
     delay_ms: Option<u64>,
     frame_wait_ms: Option<u64>,
     stable_ms: Option<u64>,
+    retry_count: u64,
+    retry_ms: u64,
 }
 
 #[derive(Default)]
@@ -4952,7 +4954,7 @@ pub async fn replay_meitu_macro(
                     run_id: run_id.clone(),
                     input_ms: None,
                     delay_ms: None,
-                    frame_wait_ms: None, stable_ms: None,
+                    frame_wait_ms: None, stable_ms: None, retry_count: 0, retry_ms: 0,
                 });
             }
             let delay = Duration::from_millis(step.delay_ms);
@@ -5011,6 +5013,7 @@ pub async fn replay_meitu_macro(
             let mut sequence = 0;
             let clock = Instant::now();
             if replay.cancelled() { return Ok(()) }
+            let (mut retry_count, mut retry_ms) = (0, 0);
             let result = run_step(
                 adaptive,
                 |region| meitu_live_capture::observe_region(frame, region, &mut sequence),
@@ -5069,11 +5072,13 @@ pub async fn replay_meitu_macro(
                     if project_worker.is_some() { check_project_runtime()?; }
                     Ok(replay.cancelled())
                 },
-                |elapsed, stable_ms| {
+                |elapsed, stable_ms, retries, duration| {
+                    retry_count = retries;
+                    retry_ms = duration;
                     if project_progress.is_none() {
                         let _ = step_progress.send(ReplayStepProgress {
                             index, completed: false, project_worker, run_id: run_id.clone(),
-                            input_ms: None, delay_ms: None, frame_wait_ms: Some(elapsed), stable_ms,
+                            input_ms: None, delay_ms: None, frame_wait_ms: Some(elapsed), stable_ms, retry_count, retry_ms,
                         });
                     }
                 },
@@ -5095,7 +5100,7 @@ pub async fn replay_meitu_macro(
                 std::thread::sleep(left.min(Duration::from_millis(100)));
             }
             let delay_ms = delay_ms as u64 + step.fixed_ms();
-            eprintln!("[macro.perf] worker={project_worker:?} step={} geometry_ms={geometry_ms} wake_ms=0 input_ms={input_ms} frame_wait_ms={adaptive_ms} delay_ms={delay_ms} total_ms={}", index+1, step_started.elapsed().as_millis());
+            eprintln!("[macro.perf] worker={project_worker:?} step={} geometry_ms={geometry_ms} wake_ms=0 input_ms={input_ms} frame_wait_ms={adaptive_ms} retries={retry_count} retry_ms={retry_ms} delay_ms={delay_ms} total_ms={}", index+1, step_started.elapsed().as_millis());
             if project_progress.is_none() {
                 let _ = step_progress.send(ReplayStepProgress {
                     index,
@@ -5104,7 +5109,7 @@ pub async fn replay_meitu_macro(
                     run_id: run_id.clone(),
                     input_ms: Some(input_ms),
                     delay_ms: Some(delay_ms),
-                    frame_wait_ms: Some(adaptive_ms), stable_ms: None,
+                    frame_wait_ms: Some(adaptive_ms), stable_ms: None, retry_count, retry_ms,
                 });
             }
             completed += step.planned_ms();

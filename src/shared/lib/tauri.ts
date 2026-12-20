@@ -169,6 +169,8 @@ export interface WaitRegion {
   height: number;
 }
 export interface ActionWait {
+  retryCount?: number;
+  retryIntervalMs?: number;
   mode: "immediate" | "fixed" | "change" | "result";
   fixedMs: number;
   stabilityMs: number;
@@ -206,6 +208,8 @@ export const sendMeituPreviewTouch = (
   y: number
 ) => invoke<number | null>("meitu_preview_touch", { id, action, x, y });
 export interface ReplayStepProgress {
+  retryCount: number;
+  retryMs: number;
   stableMs: number | null;
   index: number;
   completed: boolean;

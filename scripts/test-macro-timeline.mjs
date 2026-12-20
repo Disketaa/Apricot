@@ -74,6 +74,18 @@ assert.equal(plan(swapped).duration, 1750);
 assert.equal(enabledSteps(swapped)[1].delayMs, 0);
 
 assert.equal(migrated.steps[0].wait.timeoutMs, 5000);
+const oldWait = { mode: "change", timeoutMs: 5000, stabilityMs: 1500, fixedMs: 0 };
+assert.equal(limitWait(oldWait).retryCount, 0);
+assert.equal(limitWait(oldWait).retryIntervalMs, 2000);
+const retries = limitWait({ ...oldWait, retryCount: 12, retryIntervalMs: 720 });
+assert.equal(retries.retryCount, 10);
+assert.equal(retries.retryIntervalMs, 500);
+const configured = { ...swapped, steps: [{ ...swapped.steps[0], wait: retries }] };
+assert.deepEqual(enabledSteps(JSON.parse(JSON.stringify(configured)))[0].wait, retries);
+assert.equal(
+  plan(configured).duration,
+  plan({ ...configured, steps: [{ ...configured.steps[0], wait: oldWait }] }).duration
+);
 assert.equal(limitWait({ ...migrated.steps[0].wait, timeoutMs: 30000 }).timeoutMs, 15000);
 assert.equal(
   limitWait({ ...migrated.steps[0].wait, mode: "result", timeoutMs: 1000, stabilityMs: 3000 })

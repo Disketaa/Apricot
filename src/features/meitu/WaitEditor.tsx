@@ -4,6 +4,7 @@ import type { ActionWait, WaitRegion } from "@shared/lib/tauri";
 import { DESIGN_TOKENS } from "@shared/tokens/designTokens";
 import { STUDIO_ACCENTS } from "@shared/tokens/studioAccent";
 import { StudioInfoPopover, StudioKnob } from "@shared/ui";
+import { Repeat2, Timer } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { minTimeout } from "./macroModel";
@@ -48,6 +49,51 @@ export function WaitInfo({ wait }: { wait: ActionWait }) {
         </p>
       )}
     </StudioInfoPopover>
+  );
+}
+
+export function RetryControls({
+  wait,
+  change,
+  disabled,
+}: {
+  wait: ActionWait;
+  change: (w: ActionWait) => void;
+  disabled: boolean;
+}) {
+  const adaptive = wait.mode === "change" || wait.mode === "result";
+  const count = wait.retryCount ?? 0;
+  const interval = wait.retryIntervalMs ?? 2000;
+  return (
+    <div
+      inert={!adaptive}
+      className={`grid shrink-0 motion-safe:transition-[grid-template-rows,grid-template-columns,opacity] duration-[180ms] ease-out ${adaptive ? "grid-cols-[1fr] grid-rows-[1fr]" : "grid-cols-[0fr] grid-rows-[0fr] opacity-0"}`}
+      style={{ color: DESIGN_TOKENS.colors.textSecondary }}
+    >
+      <div className="min-h-0 min-w-0 overflow-hidden">
+        <div className="flex w-max items-center gap-2 px-2">
+          <StudioKnob
+            inline={{ icon: <Repeat2 size={16} strokeWidth={1.5} />, text: count + "×" }}
+            label="Сколько раз повторить действие, если область не меняется. 0 — без повторов"
+            value={count}
+            max={10}
+            step={1}
+            disabled={disabled}
+            onChange={(retryCount) => change({ ...wait, retryCount })}
+          />
+          <StudioKnob
+            inline={{ icon: <Timer size={16} strokeWidth={1.5} />, text: seconds(interval) }}
+            label="Сколько ждать изменения перед каждым повтором в пределах общего времени ожидания"
+            value={interval}
+            min={500}
+            max={5000}
+            step={500}
+            disabled={disabled || !count}
+            onChange={(retryIntervalMs) => change({ ...wait, retryIntervalMs })}
+          />
+        </div>
+      </div>
+    </div>
   );
 }
 
