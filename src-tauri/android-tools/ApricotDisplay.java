@@ -121,6 +121,11 @@ public final class ApricotDisplay {
     }
 
     private static void drainImages(Object reader, Method acquire) {
+        int consecutiveFailures = 0;
+        // Bounded recovery: after this many consecutive per-frame conversion
+        // failures, the ImageReader is treated as terminally unhealthy and the
+        // drain thread stops so consumers can recreate the display.
+        final int MAX_CONSECUTIVE_FAILURES = 10;
         while (running) {
             try {
                 Object image = acquire.invoke(reader);
@@ -142,23 +147,54 @@ public final class ApricotDisplay {
                     continue;
                 }
                 long start = System.nanoTime();
-
-                byte[] rgba;
+                byte[] rgba = null;
+                boolean conversionOk;
                 try {
                     rgba = toRgba(image);
+                    conversionOk = true;
+                    consecutiveFailures = 0;
+                } catch (Exception conversionError) {
+                    conversionOk = false;
+                    // Recoverable per-frame conversion failure (bad stride,
+                    // truncated buffer, unexpected geometry): log, close the
+                    // image, and continue. Never serve a stale frame as fresh:
+                    // latestFrame and publishedSequence are not updated on
+                    // failure, so consumers keep seeing the last good frame
+                    // with its old sequence.
+                    System.err.println("[display.error] " + diagnosticContext
+                            + " display_id=" + diagnosticDisplay + " stage=conversion sequence=" + sequence
+                            + " error=" + conversionError);
+                    consecutiveFailures++;
+                    if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+                        synchronized (ApricotDisplay.class) {
+                            drainError = "ImageReader conversion failed " + consecutiveFailures
+                                    + " times consecutively: " + conversionError;
+                            ApricotDisplay.class.notifyAll();
+                        }
+                    }
                 } finally {
-                    image.getClass().getMethod("close").invoke(image);
+                    try {
+                        image.getClass().getMethod("close").invoke(image);
+                    } catch (Exception ignored) {
+                    }
+                }
+                if (!conversionOk) {
+                    if (consecutiveFailures >= MAX_CONSECUTIVE_FAILURES) {
+                        return;
+                    }
+                    continue;
                 }
                 long conversionNanos = System.nanoTime() - start;
-
                 synchronized (ApricotDisplay.class) {
                     tracker.onPublished(sequence, conversionNanos);
                     latestFrame = rgba;
                     ApricotDisplay.class.notifyAll();
                 }
             } catch (Exception error) {
+                // Terminal failure: acquireLatestImage or the ImageReader
+                // itself is dead. Do not recover: consumers must see the
+                // error and recreate the display.
                 if (running) {
-
                     drainError = error.toString();
                     synchronized (ApricotDisplay.class) {
                         ApricotDisplay.class.notifyAll();

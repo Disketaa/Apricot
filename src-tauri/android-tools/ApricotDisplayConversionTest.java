@@ -200,6 +200,63 @@ public final class ApricotDisplayConversionTest {
         benchmark("current conversion", current);
 
         demandTrackerChecks();
+
+        // Regression: toRgba() must throw on unrecoverable per-frame geometry
+        // so the drain thread can distinguish recoverable conversion failures
+        // from terminal ImageReader failures.
+        conversionFailureChecks();
+    }
+
+    // Verifies that toRgba() rejects bad per-frame geometry with exceptions
+    // (recoverable by the drain loop) rather than silently producing bad output.
+    private static void conversionFailureChecks() throws Exception {
+        int rowBytes = WIDTH * 4;
+        Conversion convert = ApricotDisplay::toRgba;
+
+        // pixelStride < 4 must be rejected.
+        byte[] tiny = new byte[rowBytes * HEIGHT];
+        Arrays.fill(tiny, (byte) 1);
+        Object badStride = image(tiny, rowBytes, rowBytes, 2, 0);
+        try {
+            convert.convert(badStride);
+            throw new AssertionError("pixelStride=2 must throw IllegalStateException");
+        } catch (IllegalStateException expected) {
+            if (!expected.getMessage().contains("pixel stride")) {
+                throw new AssertionError("Wrong message: " + expected.getMessage());
+            }
+        }
+        System.out.println("ok toRgba rejects pixelStride < 4");
+
+        // Buffer underflow: announced length exceeds available bytes.
+        ByteBuffer smallBuffer = ByteBuffer.allocate(rowBytes * (HEIGHT - 1)); // missing last row
+        smallBuffer.put(sampleData(smallBuffer.capacity(), 99));
+        smallBuffer.position(0);
+        Object truncated = new FakeImage(WIDTH, HEIGHT, new FakePlane[] {
+                new FakePlane(smallBuffer, 4, rowBytes),
+        }, 0);
+        try {
+            convert.convert(truncated);
+            throw new AssertionError("Truncated buffer must throw");
+        } catch (Exception expected) {
+            // BufferUnderflowException or IndexOutOfBoundsException: either is
+            // a recoverable per-frame failure.
+        }
+        System.out.println("ok toRgba rejects truncated buffer");
+
+        // Valid geometry must succeed.
+        byte[] good = new byte[rowBytes * HEIGHT];
+        Arrays.fill(good, (byte) 7);
+        Object valid = image(good, rowBytes, rowBytes, 4, 0);
+        byte[] result = convert.convert(valid);
+        if (result.length != good.length) {
+            throw new AssertionError("Unexpected output size: " + result.length);
+        }
+        for (int i = 0; i < result.length; i++) {
+            if (result[i] != 7) {
+                throw new AssertionError("Wrong pixel at " + i);
+            }
+        }
+        System.out.println("ok toRgba converts valid geometry");
     }
 
     // Deterministic regression checks for the demand-driven conversion gate:
