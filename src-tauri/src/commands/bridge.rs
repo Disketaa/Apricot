@@ -691,6 +691,10 @@ pub async fn recover_meitu_project_open(project_worker: Option<usize>) -> Result
             .begin_cold_recovery()?;
         let started = Instant::now();
         force_stop_meitu().map_err(project_command_error)?;
+        // Cold recovery is the only path that clears session working data:
+        // Meitu is stopped first, and only the three validated temp dirs are
+        // touched. Warm editor transitions never use this cleanup.
+        clear_meitu_session_temp(&adb, worker::user()).map_err(project_command_error)?;
         let (display, _) = ensure_display(&adb).map_err(project_command_error)?;
         check_project_runtime()?;
         {
@@ -771,20 +775,37 @@ fn capture_export_failure(adb: &Path, directory: &Path, error: &str) -> Result<(
 // editor prevents the dialog (verified: stage2/REPORT_RESTORE.md, 10/10 runs).
 // App settings, resources, models and photos are not stored there.
 fn clear_meitu_session_temp(adb: &Path, android_user: u32) -> Result<(), String> {
+    // REPORT_RESTORE.md verified direct shell write access for user 0. Keep
+    // secondary profiles on their existing scoped root path, but never broaden
+    // this to app data, settings, models, or photos.
+    let (root, base) = if android_user == 0 {
+        (
+            "/sdcard".to_string(),
+            "/sdcard/Android/data/com.mt.mtxx.mtxx/files".to_string(),
+        )
+    } else {
+        (
+            format!("/data/media/{android_user}"),
+            format!("/data/media/{android_user}/Android/data/com.mt.mtxx.mtxx/files"),
+        )
+    };
     let script = format!(
-        r#"su -c '
-            base=/data/media/{android_user}/Android/data/com.mt.mtxx.mtxx/files
-            [ -d /data/media/{android_user} ] || exit 1
+        r#"base={base}
+            [ -d {root} ] || exit 1
             for name in pic_temp tool video_edit; do
                 dir="$base/$name"
                 [ ! -L "$dir" ] || exit 1
                 [ -d "$dir" ] || continue
                 find "$dir" -mindepth 1 -maxdepth 1 -exec rm -rf {{}} + || exit 1
             done
-        '"#
+        "#
     );
     let mut command = adb_cmd(adb);
-    command.args(["shell", &script]);
+    if android_user == 0 {
+        command.args(["shell", &script]);
+    } else {
+        command.args(["shell", &format!("su -c {}", worker::quote(&script))]);
+    }
     let result = run_command(&mut command, std::time::Duration::from_secs(5));
     if result.success {
         Ok(())
@@ -1241,11 +1262,20 @@ struct CalibrationWindowState {
     editor_window: Option<String>,
     editor_root_task: Option<u32>,
     blocking_dialog: Option<String>,
+    blocking_dialog_frame: Option<[i32; 4]>,
 }
 
 fn editor_activity_section(section: &str) -> bool {
     section.lines().next().is_some_and(|first| {
         first.contains("com.mt.mtxx.mtxx/") && first.contains("com.meitu.mtxx.img.IMGMainActivity")
+    })
+}
+
+fn meitu_home_activity_section(section: &str) -> bool {
+    section.lines().next().is_some_and(|first| {
+        first.contains("com.mt.mtxx.mtxx/")
+            && first.contains("MainActivity")
+            && !first.contains("com.meitu.mtxx.img.IMGMainActivity")
     })
 }
 
@@ -1288,7 +1318,10 @@ fn select_editor_window(dump: &str) -> Option<(usize, EditorWindowInfo)> {
     selected.map(|(index, info, _)| (index, info))
 }
 
-fn blocking_dialog(dump: &str, editor_index: Option<usize>) -> Option<String> {
+fn blocking_dialog_info(
+    dump: &str,
+    editor_index: Option<usize>,
+) -> Option<(String, Option<[i32; 4]>)> {
     dump.split("Window #")
         .enumerate()
         .skip(1)
@@ -1297,7 +1330,7 @@ fn blocking_dialog(dump: &str, editor_index: Option<usize>) -> Option<String> {
                 return None;
             }
             match classify_meitu_window(section) {
-                Some(MeituWindow::Dialog { title, .. }) => Some(title),
+                Some(MeituWindow::Dialog { title, frame }) => Some((title, frame)),
                 _ => None,
             }
         })
@@ -1341,7 +1374,7 @@ fn calibration_window_from_dump(
     let (editor_index, editor) = select_editor_window(&display_windows)
         .map(|(index, info)| (Some(index), Some(info)))
         .unwrap_or((None, None));
-    let dialog = blocking_dialog(&display_windows, editor_index);
+    let dialog = blocking_dialog_info(&display_windows, editor_index);
     let state = editor_state_from_window(editor.as_ref(), dialog.is_some(), project_scenario);
     CalibrationWindowState {
         state,
@@ -1349,7 +1382,8 @@ fn calibration_window_from_dump(
         editor_surface: editor.as_ref().is_some_and(|info| info.surface),
         editor_window: editor.as_ref().and_then(|info| info.window.clone()),
         editor_root_task: editor.as_ref().and_then(|info| info.root_task),
-        blocking_dialog: dialog,
+        blocking_dialog: dialog.as_ref().map(|(title, _)| title.clone()),
+        blocking_dialog_frame: dialog.and_then(|(_, frame)| frame),
     }
 }
 
@@ -1380,6 +1414,18 @@ fn inspect_calibration_window(
 // .alias.MainActivity`) has a visible window on this worker's display and
 // user. The editor window (`com.meitu.mtxx.img.IMGMainActivity`) is excluded
 // positively rather than accepting any non-editor Meitu window.
+fn meitu_home_window_visible_in_scoped_dump(dump: &str) -> bool {
+    let editor_index = select_editor_window(dump).map(|(index, _)| index);
+    let dialog_present = blocking_dialog_info(dump, editor_index).is_some();
+    !dialog_present
+        && editor_index.is_none()
+        && dump.split("Window #").skip(1).any(|section| {
+            meitu_home_activity_section(section)
+                && section.contains("mHasSurface=true")
+                && section.contains("mViewVisibility=0x0")
+        })
+}
+
 fn meitu_home_window_visible(adb: &Path, timeout: Duration) -> Result<bool, String> {
     let mut cmd = adb_cmd(adb);
     cmd.args(["shell", "dumpsys", "window", "windows"]);
@@ -1392,14 +1438,7 @@ fn meitu_home_window_visible(adb: &Path, timeout: Duration) -> Result<bool, Stri
         ));
     }
     let display_windows = windows_for_worker(&result.stdout, display_id()?, worker::user());
-    Ok(display_windows.split("Window #").skip(1).any(|section| {
-        section.lines().next().is_some_and(|first| {
-            first.contains("com.mt.mtxx.mtxx/")
-                && first.contains("MainActivity")
-                && !first.contains("com.meitu.mtxx.img.IMGMainActivity")
-        }) && section.contains("mHasSurface=true")
-            && section.contains("mViewVisibility=0x0")
-    }))
+    Ok(meitu_home_window_visible_in_scoped_dump(&display_windows))
 }
 
 // After a confirmed export Meitu may still show the previous editor. Navigate
@@ -1407,20 +1446,60 @@ fn meitu_home_window_visible(adb: &Path, timeout: Duration) -> Result<bool, Stri
 // profile, process, virtual display and ImageReader channel stay alive, and
 // only hand the worker back once the previous editor is closed and the home
 // screen is visible.
+#[derive(Debug, PartialEq, Eq)]
+enum HomeTransitionAction {
+    Back,
+    ConfirmDiscard((i32, i32)),
+    WaitForHome,
+    Complete,
+}
+
+fn home_transition_action(
+    state: &CalibrationWindowState,
+    discard_point: Option<(i32, i32)>,
+    discard_sent: bool,
+    home_visible: bool,
+    backs_sent: usize,
+) -> HomeTransitionAction {
+    if state.blocking_dialog.is_some() {
+        if !discard_sent && let Some(point) = discard_point {
+            return HomeTransitionAction::ConfirmDiscard(point);
+        }
+        // A home activity behind a modal dialog is not a completed transition.
+        return HomeTransitionAction::WaitForHome;
+    }
+    if state.editor_window.is_some() {
+        return if backs_sent < 2 {
+            HomeTransitionAction::Back
+        } else {
+            HomeTransitionAction::WaitForHome
+        };
+    }
+    if home_visible {
+        HomeTransitionAction::Complete
+    } else {
+        HomeTransitionAction::WaitForHome
+    }
+}
+
 fn transition_previous_editor_to_home(adb: &Path) -> Result<(), String> {
     {
         let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
+        if batch.export_blocked() {
+            return Err("Meitu: an unconfirmed export remains for recovery".into());
+        }
         if batch.phase == ProjectEditorPhase::Home {
             return Ok(());
         }
-        if batch.export_blocked() {
-            return Err("Meitu: an unconfirmed export remains for recovery".into());
+        if batch.confirmed_exports == 0 {
+            return Err("Meitu: export confirmation is required before leaving the editor".into());
         }
         batch.phase = ProjectEditorPhase::HomeTransition;
     }
     let started = Instant::now();
     let deadline = started + Duration::from_secs(15);
     let mut backs_sent = 0usize;
+    let mut discard_sent = false;
     let mut last_back: Option<Instant> = None;
     let mut last_note: Option<String> = None;
     // Same bounded polling cadence as the editor readiness loop.
@@ -1442,21 +1521,74 @@ fn transition_previous_editor_to_home(adb: &Path) -> Result<(), String> {
         let timeout = remaining.min(Duration::from_secs(COMMAND_TIMEOUT_SECS));
         let state =
             inspect_calibration_window(adb, timeout, true).map_err(project_command_error)?;
-        if let Some(dialog) = state.blocking_dialog.as_deref()
-            && state.editor_window.is_some()
-        {
+        if state.blocking_dialog.is_none() {
+            // A later, distinct confirmation may need its own single tap.
+            discard_sent = false;
+            last_note = None;
+        } else if let Some(dialog) = state.blocking_dialog.as_deref() {
             let note = format!("closing previous editor dialog: {dialog}");
             if last_note.as_deref() != Some(note.as_str()) {
                 diag(&format!("{} {note}", worker_context()));
                 last_note = Some(note);
             }
         }
-        if state.editor_window.is_some() {
-            // Rate-limit Back exactly like the in-editor dialog handling, and
-            // never exceed two presses so Meitu cannot be backed out of its
-            // home screen.
-            if backs_sent < 2
-                && last_back.is_none_or(|sent| sent.elapsed() >= Duration::from_secs(2))
+
+        let mut discard_point = None;
+        if state.blocking_dialog.is_some() {
+            match read_macro_editor_ui_result(adb, timeout) {
+                Ok(xml) => {
+                    discard_point = discard_editing_confirmation_point(
+                        &xml,
+                        state.blocking_dialog_frame.unwrap_or(ANDROID_SCREEN),
+                    );
+                }
+                Err(error) if android_runtime_lost(&error) => {
+                    return Err(project_command_error(error));
+                }
+                Err(error) => {
+                    diag(&format!(
+                        "{} previous editor dialog hierarchy unavailable: {error}",
+                        worker_context()
+                    ));
+                }
+            }
+        }
+
+        let home_visible = if state.editor_window.is_none() && state.blocking_dialog.is_none() {
+            let home_deadline = deadline.saturating_duration_since(Instant::now());
+            if home_deadline.is_zero() {
+                return Err(project_command_error(format!(
+                    "Meitu: the previous editor did not reach the home screen in {} ms",
+                    started.elapsed().as_millis()
+                )));
+            }
+            meitu_home_window_visible(
+                adb,
+                home_deadline.min(Duration::from_secs(COMMAND_TIMEOUT_SECS)),
+            )
+            .map_err(project_command_error)?
+        } else {
+            false
+        };
+
+        match home_transition_action(
+            &state,
+            discard_point,
+            discard_sent,
+            home_visible,
+            backs_sent,
+        ) {
+            HomeTransitionAction::Complete => {
+                project_batch().lock().map_err(|e| e.to_string())?.phase = ProjectEditorPhase::Home;
+                diag(&format!(
+                    "{} предыдущий редактор закрыт, домашний экран Meitu достигнут за {} мс",
+                    worker_context(),
+                    started.elapsed().as_millis()
+                ));
+                return Ok(());
+            }
+            HomeTransitionAction::Back
+                if last_back.is_none_or(|sent| sent.elapsed() >= Duration::from_secs(2)) =>
             {
                 diag(&format!(
                     "{} предыдущий редактор открыт, нажимаем Back ({}): {:?}",
@@ -1493,31 +1625,32 @@ fn transition_previous_editor_to_home(adb: &Path) -> Result<(), String> {
                 backs_sent += 1;
                 last_back = Some(Instant::now());
             }
-            continue;
+            HomeTransitionAction::ConfirmDiscard((x, y)) => {
+                let input_deadline = deadline.saturating_duration_since(Instant::now());
+                if input_deadline.is_zero() {
+                    return Err(project_command_error(format!(
+                        "Meitu: the previous editor did not reach the home screen in {} ms",
+                        started.elapsed().as_millis()
+                    )));
+                }
+                diag(&format!(
+                    "{} подтверждаем выход без сохранения предыдущего редактора: ({x}, {y})",
+                    worker_context()
+                ));
+                adb_tap_xy_with_timeout(
+                    adb,
+                    x,
+                    y,
+                    input_deadline.min(Duration::from_secs(COMMAND_TIMEOUT_SECS)),
+                )
+                .map_err(project_command_error)?;
+                // Do not repeatedly tap a dialog that remains visible. A later
+                // dialog gets one new confirmation after the editor state clears.
+                discard_sent = true;
+                last_back = Some(Instant::now());
+            }
+            HomeTransitionAction::Back | HomeTransitionAction::WaitForHome => {}
         }
-        let home_deadline = deadline.saturating_duration_since(Instant::now());
-        if home_deadline.is_zero() {
-            return Err(project_command_error(format!(
-                "Meitu: the previous editor did not reach the home screen in {} ms",
-                started.elapsed().as_millis()
-            )));
-        }
-        if meitu_home_window_visible(
-            adb,
-            home_deadline.min(Duration::from_secs(COMMAND_TIMEOUT_SECS)),
-        )
-        .map_err(project_command_error)?
-        {
-            project_batch().lock().map_err(|e| e.to_string())?.phase = ProjectEditorPhase::Home;
-            diag(&format!(
-                "{} предыдущий редактор закрыт, домашний экран Meitu достигнут за {} мс",
-                worker_context(),
-                started.elapsed().as_millis()
-            ));
-            return Ok(());
-        }
-        // The editor is gone but the home screen has not appeared yet; keep
-        // polling without sending more Back presses until the deadline.
     }
 }
 
@@ -1866,6 +1999,107 @@ fn meitu_control_point(xml: &str, labels: &[&str], frame: [i32; 4]) -> Option<(i
                 || attrs.contains(&format!("content-desc=\"{label}\""))
         })
     })
+}
+
+const DISCARD_EDITING_LABELS: &[&str] = &[
+    "Выйти",
+    "Выйти без сохранения",
+    "Не сохранять",
+    "Отменить правки",
+    "Удалить правки",
+    "Discard",
+    "Discard changes",
+    "Discard editing",
+    "Exit",
+    "Exit without saving",
+    "Don't save",
+    "Do not save",
+];
+
+// A restore dialog asks whether to continue editing; it is not an exit
+// confirmation. Require discard/exit evidence before considering its buttons.
+fn discard_editing_confirmation_point(xml: &str, frame: [i32; 4]) -> Option<(i32, i32)> {
+    let lower = xml.to_lowercase();
+    let explicit_exit = [
+        "discard",
+        "exit",
+        "выйти",
+        "выход",
+        "не сохранять",
+        "don't save",
+        "do not save",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker));
+    let unsaved = ["unsaved", "несохран", "не сохран"]
+        .iter()
+        .any(|marker| lower.contains(marker));
+    if !explicit_exit && !unsaved {
+        return None;
+    }
+
+    let mut labels = DISCARD_EDITING_LABELS.to_vec();
+    if explicit_exit {
+        labels.extend(["OK", "Да", "Yes"]);
+    }
+    if let Some(point) = meitu_control_point(xml, &labels, frame) {
+        return Some(point);
+    }
+    if !explicit_exit {
+        return None;
+    }
+
+    // Some Meitu builds expose only clickable containers, without localized
+    // button text. In that case use the rightmost of at least two controls in
+    // the dialog's lower area, but never choose a save/continue/cancel control.
+    let mut buttons = Vec::new();
+    for node in xml.split("<node ") {
+        let attrs = node.split('>').next().unwrap_or_default();
+        if !attrs.contains("package=\"com.mt.mtxx.mtxx\"")
+            || !attrs.contains("enabled=\"true\"")
+            || !attrs.contains("clickable=\"true\"")
+        {
+            continue;
+        }
+        let Some([left, top, right, bottom]) = meitu_node_bounds(attrs) else {
+            continue;
+        };
+        if left < frame[0] || top < frame[1] || right > frame[2] || bottom > frame[3] {
+            continue;
+        }
+        let point = ((left + right) / 2, (top + bottom) / 2);
+        if point.1 < frame[1] + (frame[3] - frame[1]) * 2 / 3 {
+            continue;
+        }
+        let label = ["text", "content-desc"].iter().find_map(|attribute| {
+            let marker = format!("{attribute}=\"");
+            attrs
+                .split_once(&marker)
+                .and_then(|(_, tail)| tail.split('"').next())
+                .map(str::to_owned)
+        });
+        buttons.push((point.0, point, label));
+    }
+    if buttons.len() < 2 {
+        return None;
+    }
+    let (_, point, label) = buttons.into_iter().max_by_key(|(x, _, _)| *x)?;
+    if label.is_some_and(|label| {
+        let label = label.to_lowercase();
+        [
+            "отмена",
+            "cancel",
+            "продолжить",
+            "continue",
+            "сохранить",
+            "save",
+        ]
+        .iter()
+        .any(|marker| label.contains(marker))
+    }) {
+        return None;
+    }
+    Some(point)
 }
 
 fn meitu_node_point(
@@ -2336,6 +2570,11 @@ fn classify_meitu_window(section: &str) -> Option<MeituWindow> {
             .flatten()
             .map(|frame| MeituWindow::Editor { frame });
     }
+    // WSA may report the home activity as APPLICATION rather than
+    // BASE_APPLICATION. It is a valid destination, never a modal dialog.
+    if meitu_home_activity_section(section) {
+        return None;
+    }
     // A blocking dialog is a different, visible window with a surface.
     // Hidden/ghost windows and the main activity are not blocking dialogs.
     let is_base = section.contains("ty=BASE_APPLICATION");
@@ -2416,6 +2655,16 @@ pub(super) fn rel_pt(frame: [i32; 4], rx: f32, ry: f32) -> (i32, i32) {
 fn adb_tap_xy(adb: &Path, x: i32, y: i32) -> Result<(), String> {
     adb_pointer_gesture(adb, PointerGesture::Tap([x, y]))
 }
+
+fn adb_tap_xy_with_timeout(adb: &Path, x: i32, y: i32, timeout: Duration) -> Result<(), String> {
+    let display = display_id()?;
+    let args = PointerGesture::Tap([x, y])
+        .input_args()
+        .map_err(|error| format!("display={display}: {error}"))?;
+    let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    run_meitu_input(adb, display, &args, timeout)
+}
+
 fn adb_tap_rel(adb: &Path, frame: [i32; 4], rx: f32, ry: f32) -> Result<(i32, i32), String> {
     let (x, y) = rel_pt(frame, rx, ry);
     adb_tap_xy(adb, x, y)?;
@@ -4621,6 +4870,78 @@ mod meitu_window_tests {
         assert!(!macro_photo_patch_is_ready(&[]));
         assert!(!macro_photo_patch_is_ready(&[0; 100]));
         assert!(macro_photo_patch_is_ready(&[14, 86, 109, 200]));
+    }
+
+    #[test]
+    fn warm_editor_exit_confirms_discard_dialog_before_home() {
+        let editor = scoped_window(0, 10, 4, ACTIVITY, "BASE_APPLICATION", "0,0,374,805");
+        let dialog = scoped_window(
+            1,
+            10,
+            4,
+            "com.mt.mtxx.mtxx/com.meitu.mtxx.img.RestoreDialog",
+            "APPLICATION",
+            "100,100,300,300",
+        );
+        let home = scoped_window(
+            2,
+            10,
+            4,
+            "com.mt.mtxx.mtxx/.alias.MainActivity",
+            "APPLICATION",
+            "0,0,374,805",
+        );
+
+        let editor_state = calibration_window_from_dump(&editor, 4, 10, true);
+        assert_eq!(
+            home_transition_action(&editor_state, None, false, false, 0),
+            HomeTransitionAction::Back
+        );
+
+        let dialog_state =
+            calibration_window_from_dump(&format!("{editor}\n{dialog}"), 4, 10, true);
+        let xml = r#"<hierarchy>
+            <node package="com.mt.mtxx.mtxx" enabled="true" text="Unsaved changes. Discard editing?" bounds="[100,100][300,300]"/>
+            <node package="com.mt.mtxx.mtxx" enabled="true" clickable="true" text="Cancel" bounds="[110,240][190,280]"/>
+            <node package="com.mt.mtxx.mtxx" enabled="true" clickable="true" text="Discard" bounds="[210,240][290,280]"/>
+        </hierarchy>"#;
+        let point = discard_editing_confirmation_point(
+            xml,
+            dialog_state.blocking_dialog_frame.expect("dialog frame"),
+        )
+        .expect("discard confirmation");
+        assert_eq!(point, (250, 260));
+        // Even a visible home activity behind the modal is not sufficient.
+        assert_eq!(
+            home_transition_action(&dialog_state, Some(point), false, true, 1),
+            HomeTransitionAction::ConfirmDiscard(point)
+        );
+        assert_eq!(
+            home_transition_action(&dialog_state, Some(point), true, true, 1),
+            HomeTransitionAction::WaitForHome
+        );
+
+        assert!(meitu_home_window_visible_in_scoped_dump(&home));
+        assert!(!meitu_home_window_visible_in_scoped_dump(&format!(
+            "{editor}\n{dialog}\n{home}"
+        )));
+        let home_state = calibration_window_from_dump(&home, 4, 10, true);
+        assert!(home_state.blocking_dialog.is_none());
+        assert_eq!(
+            home_transition_action(&home_state, None, false, true, 1),
+            HomeTransitionAction::Complete
+        );
+    }
+
+    #[test]
+    fn restore_continue_dialog_is_not_an_exit_confirmation() {
+        let frame = [100, 100, 300, 300];
+        let xml = r#"<hierarchy>
+            <node package="com.mt.mtxx.mtxx" enabled="true" text="У вас есть несохраненные изображения. Вы хотите продолжить редактирование?" bounds="[100,100][300,300]"/>
+            <node package="com.mt.mtxx.mtxx" enabled="true" clickable="true" text="Отмена" bounds="[110,240][190,280]"/>
+            <node package="com.mt.mtxx.mtxx" enabled="true" clickable="true" text="Продолжить" bounds="[210,240][290,280]"/>
+        </hierarchy>"#;
+        assert_eq!(discard_editing_confirmation_point(xml, frame), None);
     }
 
     fn window(
