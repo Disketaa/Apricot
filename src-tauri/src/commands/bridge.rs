@@ -2723,6 +2723,20 @@ fn editor_state_after_hierarchy(
     }
 }
 
+fn editor_sample_allowed(
+    project: bool,
+    hierarchy_was_ready: bool,
+    last_ui_loading: bool,
+    hierarchy_error: Option<&str>,
+) -> Result<bool, String> {
+    // A static preview cannot override explicit evidence that the toolbar
+    // was still loading. Let the existing photo recovery reopen the editor.
+    if project && last_ui_loading && let Some(error) = hierarchy_error {
+        return Err(format!("Meitu: editor controls still loading before hierarchy failure: {error}"));
+    }
+    Ok(hierarchy_was_ready || hierarchy_error.is_some())
+}
+
 fn frame_is_newer(
     baseline: u64,
     intent_started: Instant,
@@ -4345,7 +4359,12 @@ pub async fn open_photo_in_meitu(
                                 preview_checkpoint = checkpoint;
                                 // A concurrent sample is usable only after an earlier
                                 // hierarchy confirmed the editor controls were ready.
-                                if !hierarchy_was_ready && hierarchy_error.is_none() {
+                                if !editor_sample_allowed(
+                                    project_scenario,
+                                    hierarchy_was_ready,
+                                    last_ui_loading,
+                                    hierarchy_error.as_deref(),
+                                )? {
                                     previous = None;
                                     continue;
                                 }
@@ -6193,6 +6212,19 @@ mod meitu_window_tests {
             || (),
         );
         assert_eq!(next, (3, Some((15, 12, "worker-3.jar".into()))));
+    }
+
+    #[test]
+    fn project_loading_then_hierarchy_failure_cannot_release_replay() {
+        let error = Some("hierarchy unavailable or timed out");
+        assert!(editor_sample_allowed(true, false, true, error).is_err());
+        // The Ready observation itself still precedes both stability samples.
+        assert!(!editor_sample_allowed(true, false, false, None).unwrap());
+        assert!(editor_sample_allowed(true, true, false, None).unwrap());
+        assert!(editor_sample_allowed(true, true, false, error).unwrap());
+        // Preserve the fallback when there was no explicit Loading observation.
+        assert!(editor_sample_allowed(true, false, false, error).unwrap());
+        assert!(editor_sample_allowed(false, false, true, error).unwrap());
     }
 
     #[test]
