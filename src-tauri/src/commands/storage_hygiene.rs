@@ -8,6 +8,11 @@
 
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
+use std::sync::Mutex;
+
+/// Serializes every journal load-modify-write cycle within this process so
+/// concurrent workers can never overwrite each other's entry updates.
+static JOURNAL_IO_LOCK: Mutex<()> = Mutex::new(());
 
 /// True when `file_name` was produced by Apricot input staging
 /// (`bridge.rs` push): current `apricot_{worker}_{nanos}.{ext}` or the
@@ -222,14 +227,36 @@ pub fn record_export_journal(
     project_root: &Path,
     entry: &ExportJournalEntry,
 ) -> Result<PathBuf, String> {
+    let _guard = JOURNAL_IO_LOCK.lock().map_err(|_| "journal lock poisoned")?;
     let directory = journal_dir(project_root);
     std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
     let path = journal_entry_path(project_root, entry);
+    write_journal_entry_atomic(&path, entry)?;
+    Ok(path)
+}
+
+/// Atomic journal entry write: temp file plus rename, so an interrupted write
+/// can never destroy the previous recoverable entry.
+fn write_journal_entry_atomic(path: &Path, entry: &ExportJournalEntry) -> Result<(), String> {
     let temporary = path.with_extension("json.tmp");
     let json = serde_json::to_string_pretty(entry).map_err(|error| error.to_string())?;
     std::fs::write(&temporary, json).map_err(|error| error.to_string())?;
-    std::fs::rename(&temporary, &path).map_err(|error| error.to_string())?;
-    Ok(path)
+    std::fs::rename(&temporary, path).map_err(|error| error.to_string())?;
+    Ok(())
+}
+
+/// Extract the export journal token from a staged scenario file path
+/// (`scenario_{token}.{ext}`, the pull destination recorded by bridge.rs).
+/// This token is the durable identity between the staged file and its
+/// journal entry, independent of Windows path spellings.
+pub fn export_journal_token_from_staged_path(staged_path: &str) -> Option<String> {
+    let file_name = staged_path.rsplit(['/', '\\']).next()?;
+    let (stem, extension) = file_name.rsplit_once('.')?;
+    if extension.is_empty() {
+        return None;
+    }
+    let token = stem.strip_prefix("scenario_")?;
+    (!token.is_empty()).then(|| token.to_owned())
 }
 
 /// Loaded journal entries plus per-file read/parse failures.
@@ -275,6 +302,7 @@ pub fn mark_export_journal_host_verified(
     host_path: Option<&str>,
     host_verified: bool,
 ) -> Result<bool, String> {
+    let _guard = JOURNAL_IO_LOCK.lock().map_err(|_| "journal lock poisoned")?;
     let mut updated = false;
     let (entries, failures) = load_export_journal(project_root);
     for failure in &failures {
@@ -295,22 +323,27 @@ pub fn mark_export_journal_host_verified(
             entry.host_path = host_path.map(str::to_owned);
         }
         entry.host_verified = host_verified;
-        let json = serde_json::to_string_pretty(&entry).map_err(|error| error.to_string())?;
-        std::fs::write(&path, json).map_err(|error| error.to_string())?;
+        write_journal_entry_atomic(&path, &entry)?;
         updated = true;
     }
     Ok(updated)
 }
 
 /// Reconcile a project save with the journal entry for its staged source.
-/// The source path ties the entry to this export; the persisted project file
-/// must still match the journaled size before it can be marked verified.
-/// Other entries and unverified mismatches are left untouched.
+///
+/// The durable identity is the journal token embedded in the staged file
+/// name (`scenario_{token}.{ext}`, recorded with `host_path: None` at pull
+/// time). A legacy match on a previously recorded `host_path` is still
+/// accepted. The persisted project file must match the journaled size before
+/// the entry is marked verified; mismatches and unknown tokens leave every
+/// entry untouched so staging stays recoverable.
 pub fn reconcile_export_journal_host_path(
     project_root: &Path,
     source_path: &str,
     persisted_path: &str,
 ) -> Result<bool, String> {
+    let _guard = JOURNAL_IO_LOCK.lock().map_err(|_| "journal lock poisoned")?;
+    let token = export_journal_token_from_staged_path(source_path);
     let mut updated = false;
     let (entries, failures) = load_export_journal(project_root);
     for failure in &failures {
@@ -321,15 +354,16 @@ pub fn reconcile_export_journal_host_path(
         );
     }
     for (path, mut entry) in entries {
-        if entry.host_path.as_deref() != Some(source_path)
+        let token_match = token.as_deref() == Some(entry.token.as_str());
+        let legacy_match = entry.host_path.as_deref() == Some(source_path);
+        if !(token_match || legacy_match)
             || !verify_host_copy(persisted_path, entry.expected_size)
         {
             continue;
         }
         entry.host_path = Some(persisted_path.to_owned());
         entry.host_verified = true;
-        let json = serde_json::to_string_pretty(&entry).map_err(|error| error.to_string())?;
-        std::fs::write(&path, json).map_err(|error| error.to_string())?;
+        write_journal_entry_atomic(&path, &entry)?;
         updated = true;
     }
     Ok(updated)
@@ -347,6 +381,7 @@ pub fn mark_export_journal_cleanup_deferred(
     android_user: u32,
     remote_path: &str,
 ) -> Result<bool, String> {
+    let _guard = JOURNAL_IO_LOCK.lock().map_err(|_| "journal lock poisoned")?;
     let mut updated = false;
     let (entries, failures) = load_export_journal(project_root);
     for failure in &failures {
@@ -365,8 +400,7 @@ pub fn mark_export_journal_cleanup_deferred(
         }
         entry.host_verified = true;
         entry.cleanup_deferred = true;
-        let json = serde_json::to_string_pretty(&entry).map_err(|error| error.to_string())?;
-        std::fs::write(&path, json).map_err(|error| error.to_string())?;
+        write_journal_entry_atomic(&path, &entry)?;
         updated = true;
     }
     Ok(updated)
@@ -382,6 +416,7 @@ pub fn remove_export_journal_entry(
     android_user: u32,
     remote_path: &str,
 ) -> Result<bool, String> {
+    let _guard = JOURNAL_IO_LOCK.lock().map_err(|_| "journal lock poisoned")?;
     let mut removed = false;
     let (entries, failures) = load_export_journal(project_root);
     for failure in &failures {
@@ -887,6 +922,234 @@ Row: 1 _id=1000009000, _data=/storage/emulated/10/DCIM/Camera/dup.jpg
             Some(other_source.as_str())
         );
         assert!(!untouched.1.host_verified);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn staged_path_token_extraction() {
+        assert_eq!(
+            export_journal_token_from_staged_path(
+                "C:\\proj\\.meitu-temp\\scenario_123-1-99-7.jpg"
+            )
+            .as_deref(),
+            Some("123-1-99-7")
+        );
+        assert_eq!(
+            export_journal_token_from_staged_path("/tmp/scenario_abc.png").as_deref(),
+            Some("abc")
+        );
+        assert_eq!(export_journal_token_from_staged_path("/tmp/photo.jpg"), None);
+        assert_eq!(export_journal_token_from_staged_path("/tmp/scenario_x"), None);
+        assert_eq!(
+            export_journal_token_from_staged_path("/tmp/scenario_.jpg"),
+            None
+        );
+    }
+
+    #[test]
+    fn pull_time_entry_reconciles_by_staged_token() {
+        let root =
+            std::env::temp_dir().join(format!("apricot-token-reconcile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let token = format!("{}-3-{}-1", std::process::id(), 12345);
+        let source = root.join(format!("scenario_{token}.jpg"));
+        let persisted = root.join("stored.jpg");
+        std::fs::write(&source, [3u8; 12]).expect("source");
+        std::fs::write(&persisted, [3u8; 12]).expect("persisted");
+        let source_str = source.to_string_lossy().into_owned();
+        let persisted_str = persisted.to_string_lossy().into_owned();
+        // bridge.rs records the entry at pull time with no host path yet.
+        record_export_journal(
+            &root,
+            &ExportJournalEntry {
+                worker: 3,
+                android_user: 0,
+                remote_path: "/storage/emulated/0/DCIM/Camera/MEITU_9.jpg".into(),
+                token: token.clone(),
+                expected_size: Some(12),
+                host_path: None,
+                host_verified: false,
+                cleanup_deferred: false,
+            },
+        )
+        .expect("record");
+        assert!(
+            reconcile_export_journal_host_path(&root, &source_str, &persisted_str)
+                .expect("reconcile")
+        );
+        let (entries, failures) = load_export_journal(&root);
+        assert!(failures.is_empty());
+        let entry = &entries[0].1;
+        assert_eq!(entry.host_path.as_deref(), Some(persisted_str.as_str()));
+        assert!(entry.host_verified);
+        // Repeated reconciliation is idempotent.
+        assert!(
+            reconcile_export_journal_host_path(&root, &source_str, &persisted_str)
+                .expect("reconcile again")
+        );
+        let (entries, _) = load_export_journal(&root);
+        assert_eq!(entries.len(), 1);
+        assert_eq!(entries[0].1.host_path.as_deref(), Some(persisted_str.as_str()));
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn unmatched_or_wrong_size_reconciliation_preserves_entries() {
+        let root = std::env::temp_dir().join(format!(
+            "apricot-reconcile-preserve-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let token = "42-0-7-2".to_owned();
+        let source = root.join(format!("scenario_{token}.jpg"));
+        let wrong_size = root.join("wrong-size.jpg");
+        std::fs::write(&source, [1u8; 8]).expect("source");
+        std::fs::write(&wrong_size, [1u8; 9]).expect("wrong size");
+        let source_str = source.to_string_lossy().into_owned();
+        let wrong_size_str = wrong_size.to_string_lossy().into_owned();
+        record_export_journal(
+            &root,
+            &ExportJournalEntry {
+                worker: 0,
+                android_user: 0,
+                remote_path: "/sdcard/DCIM/Camera/a.jpg".into(),
+                token,
+                expected_size: Some(8),
+                host_path: None,
+                host_verified: false,
+                cleanup_deferred: false,
+            },
+        )
+        .expect("record");
+        // Wrong-size persisted file must be rejected.
+        assert!(
+            !reconcile_export_journal_host_path(&root, &source_str, &wrong_size_str)
+                .expect("size mismatch")
+        );
+        // Unknown staged file must not touch anything.
+        assert!(
+            !reconcile_export_journal_host_path(
+                &root,
+                &root.join("scenario_unknown-1-2-3.jpg").to_string_lossy(),
+                &wrong_size_str
+            )
+            .expect("unknown token")
+        );
+        let (entries, failures) = load_export_journal(&root);
+        assert!(failures.is_empty());
+        assert!(entries[0].1.host_path.is_none());
+        assert!(!entries[0].1.host_verified);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[test]
+    fn concurrent_worker_exports_reconcile_in_isolation() {
+        let root = std::env::temp_dir().join(format!(
+            "apricot-reconcile-workers-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let mut entries = Vec::new();
+        for worker in 0..2 {
+            let token = format!("{}-{worker}-5-0", std::process::id());
+            let source = root.join(format!("scenario_{token}.jpg"));
+            let persisted = root.join(format!("stored-{worker}.jpg"));
+            std::fs::write(&source, [worker as u8; 6]).expect("source");
+            std::fs::write(&persisted, [worker as u8; 6]).expect("persisted");
+            record_export_journal(
+                &root,
+                &ExportJournalEntry {
+                    worker,
+                    android_user: 0,
+                    remote_path: format!("/sdcard/DCIM/Camera/w{worker}.jpg"),
+                    token,
+                    expected_size: Some(6),
+                    host_path: None,
+                    host_verified: false,
+                    cleanup_deferred: false,
+                },
+            )
+            .expect("record");
+            entries.push((source.to_string_lossy().into_owned(), persisted));
+        }
+        // Reconcile only worker 1's export; worker 0's entry stays untouched.
+        let (_, worker1_persisted) = &entries[1];
+        assert!(
+            reconcile_export_journal_host_path(
+                &root,
+                &entries[1].0,
+                worker1_persisted.to_string_lossy().as_ref()
+            )
+            .expect("reconcile worker 1")
+        );
+        let (loaded, failures) = load_export_journal(&root);
+        assert!(failures.is_empty());
+        let worker0 = &loaded.iter().find(|(_, e)| e.worker == 0).expect("w0").1;
+        assert!(worker0.host_path.is_none());
+        assert!(!worker0.host_verified);
+        let worker1 = &loaded.iter().find(|(_, e)| e.worker == 1).expect("w1").1;
+        assert_eq!(
+            worker1.host_path.as_deref(),
+            Some(worker1_persisted.to_string_lossy().as_ref())
+        );
+        assert!(worker1.host_verified);
+        let _ = std::fs::remove_dir_all(root);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn failed_journal_persistence_preserves_recovery_data() {
+        let root = std::env::temp_dir().join(format!(
+            "apricot-reconcile-readonly-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let token = "9-0-3-1".to_owned();
+        let source = root.join(format!("scenario_{token}.jpg"));
+        let persisted = root.join("stored.jpg");
+        std::fs::write(&source, [1u8; 4]).expect("source");
+        std::fs::write(&persisted, [1u8; 4]).expect("persisted");
+        let recorded = record_export_journal(
+            &root,
+            &ExportJournalEntry {
+                worker: 0,
+                android_user: 0,
+                remote_path: "/sdcard/DCIM/Camera/r.jpg".into(),
+                token,
+                expected_size: Some(4),
+                host_path: None,
+                host_verified: false,
+                cleanup_deferred: false,
+            },
+        )
+        .expect("record");
+        let original = std::fs::read_to_string(&recorded).expect("read original");
+        let mut permissions = std::fs::metadata(&recorded)
+            .expect("metadata")
+            .permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&recorded, permissions).expect("readonly");
+        let result = reconcile_export_journal_host_path(
+            &root,
+            &source.to_string_lossy(),
+            &persisted.to_string_lossy(),
+        );
+        let mut permissions = std::fs::metadata(&recorded)
+            .expect("metadata")
+            .permissions();
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&recorded, permissions).expect("writable");
+        assert!(result.is_err(), "failed persistence must surface the error");
+        assert_eq!(
+            std::fs::read_to_string(&recorded).expect("read preserved"),
+            original,
+            "the recoverable entry must be preserved verbatim"
+        );
         let _ = std::fs::remove_dir_all(root);
     }
 
