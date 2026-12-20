@@ -17,7 +17,7 @@ const modes = [
 export const waitLabel = (wait?: ActionWait) =>
   modes.find((m) => m.value === wait?.mode)?.label ?? "Сразу";
 export const seconds = (n: number) =>
-  (n / 1000).toLocaleString("ru-RU", { maximumFractionDigits: 2 }) + " с";
+  (n / 1000).toLocaleString("ru-RU", { maximumFractionDigits: 2 }) + "\u00A0с";
 export function WaitInfo({ wait }: { wait: ActionWait }) {
   const adaptive = wait.mode === "change" || wait.mode === "result";
   const count = wait.retryCount ?? 0;
@@ -31,9 +31,9 @@ export function WaitInfo({ wait }: { wait: ActionWait }) {
         <span className="size-2 rounded-full bg-current" />
         {waitLabel(wait)}
       </div>
-      <p className="mt-2 text-sm leading-5 tabular-nums">
+      <p className="mt-2 tabular-nums">
         {wait.mode === "immediate" && "Следующий шаг начнётся сразу."}
-        {wait.mode === "fixed" && <>Пауза перед следующим шагом — {seconds(wait.fixedMs)}.</>}
+        {wait.mode === "fixed" && <>Следующий шаг через&nbsp;{seconds(wait.fixedMs)}.</>}
         {wait.mode === "change" && "Как только картинка в рамке изменится, начнётся следующий шаг."}
         {wait.mode === "result" && (
           <>
@@ -55,7 +55,7 @@ export function WaitInfo({ wait }: { wait: ActionWait }) {
               <strong className="font-medium" style={{ color: STUDIO_ACCENTS[accent] }}>
                 {seconds(wait.retryIntervalMs ?? 2000)}
               </strong>
-              . Максимум повторов — {count}.
+              . Максимум повторов&nbsp;—&nbsp;{count}.
               {wait.mode === "result" && " Во время стабилизации повторов нет."}
             </p>
           ) : (

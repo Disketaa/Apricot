@@ -16,11 +16,11 @@ export function StudioInfoPopover({ label, children }: { label: string; children
         popover="auto"
         role="note"
         aria-label={label}
-        className="studio-info-popover rounded-xl border p-4 text-left text-xs leading-5 shadow-xl backdrop-blur-xl"
+        className="studio-info-popover rounded-xl border p-4 text-left text-pretty text-xs leading-5 shadow-xl backdrop-blur-2xl backdrop-saturate-180"
         style={{
-          background: `color-mix(in srgb, ${DESIGN_TOKENS.colors.panel} 85%, transparent)`,
+          background: `color-mix(in srgb, ${DESIGN_TOKENS.colors.panel} 45%, transparent)`,
           borderColor: DESIGN_TOKENS.colors.divider,
-          color: DESIGN_TOKENS.colors.textPrimary,
+          color: DESIGN_TOKENS.colors.textSecondary,
         }}
       >
         {children}
