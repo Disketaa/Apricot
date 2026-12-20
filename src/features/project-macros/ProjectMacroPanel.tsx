@@ -6,6 +6,7 @@ import { useLayoutEffect, useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
 
+import { ProcessingProgressSummary } from "./ProcessingProgressSummary";
 import { EMPTY_MACRO_CHAIN, instantiateMacro, projectMacroModule } from "./projectMacroModel";
 
 function ScenarioPosition({ position }: { position?: number }) {
@@ -84,6 +85,7 @@ export function ProjectMacroPanel() {
       ) : (
         <p className="text-xs text-white/60">Создайте сценарий во вкладке «Сценарии».</p>
       )}
+      <ProcessingProgressSummary />
       {tiles.size > 0 && !activePhotoId && (
         <p className="text-xs text-white/60">Добавьте фото, чтобы выбрать сценарии.</p>
       )}

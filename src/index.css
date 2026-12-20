@@ -525,6 +525,25 @@
     transform: scaleX(1);
   }
 }
+.studio-timed-progress--indeterminate > div {
+  width: 40%;
+  animation: studio-progress-indeterminate 1.2s ease-in-out infinite;
+}
+@keyframes studio-progress-indeterminate {
+  from {
+    transform: translateX(-100%);
+  }
+  to {
+    transform: translateX(250%);
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  .studio-timed-progress--indeterminate > div {
+    width: 100%;
+    transform: scaleX(0.35);
+    animation: none;
+  }
+}
 .meitu-preview-box--playing {
   position: relative;
   border-radius: 8px;
