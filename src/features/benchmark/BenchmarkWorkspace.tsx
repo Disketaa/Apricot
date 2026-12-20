@@ -430,7 +430,9 @@ const STAGE_LABELS: Record<BenchmarkWorkerState["stage"], string> = {
   ready: "Готов",
   running: "Воспроизведение",
   exporting: "Сохранение",
+  confirming: "Подтверждение экспорта",
   completed: "Завершён",
+  cleanupPending: "Ожидает очистки Android",
   failed: "Ошибка",
   cancelled: "Отменён",
 };

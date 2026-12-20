@@ -1,4 +1,3 @@
-import { classifyExportJobFailure } from "@features/benchmark/exportOutcome";
 import { enabledSteps, loadMacros } from "@features/meitu/macroModel";
 import {
   confirmMeituProjectExport,
@@ -13,6 +12,7 @@ import type { PhotoItem } from "@shared/types";
 
 import { useEditorStore } from "@/store/useEditorStore";
 
+import { classifyExportJobFailure } from "./exportOutcome";
 import { openProjectPhotoWithRecovery } from "./openProjectPhotoWithRecovery";
 import {
   appliedChainSignature,
@@ -219,9 +219,6 @@ export async function runProjectScenarios(
       await savedResult;
       hostStored = true;
       stage = "export confirmation";
-      // The project save succeeded, so the host export is safely stored.
-      // Pass this so confirmation can treat an absent Android file as
-      // successful cleanup after ADB reconnection.
       await confirmMeituProjectExport(worker, true);
       return true;
     } catch (error) {
@@ -233,9 +230,6 @@ export async function runProjectScenarios(
       const outcome = classifyExportJobFailure(stage, hostStored, signal?.aborted === true);
       if (outcome.pendingCleanup) {
         if (errorMessage(error).includes("Meitu Android runtime lost:")) runtimeFailed = true;
-        // The photo is saved; the confirmation failure only leaves Android
-        // cleanup pending and blocks the worker from replaying over the
-        // unconfirmed editor.
         addLog(
           `[export] ${context} stage=${stage} photo=${photo.name} saved=true cleanup_pending=${errorMessage(error)}`
         );

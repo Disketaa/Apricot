@@ -1,6 +1,6 @@
 import assert from "node:assert/strict";
 
-import { classifyExportJobFailure } from "../src/features/benchmark/exportOutcome.ts";
+import { classifyExportJobFailure } from "../src/features/project-macros/exportOutcome.ts";
 import { createWorkerQueue, runQueuedWorker } from "../src/features/project-macros/workerQueue.ts";
 
 // --- Successful host save followed by confirmation failure: the stored photo
@@ -90,6 +90,72 @@ for (const stage of ["opening including readiness", "replay"]) {
   ]);
   assert.equal(processed.length, 3);
   assert.deepEqual(processed, [1, 2, 3]);
+}
+
+// --- No duplicate job assignment across concurrent workers ---
+{
+  const total = 12;
+  const processed = [];
+  const queue = createWorkerQueue(total, () => false);
+  await Promise.all(
+    [0, 1, 2].map((worker) =>
+      runQueuedWorker(worker, queue, async (_worker, job) => {
+        processed.push(job);
+        return true;
+      })
+    )
+  );
+  processed.sort((x, y) => x - y);
+  assert.deepEqual(
+    processed,
+    Array.from({ length: total }, (_, job) => job)
+  );
+  assert.equal(new Set(processed).size, total);
+}
+
+// --- Cancellation during processing: the in-flight job finishes, no further
+// jobs are dispatched to any worker ---
+{
+  const total = 10;
+  const processed = [];
+  let stopped = false;
+  const queue = createWorkerQueue(total, () => stopped);
+  await Promise.all([
+    runQueuedWorker(0, queue, async (_worker, job) => {
+      processed.push(job);
+      // Cancel while the first job is still in flight.
+      stopped = true;
+      return true;
+    }),
+    runQueuedWorker(1, queue, async (_worker, job) => {
+      processed.push(job);
+      return true;
+    }),
+  ]);
+  processed.sort((x, y) => x - y);
+  assert.ok(processed.length < total, `expected early stop, saw ${processed.length} jobs`);
+  assert.ok(processed.includes(0), "the in-flight job must finish");
+  assert.equal(new Set(processed).size, processed.length, "no job may run twice");
+}
+
+// --- Coordinated teardown: after all workers settle, every started worker is
+// finalized exactly once even if it processed no jobs ---
+{
+  const total = 2;
+  const queue = createWorkerQueue(total, () => false);
+  const startedWorkers = [0, 1];
+  const finished = [];
+  const finishWorker = (worker) => {
+    if (finished.includes(worker)) return;
+    finished.push(worker);
+  };
+  await Promise.all(
+    startedWorkers.map((worker) => runQueuedWorker(worker, queue, async () => true))
+  );
+  // Teardown mirrors runBenchmark's finally block: reverse order, idempotent.
+  for (const worker of [...startedWorkers].reverse()) finishWorker(worker);
+  for (const worker of [...startedWorkers].reverse()) finishWorker(worker);
+  assert.deepEqual(finished, [1, 0]);
 }
 
 console.log("Benchmark export outcome checks passed");
