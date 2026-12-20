@@ -3504,6 +3504,14 @@ impl PointerGesture {
 }
 
 fn adb_pointer_gesture(adb: &Path, gesture: PointerGesture) -> Result<(), String> {
+    adb_pointer_gesture_with_dispatch(adb, gesture, || {})
+}
+
+fn adb_pointer_gesture_with_dispatch(
+    adb: &Path,
+    gesture: PointerGesture,
+    on_dispatch: impl FnOnce(),
+) -> Result<(), String> {
     let id = display_id()?;
     let args = gesture
         .input_args()
@@ -3514,38 +3522,8 @@ fn adb_pointer_gesture(adb: &Path, gesture: PointerGesture) -> Result<(), String
     };
 
     let args = args.iter().map(String::as_str).collect::<Vec<_>>();
+    on_dispatch();
     run_meitu_input(adb, id, &args, Duration::from_millis(duration_ms + 3000))
-}
-
-fn adb_swipe_xy(
-    adb: &Path,
-    x1: i32,
-    y1: i32,
-    x2: i32,
-    y2: i32,
-    duration_ms: u64,
-) -> Result<(), String> {
-    adb_pointer_gesture(
-        adb,
-        PointerGesture::Swipe {
-            from: [x1, y1],
-            to: [x2, y2],
-            duration_ms,
-        },
-    )
-}
-fn adb_swipe_rel(
-    adb: &Path,
-    frame: [i32; 4],
-    rx1: f32,
-    ry1: f32,
-    rx2: f32,
-    ry2: f32,
-    duration_ms: u64,
-) -> Result<(), String> {
-    let (x1, y1) = rel_pt(frame, rx1, ry1);
-    let (x2, y2) = rel_pt(frame, rx2, ry2);
-    adb_swipe_xy(adb, x1, y1, x2, y2, duration_ms)
 }
 
 fn slider_pt(frame: [i32; 4], value: i32) -> (i32, i32) {
@@ -4769,10 +4747,28 @@ impl ProjectReplayProgress {
     }
 }
 
+static REPLAY_INPUT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+#[derive(Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct ReplayInputDispatch {
+    id: u64,
+    #[serde(rename = "type")]
+    kind: &'static str,
+    x: f32,
+    y: f32,
+    x2: Option<f32>,
+    y2: Option<f32>,
+    duration_ms: u64,
+    retry_index: u64,
+}
+
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplayStepProgress {
     input_attempt: Option<u64>,
+    dispatch: Option<ReplayInputDispatch>,
+    wait: Option<super::adaptive_wait::Wait>,
     index: usize,
     completed: bool,
     project_worker: Option<usize>,
@@ -4959,9 +4955,11 @@ pub async fn replay_meitu_macro(
             {
                 return Err("Некорректный шаг макроса".into());
             }
-            let report_input = |input_attempt| {
+            let report_input = |input_attempt, dispatch| {
                 let _ = step_progress.send(ReplayStepProgress {
                     input_attempt,
+                    dispatch,
+                    wait: None,
                     index,
                     completed: false,
                     project_worker,
@@ -4972,7 +4970,7 @@ pub async fn replay_meitu_macro(
                 });
             };
             if project_progress.is_none() {
-                report_input(None);
+                report_input(None, None);
             }
             let delay = Duration::from_millis(step.delay_ms);
             let started = Instant::now();
@@ -5032,10 +5030,26 @@ pub async fn replay_meitu_macro(
             if replay.cancelled() { return Ok(()) }
             let (mut retry_count, mut retry_ms) = (0, 0);
             let mut attempt = 0;
-            let mut dispatch = || {
-                if project_worker.is_none() && project_progress.is_none() {
+            let normalize = |x, y| {
+                let (x, y) = rel_pt(frame, x, y);
+                (
+                    (x - frame[0]) as f32 / (frame[2] - frame[0]) as f32,
+                    (y - frame[1]) as f32 / (frame[3] - frame[1]) as f32,
+                )
+            };
+            let mut dispatch = |kind, end: Option<(f32, f32)>, duration_ms| {
+                if project_progress.is_none() {
+                    let (x, y) = normalize(step.x, step.y);
+                    let end = end.map(|(x, y)| normalize(x, y));
+                    let retry_index = attempt;
                     attempt += 1;
-                    report_input(Some(attempt));
+                    report_input(Some(attempt), Some(ReplayInputDispatch {
+                        id: REPLAY_INPUT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+                        kind, x, y,
+                        x2: end.map(|point| point.0),
+                        y2: end.map(|point| point.1),
+                        duration_ms, retry_index,
+                    }));
                 }
             };
             let result = run_step(
@@ -5045,8 +5059,12 @@ pub async fn replay_meitu_macro(
                     let input_started = Instant::now();
                     let input_result = match step.step_type.as_deref() {
                         None | Some("tap") => {
-                            dispatch();
-                            adb_tap_rel(&adb, frame, step.x, step.y).map(|(abs_x, abs_y)| {
+                            let (abs_x, abs_y) = rel_pt(frame, step.x, step.y);
+                            adb_pointer_gesture_with_dispatch(
+                                &adb,
+                                PointerGesture::Tap([abs_x, abs_y]),
+                                || dispatch("tap", None, 0),
+                            ).map(|()| {
                                 diag(&format!(
                                     "replay tap: frame={frame:?} rel=({:.3}, {:.3}) abs=({abs_x}, {abs_y})",
                                     step.x, step.y
@@ -5063,8 +5081,17 @@ pub async fn replay_meitu_macro(
                             if !valid_coord(x2) || !valid_coord(y2) || !(50..=5000).contains(&duration_ms) {
                                 return Err("Некорректный шаг макроса".into());
                             }
-                            dispatch();
-                            adb_swipe_rel(&adb, frame, step.x, step.y, x2, y2, duration_ms).map(|()| {
+                            let (abs_x1, abs_y1) = rel_pt(frame, step.x, step.y);
+                            let (abs_x2, abs_y2) = rel_pt(frame, x2, y2);
+                            adb_pointer_gesture_with_dispatch(
+                                &adb,
+                                PointerGesture::Swipe {
+                                    from: [abs_x1, abs_y1],
+                                    to: [abs_x2, abs_y2],
+                                    duration_ms,
+                                },
+                                || dispatch("swipe", Some((x2, y2)), duration_ms),
+                            ).map(|()| {
                                 diag(&format!(
                                     "replay swipe: frame={frame:?} rel=({:.3}, {:.3})->({x2:.3}, {y2:.3}) abs={:?}->{:?} duration_ms={duration_ms}",
                                     step.x,
@@ -5104,6 +5131,8 @@ pub async fn replay_meitu_macro(
                     if project_progress.is_none() {
                         let _ = step_progress.send(ReplayStepProgress {
                             input_attempt: None,
+                            dispatch: None,
+                            wait: adaptive,
                             index, completed: false, project_worker, run_id: run_id.clone(),
                             input_ms: None, delay_ms: None, frame_wait_ms: Some(elapsed), stable_ms, retry_count, retry_ms,
                         });
@@ -5131,6 +5160,8 @@ pub async fn replay_meitu_macro(
             if project_progress.is_none() {
                 let _ = step_progress.send(ReplayStepProgress {
                     input_attempt: None,
+                    dispatch: None,
+                    wait: None,
                     index,
                     completed: true,
                     project_worker,

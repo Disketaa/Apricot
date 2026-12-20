@@ -14,7 +14,9 @@ import {
   MAX_MEITU_WORKERS,
   type MeituMacroStep,
   prepareMeituProjectBatch,
+  type ReplayInputDispatch,
   replayMeituMacro,
+  type ReplayStepProgress,
   saveMeituPhoto,
   startBenchmarkTelemetry,
   stopBenchmarkTelemetry,
@@ -47,6 +49,8 @@ export type BenchmarkWorkerStage =
 export interface BenchmarkWorkerState {
   runId: string;
   worker: number;
+  inputs?: { index: number; dispatch: ReplayInputDispatch }[];
+  waiting?: ReplayStepProgress | null;
   job: number | null;
   completedPhotos: number;
   stage: BenchmarkWorkerStage;
@@ -174,6 +178,10 @@ export async function runBenchmark(
   };
 
   const onAbort = () => {
+    for (const [worker, state] of workerStates) {
+      workerStates.set(worker, { ...state, inputs: [], waiting: null });
+    }
+    reportWorkers();
     // Pass the run ID so a cancel that lands before a worker registers its
     // replay is remembered and rejects that replay instead of being lost.
     void cancelMeituReplay({ runId }).catch((error: unknown) =>
@@ -277,6 +285,8 @@ export async function runBenchmark(
         }
         setWorkerState(worker, {
           stage: "opening",
+          inputs: [],
+          waiting: null,
           job: job + 1,
           startedAt: Date.now(),
           finishedAt: null,
@@ -327,10 +337,14 @@ export async function runBenchmark(
           runId,
           onStep: (progress) => {
             // Ignore stale events from a previous run or another worker.
-            if (progress.runId !== runId || progress.projectWorker !== worker) return;
+            if (signal.aborted || progress.runId !== runId || progress.projectWorker !== worker)
+              return;
+            const current = workerStates.get(worker);
+            if (current?.stage !== "running" || current.job !== job + 1) return;
             const key = `${worker}:${progress.index}`;
-            if (!progress.completed) actionStarts.set(key, performance.now());
-            else {
+            if (!progress.completed) {
+              if (!actionStarts.has(key)) actionStarts.set(key, performance.now());
+            } else {
               if (
                 progress.inputMs !== null &&
                 progress.delayMs !== null &&
@@ -362,6 +376,13 @@ export async function runBenchmark(
               actionIndex: progress.index + 1,
               actionType: label.type,
               actionName: label.name,
+              inputs: progress.dispatch
+                ? [
+                    ...(current.inputs ?? []),
+                    { index: progress.index, dispatch: progress.dispatch },
+                  ]
+                : current.inputs,
+              waiting: progress.completed ? null : progress.wait ? progress : current.waiting,
             });
           },
         });

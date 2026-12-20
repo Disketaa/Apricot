@@ -6,6 +6,7 @@ import {
 } from "@features/benchmark/runBenchmark";
 import { MACRO_ICONS, resolveMacroAppearance } from "@features/macro-appearance/macroAppearance";
 import { loadMacros } from "@features/meitu/macroModel";
+import { Area } from "@features/meitu/WaitEditor";
 import {
   type BenchmarkTelemetry,
   getBenchmarkPreviewFrame,
@@ -22,6 +23,7 @@ import {
   StudioSlider,
   StudioToggle,
 } from "@shared/ui";
+import { StudioInputAnimation } from "@shared/ui/StudioImageSurface";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { Play, Plus, Smartphone, Square, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
@@ -559,6 +561,9 @@ function WorkerPreview({
           ref={canvasRef}
           className={`h-full w-full object-contain ${hasFrame ? "" : "hidden"}`}
         />
+        {running && monitoring && hasFrame && state?.stage === "running" && (
+          <WorkerPlayback key={state.job} state={state} />
+        )}
         {!hasFrame ? (
           <div className="flex h-full w-full items-center justify-center text-white/30">
             <Smartphone size={28} strokeWidth={1.5} />
@@ -673,6 +678,47 @@ function PreviewLightbox({
           </div>
         ) : null}
       </div>
+    </div>
+  );
+}
+
+function WorkerPlayback({ state }: { state: BenchmarkWorkerState }) {
+  const [finished, setFinished] = useState<Set<number>>(() => new Set());
+  const waiting = state.waiting;
+  const wait = waiting?.wait;
+  return (
+    <div className="pointer-events-none absolute inset-x-0 top-0 h-[99.876%]">
+      {state.inputs?.map(({ index, dispatch }) =>
+        finished.has(dispatch.id) ? null : (
+          <StudioInputAnimation
+            key={dispatch.id}
+            index={index}
+            point={{
+              x: dispatch.x,
+              y: dispatch.y,
+              x2: dispatch.x2 ?? undefined,
+              y2: dispatch.y2 ?? undefined,
+              durationMs: dispatch.durationMs,
+            }}
+            onEnd={() => setFinished((current) => new Set(current).add(dispatch.id))}
+          />
+        )
+      )}
+      {waiting && wait?.region && (
+        <div className="absolute inset-0 z-30">
+          <Area
+            ratio={374 / 805}
+            mode={wait.mode}
+            initial={wait.region}
+            retry={waiting.retryCount}
+            confirmed={waiting.stableMs !== null}
+            progress={Math.min(
+              1,
+              (waiting.stableMs ?? 0) / Math.max(300, Math.min(3000, wait.stabilityMs))
+            )}
+          />
+        </div>
+      )}
     </div>
   );
 }

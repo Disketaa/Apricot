@@ -207,7 +207,20 @@ export const sendMeituPreviewTouch = (
   x: number,
   y: number
 ) => invoke<number | null>("meitu_preview_touch", { id, action, x, y });
+export interface ReplayInputDispatch {
+  id: number;
+  type: "tap" | "swipe";
+  x: number;
+  y: number;
+  x2: number | null;
+  y2: number | null;
+  durationMs: number;
+  retryIndex: number;
+}
+
 export interface ReplayStepProgress {
+  dispatch: ReplayInputDispatch | null;
+  wait: ActionWait | null;
   inputAttempt: number | null;
   retryCount: number;
   retryMs: number;

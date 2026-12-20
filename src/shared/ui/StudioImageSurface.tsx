@@ -317,65 +317,86 @@ export const StudioImageSurface: React.FC<{
         inputs?.map(({ key, index }) => {
           const point = points[index];
           if (!point) return null;
-          const swipe = point.x2 !== undefined && point.y2 !== undefined;
-          const duration = swipe ? (point.durationMs ?? 300) : 180;
           return (
-            <span
+            <StudioInputAnimation
               key={key}
-              aria-hidden="true"
-              className="studio-input pointer-events-none absolute z-40"
-              data-swipe={swipe || undefined}
-              style={
-                {
-                  left: imageRect.left + "%",
-                  top: imageRect.top + "%",
-                  width: imageRect.width + "%",
-                  height: imageRect.height + "%",
-                  "--travel": duration + "ms",
-                  "--end-x": (point.x2 ?? point.x) * 100 + "%",
-                  "--end-y": (point.y2 ?? point.y) * 100 + "%",
-                  color: DESIGN_TOKENS.colors.accent,
-                } as React.CSSProperties
-              }
-              onAnimationEnd={(event) => {
-                if (event.target === event.currentTarget) onInputEnd?.(key);
-              }}
-            >
-              {swipe && (
-                <svg
-                  className="absolute inset-0 size-full overflow-visible"
-                  viewBox="0 0 100 100"
-                  preserveAspectRatio="none"
-                >
-                  <line
-                    className="studio-gesture-line"
-                    x1={point.x * 100}
-                    y1={point.y * 100}
-                    x2={(point.x2 ?? 0) * 100}
-                    y2={(point.y2 ?? 0) * 100}
-                    style={{ transformOrigin: point.x * 100 + "% " + point.y * 100 + "%" }}
-                    stroke="currentColor"
-                    strokeWidth="2"
-                    strokeLinecap="round"
-                    vectorEffect="non-scaling-stroke"
-                  />
-                </svg>
-              )}
-              <span
-                className={`${pointClass} ${activePointClass}`}
-                data-pressed={!swipe || undefined}
-                data-playback-state="input"
-                style={{
-                  left: point.x * 100 + "%",
-                  top: point.y * 100 + "%",
-                }}
-              >
-                {index + 1}
-              </span>
-            </span>
+              point={point}
+              index={index}
+              imageRect={imageRect}
+              onEnd={() => onInputEnd?.(key)}
+            />
           );
         })}
       {loading && <StudioLoadingGradient />}
     </button>
   );
 };
+
+export function StudioInputAnimation({
+  point,
+  index,
+  imageRect = { left: 0, top: 0, width: 100, height: 100 },
+  onEnd,
+}: {
+  point: StudioImagePoint;
+  index: number;
+  imageRect?: { left: number; top: number; width: number; height: number };
+  onEnd?: () => void;
+}) {
+  const swipe = point.x2 !== undefined && point.y2 !== undefined;
+  const duration = swipe ? (point.durationMs ?? 300) : 180;
+  return (
+    <span
+      aria-hidden="true"
+      className="studio-input pointer-events-none absolute z-40"
+      data-swipe={swipe || undefined}
+      style={
+        {
+          left: imageRect.left + "%",
+          top: imageRect.top + "%",
+          width: imageRect.width + "%",
+          height: imageRect.height + "%",
+          "--travel": duration + "ms",
+          "--end-x": (point.x2 ?? point.x) * 100 + "%",
+          "--end-y": (point.y2 ?? point.y) * 100 + "%",
+          color: DESIGN_TOKENS.colors.accent,
+        } as React.CSSProperties
+      }
+      onAnimationEnd={(event) => {
+        if (event.target === event.currentTarget) onEnd?.();
+      }}
+    >
+      {swipe && (
+        <svg
+          className="absolute inset-0 size-full overflow-visible"
+          viewBox="0 0 100 100"
+          preserveAspectRatio="none"
+        >
+          <line
+            className="studio-gesture-line"
+            x1={point.x * 100}
+            y1={point.y * 100}
+            x2={(point.x2 ?? 0) * 100}
+            y2={(point.y2 ?? 0) * 100}
+            style={{ transformOrigin: point.x * 100 + "% " + point.y * 100 + "%" }}
+            stroke="currentColor"
+            strokeWidth="2"
+            strokeLinecap="round"
+            vectorEffect="non-scaling-stroke"
+          />
+        </svg>
+      )}
+      <span
+        className={`${pointClass} ${activePointClass}`}
+        data-pressed={!swipe || undefined}
+        data-playback-state="input"
+        style={{
+          left: point.x * 100 + "%",
+          top: point.y * 100 + "%",
+        }}
+      >
+        {index + 1}
+      </span>
+    </span>
+  );
+}
