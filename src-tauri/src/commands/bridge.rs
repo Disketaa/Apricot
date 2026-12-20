@@ -1535,7 +1535,17 @@ fn transition_previous_editor_to_home(adb: &Path) -> Result<(), String> {
 
         let mut discard_point = None;
         if state.blocking_dialog.is_some() {
-            match read_macro_editor_ui_result(adb, timeout) {
+            let hierarchy_deadline = deadline.saturating_duration_since(Instant::now());
+            if hierarchy_deadline.is_zero() {
+                return Err(project_command_error(format!(
+                    "Meitu: the previous editor did not reach the home screen in {} ms",
+                    started.elapsed().as_millis()
+                )));
+            }
+            match read_macro_editor_ui_result(
+                adb,
+                hierarchy_deadline.min(Duration::from_secs(COMMAND_TIMEOUT_SECS)),
+            ) {
                 Ok(xml) => {
                     discard_point = discard_editing_confirmation_point(
                         &xml,
@@ -2019,12 +2029,21 @@ const DISCARD_EDITING_LABELS: &[&str] = &[
 // A restore dialog asks whether to continue editing; it is not an exit
 // confirmation. Require discard/exit evidence before considering its buttons.
 fn discard_editing_confirmation_point(xml: &str, frame: [i32; 4]) -> Option<(i32, i32)> {
+    let dialog_xml = xml
+        .split("<node ")
+        .filter(|node| {
+            meitu_node_point_in_frame(node.split('>').next().unwrap_or_default(), frame).is_some()
+        })
+        .collect::<Vec<_>>()
+        .join("<node ");
+    let xml = dialog_xml.as_str();
     let lower = xml.to_lowercase();
     let explicit_exit = [
         "discard",
         "exit",
         "выйти",
         "выход",
+        "вы хотите прекратить редактирование этой фотографии?",
         "не сохранять",
         "don't save",
         "do not save",
@@ -2040,7 +2059,7 @@ fn discard_editing_confirmation_point(xml: &str, frame: [i32; 4]) -> Option<(i32
 
     let mut labels = DISCARD_EDITING_LABELS.to_vec();
     if explicit_exit {
-        labels.extend(["OK", "Да", "Yes"]);
+        labels.extend(["OK", "Да", "Yes", "Подтвердить"]);
     }
     if let Some(point) = meitu_control_point(xml, &labels, frame) {
         return Some(point);
@@ -2102,6 +2121,12 @@ fn discard_editing_confirmation_point(xml: &str, frame: [i32; 4]) -> Option<(i32
     Some(point)
 }
 
+fn meitu_node_point_in_frame(attrs: &str, frame: [i32; 4]) -> Option<(i32, i32)> {
+    let [left, top, right, bottom] = meitu_node_bounds(attrs)?;
+    let (x, y) = (left.checked_add(right)? / 2, top.checked_add(bottom)? / 2);
+    ((frame[0]..frame[2]).contains(&x) && (frame[1]..frame[3]).contains(&y)).then_some((x, y))
+}
+
 fn meitu_node_point(
     xml: &str,
     frame: [i32; 4],
@@ -2115,9 +2140,7 @@ fn meitu_node_point(
         {
             return None;
         }
-        let [left, top, right, bottom] = meitu_node_bounds(attrs)?;
-        let (x, y) = (left.checked_add(right)? / 2, top.checked_add(bottom)? / 2);
-        ((frame[0]..frame[2]).contains(&x) && (frame[1]..frame[3]).contains(&y)).then_some((x, y))
+        meitu_node_point_in_frame(attrs, frame)
     })
 }
 
@@ -4930,6 +4953,38 @@ mod meitu_window_tests {
         assert_eq!(
             home_transition_action(&home_state, None, false, true, 1),
             HomeTransitionAction::Complete
+        );
+    }
+
+    #[test]
+    fn russian_discard_dialog_is_scoped_to_dialog_bounds() {
+        let frame = [100, 100, 300, 300];
+        let xml = r#"<hierarchy>
+            <node package="com.mt.mtxx.mtxx" enabled="true" text="Вы хотите прекратить редактирование этой фотографии?" bounds="[100,100][300,300]"/>
+            <node package="com.mt.mtxx.mtxx" enabled="true" clickable="true" text="Отмена" bounds="[110,240][190,280]"/>
+            <node package="com.mt.mtxx.mtxx" enabled="true" clickable="true" text="Подтвердить" bounds="[210,240][290,280]"/>
+        </hierarchy>"#;
+        assert_eq!(
+            discard_editing_confirmation_point(xml, frame),
+            Some((250, 260))
+        );
+
+        let outside_confirmation = xml.replace(
+            "text=\"Подтвердить\" bounds=\"[210,240][290,280]\"",
+            "text=\"Подтвердить\" bounds=\"[310,240][390,280]\"",
+        );
+        assert_eq!(
+            discard_editing_confirmation_point(&outside_confirmation, frame),
+            None
+        );
+
+        let outside_message = xml.replace(
+            "text=\"Вы хотите прекратить редактирование этой фотографии?\" bounds=\"[100,100][300,300]\"",
+            "text=\"Вы хотите прекратить редактирование этой фотографии?\" bounds=\"[310,100][510,300]\"",
+        );
+        assert_eq!(
+            discard_editing_confirmation_point(&outside_message, frame),
+            None
         );
     }
 
