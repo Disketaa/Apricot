@@ -1263,6 +1263,7 @@ struct CalibrationWindowState {
     editor_root_task: Option<u32>,
     blocking_dialog: Option<String>,
     blocking_dialog_frame: Option<[i32; 4]>,
+    scoped_dump: String,
 }
 
 fn editor_activity_section(section: &str) -> bool {
@@ -1384,6 +1385,7 @@ fn calibration_window_from_dump(
         editor_root_task: editor.as_ref().and_then(|info| info.root_task),
         blocking_dialog: dialog.as_ref().map(|(title, _)| title.clone()),
         blocking_dialog_frame: dialog.and_then(|(_, frame)| frame),
+        scoped_dump: display_windows,
     }
 }
 
@@ -1482,6 +1484,27 @@ fn home_transition_action(
     }
 }
 
+fn transition_diag(
+    started: Instant,
+    deadline: Instant,
+    stage: &str,
+    command_started: Instant,
+    timeout: Duration,
+    details: &str,
+) {
+    diag(&format!(
+        "{} transition stage={stage} elapsed_ms={} remaining_ms={} command_timeout_ms={} command_elapsed_ms={} {}",
+        worker_context(),
+        started.elapsed().as_millis(),
+        deadline
+            .saturating_duration_since(Instant::now())
+            .as_millis(),
+        timeout.as_millis(),
+        command_started.elapsed().as_millis(),
+        details
+    ));
+}
+
 fn transition_previous_editor_to_home(adb: &Path) -> Result<(), String> {
     {
         let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
@@ -1502,6 +1525,8 @@ fn transition_previous_editor_to_home(adb: &Path) -> Result<(), String> {
     let mut discard_sent = false;
     let mut last_back: Option<Instant> = None;
     let mut last_note: Option<String> = None;
+    let mut last_window_dump: Option<String> = None;
+    let mut last_hierarchy_xml: Option<String> = None;
     // Same bounded polling cadence as the editor readiness loop.
     let mut next_poll = Instant::now();
     loop {
@@ -1519,8 +1544,48 @@ fn transition_previous_editor_to_home(adb: &Path) -> Result<(), String> {
             )));
         }
         let timeout = remaining.min(Duration::from_secs(COMMAND_TIMEOUT_SECS));
-        let state =
-            inspect_calibration_window(adb, timeout, true).map_err(project_command_error)?;
+        let snapshot_started = Instant::now();
+        let state = match inspect_calibration_window(adb, timeout, true) {
+            Ok(state) => state,
+            Err(error) => {
+                transition_diag(
+                    started,
+                    deadline,
+                    "window_snapshot_error",
+                    snapshot_started,
+                    timeout,
+                    &format!("error={error}"),
+                );
+                return Err(project_command_error(error));
+            }
+        };
+        transition_diag(
+            started,
+            deadline,
+            "window_snapshot",
+            snapshot_started,
+            timeout,
+            &format!(
+                "editor_frame={:?} editor_window={:?} blocking_dialog={:?} blocking_dialog_frame={:?}",
+                state.editor_frame,
+                state.editor_window.as_deref(),
+                state.blocking_dialog.as_deref(),
+                state.blocking_dialog_frame
+            ),
+        );
+        if (state.editor_window.is_some() || state.blocking_dialog.is_some())
+            && last_window_dump.as_deref() != Some(state.scoped_dump.as_str())
+        {
+            transition_diag(
+                started,
+                deadline,
+                "scoped_windows",
+                snapshot_started,
+                timeout,
+                &format!("scoped_windows=\n{}", state.scoped_dump),
+            );
+            last_window_dump = Some(state.scoped_dump.clone());
+        }
         if state.blocking_dialog.is_none() {
             // A later, distinct confirmation may need its own single tap.
             discard_sent = false;
@@ -1542,14 +1607,31 @@ fn transition_previous_editor_to_home(adb: &Path) -> Result<(), String> {
                     started.elapsed().as_millis()
                 )));
             }
-            match read_macro_editor_ui_result(
-                adb,
-                hierarchy_deadline.min(Duration::from_secs(COMMAND_TIMEOUT_SECS)),
-            ) {
+            let hierarchy_started = Instant::now();
+            let hierarchy_timeout =
+                hierarchy_deadline.min(Duration::from_secs(COMMAND_TIMEOUT_SECS));
+            match read_macro_editor_ui_result(adb, hierarchy_timeout) {
                 Ok(xml) => {
-                    discard_point = discard_editing_confirmation_point(
-                        &xml,
-                        state.blocking_dialog_frame.unwrap_or(ANDROID_SCREEN),
+                    if last_hierarchy_xml.as_deref() != Some(xml.as_str()) {
+                        transition_diag(
+                            started,
+                            deadline,
+                            "hierarchy_xml",
+                            hierarchy_started,
+                            hierarchy_timeout,
+                            &format!("xml=\n{xml}"),
+                        );
+                        last_hierarchy_xml = Some(xml.clone());
+                    }
+                    let dialog_frame = state.blocking_dialog_frame.unwrap_or(ANDROID_SCREEN);
+                    discard_point = discard_editing_confirmation_point(&xml, dialog_frame);
+                    transition_diag(
+                        started,
+                        deadline,
+                        "dialog_match",
+                        hierarchy_started,
+                        hierarchy_timeout,
+                        &format!("frame={dialog_frame:?} point={discard_point:?}"),
                     );
                 }
                 Err(error) if android_runtime_lost(&error) => {
@@ -1572,22 +1654,55 @@ fn transition_previous_editor_to_home(adb: &Path) -> Result<(), String> {
                     started.elapsed().as_millis()
                 )));
             }
-            meitu_home_window_visible(
-                adb,
-                home_deadline.min(Duration::from_secs(COMMAND_TIMEOUT_SECS)),
-            )
-            .map_err(project_command_error)?
+            let home_started = Instant::now();
+            let home_timeout = home_deadline.min(Duration::from_secs(COMMAND_TIMEOUT_SECS));
+            match meitu_home_window_visible(adb, home_timeout) {
+                Ok(visible) => {
+                    transition_diag(
+                        started,
+                        deadline,
+                        "home_snapshot",
+                        home_started,
+                        home_timeout,
+                        &format!("visible={visible}"),
+                    );
+                    visible
+                }
+                Err(error) => {
+                    transition_diag(
+                        started,
+                        deadline,
+                        "home_snapshot_error",
+                        home_started,
+                        home_timeout,
+                        &format!("error={error}"),
+                    );
+                    return Err(project_command_error(error));
+                }
+            }
         } else {
             false
         };
 
-        match home_transition_action(
+        let action = home_transition_action(
             &state,
             discard_point,
             discard_sent,
             home_visible,
             backs_sent,
-        ) {
+        );
+        let action_started = Instant::now();
+        transition_diag(
+            started,
+            deadline,
+            "action",
+            action_started,
+            Duration::ZERO,
+            &format!(
+                "action={action:?} discard_point={discard_point:?} discard_sent={discard_sent} home_visible={home_visible} backs_sent={backs_sent}"
+            ),
+        );
+        match action {
             HomeTransitionAction::Complete => {
                 project_batch().lock().map_err(|e| e.to_string())?.phase = ProjectEditorPhase::Home;
                 diag(&format!(
@@ -1647,13 +1762,18 @@ fn transition_previous_editor_to_home(adb: &Path) -> Result<(), String> {
                     "{} подтверждаем выход без сохранения предыдущего редактора: ({x}, {y})",
                     worker_context()
                 ));
-                adb_tap_xy_with_timeout(
-                    adb,
-                    x,
-                    y,
-                    input_deadline.min(Duration::from_secs(COMMAND_TIMEOUT_SECS)),
-                )
-                .map_err(project_command_error)?;
+                let input_timeout = input_deadline.min(Duration::from_secs(COMMAND_TIMEOUT_SECS));
+                let tap_started = Instant::now();
+                let tap_result = adb_tap_xy_with_timeout(adb, x, y, input_timeout);
+                transition_diag(
+                    started,
+                    deadline,
+                    "confirmation_tap",
+                    tap_started,
+                    input_timeout,
+                    &format!("point=({x}, {y}) result={tap_result:?}"),
+                );
+                tap_result.map_err(project_command_error)?;
                 // Do not repeatedly tap a dialog that remains visible. A later
                 // dialog gets one new confirmation after the editor state clears.
                 discard_sent = true;
@@ -3059,12 +3179,21 @@ pub async fn open_photo_in_meitu(
             transition_previous_editor_to_home(&adb)?;
         }
         let previous_editor = if project_scenario {
-            let state = inspect_calibration_window(
-                &adb,
-                Duration::from_secs(COMMAND_TIMEOUT_SECS),
-                project_scenario,
-            )?;
-            state.editor_window
+            let snapshot_started = Instant::now();
+            let snapshot_timeout = Duration::from_secs(COMMAND_TIMEOUT_SECS);
+            let snapshot = inspect_calibration_window(&adb, snapshot_timeout, project_scenario);
+            if let Ok(state) = &snapshot {
+                diag(&format!(
+                    "{} stage=post_transition_snapshot elapsed_ms={} command_timeout_ms={} command_elapsed_ms={} editor_window={:?} blocking_dialog={:?}",
+                    worker_context(),
+                    open_started.elapsed().as_millis(),
+                    snapshot_timeout.as_millis(),
+                    snapshot_started.elapsed().as_millis(),
+                    state.editor_window.as_deref(),
+                    state.blocking_dialog.as_deref()
+                ));
+            }
+            snapshot?.editor_window
         } else { None };
         let frame_baseline = if project_scenario {
             Some(meitu_live_capture::project_frame_baseline()?)

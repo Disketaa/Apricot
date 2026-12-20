@@ -12,6 +12,15 @@ static SECONDARY_DISPLAYS: [Mutex<Option<AndroidDisplay>>; super::meitu_worker::
 static PROJECT_DISPLAYS: [Mutex<Option<AndroidDisplay>>; super::meitu_worker::MAX_WORKERS] =
     [const { Mutex::new(None) }; super::meitu_worker::MAX_WORKERS];
 static PREVIEW: Mutex<Option<Preview>> = Mutex::new(None);
+
+struct BenchmarkPreviewSession {
+    hierarchy_path: String,
+    reset_pending: bool,
+}
+
+static PROJECT_PREVIEW_SESSIONS: [Mutex<Option<BenchmarkPreviewSession>>;
+    super::meitu_worker::MAX_WORKERS] =
+    [const { Mutex::new(None) }; super::meitu_worker::MAX_WORKERS];
 fn live_display_slot(index: usize) -> &'static Mutex<Option<AndroidDisplay>> {
     if index == 0 {
         &DISPLAY
@@ -397,6 +406,38 @@ pub(super) fn macro_capture_center_patch(
     Some((frame.sequence, patch))
 }
 
+fn preview_cursor_for_display(
+    current: &mut Option<BenchmarkPreviewSession>,
+    hierarchy_path: String,
+    last_sequence: u64,
+) -> u64 {
+    match current {
+        Some(session) if session.hierarchy_path == hierarchy_path => {
+            if session.reset_pending {
+                0
+            } else {
+                last_sequence
+            }
+        }
+        _ => {
+            *current = Some(BenchmarkPreviewSession {
+                hierarchy_path,
+                reset_pending: true,
+            });
+            0
+        }
+    }
+}
+
+fn preview_cursor_delivered(current: &mut Option<BenchmarkPreviewSession>, sequence: u64) {
+    if let Some(session) = current
+        && session.reset_pending
+        && sequence > 0
+    {
+        session.reset_pending = false;
+    }
+}
+
 #[tauri::command]
 pub async fn benchmark_preview_frame(
     project_worker: usize,
@@ -425,6 +466,14 @@ fn benchmark_preview_frame_sync(
     let Some(display) = slot.as_ref() else {
         return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
     };
+    // A replacement ImageReader process starts its published sequence at zero.
+    // Keep using sequence zero until that display's first frame reaches the
+    // frontend, otherwise its newer frames look older than the previous display.
+    let mut session = PROJECT_PREVIEW_SESSIONS[project_worker]
+        .lock()
+        .map_err(|error| error.to_string())?;
+    let last_sequence =
+        preview_cursor_for_display(&mut session, display.hierarchy_path(), last_sequence);
     // The device skips the RGBA transfer when its cached sequence is not newer
     // than the worker preview's last seen one; an empty payload means
     // "unchanged".
@@ -454,6 +503,7 @@ fn benchmark_preview_frame_sync(
     };
     // Skip frames the caller already saw: an empty payload means "unchanged".
     let mut bytes = Vec::new();
+    let mut delivered_sequence = None;
     if let Some((width, height, rgba, sequence, _)) = frame
         && sequence > last_sequence
     {
@@ -462,6 +512,10 @@ fn benchmark_preview_frame_sync(
         bytes.extend_from_slice(&(height as u32).to_le_bytes());
         bytes.extend_from_slice(&sequence.to_le_bytes());
         bytes.extend_from_slice(&rgba);
+        delivered_sequence = Some(sequence);
+    }
+    if let Some(sequence) = delivered_sequence {
+        preview_cursor_delivered(&mut session, sequence);
     }
     Ok(tauri::ipc::Response::new(bytes))
 }
@@ -634,5 +688,37 @@ mod tests {
         assert!(next.publish_after(43, 43).is_err());
         next.publish_after(43, 44).unwrap();
         assert!(next.frame_pending(44).unwrap());
+    }
+
+    #[test]
+    fn preview_cursor_resets_for_replacement_display_until_first_frame() {
+        let mut session = None;
+        assert_eq!(
+            preview_cursor_for_display(&mut session, "display-a".into(), 41),
+            0
+        );
+        assert_eq!(
+            preview_cursor_for_display(&mut session, "display-a".into(), 41),
+            0
+        );
+        preview_cursor_delivered(&mut session, 1);
+        assert_eq!(
+            preview_cursor_for_display(&mut session, "display-a".into(), 1),
+            1
+        );
+
+        assert_eq!(
+            preview_cursor_for_display(&mut session, "display-b".into(), 1),
+            0
+        );
+        assert_eq!(
+            preview_cursor_for_display(&mut session, "display-b".into(), 1),
+            0
+        );
+        preview_cursor_delivered(&mut session, 2);
+        assert_eq!(
+            preview_cursor_for_display(&mut session, "display-b".into(), 2),
+            2
+        );
     }
 }
