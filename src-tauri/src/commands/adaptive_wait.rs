@@ -31,6 +31,17 @@ pub struct Wait {
 }
 
 pub type Sample = Vec<[u8; 3]>;
+pub enum Observation {
+    Frame(Sample),
+    Unchanged,
+    Missing,
+}
+
+impl From<Option<Sample>> for Observation {
+    fn from(sample: Option<Sample>) -> Self {
+        sample.map_or(Self::Missing, Self::Frame)
+    }
+}
 const CHANGE: f64 = 0.03;
 const MOTION: f64 = 0.01;
 impl Region {
@@ -133,9 +144,9 @@ impl Detector {
     }
 }
 
-pub fn replay(
+pub fn replay<T: Into<Observation>>(
     wait: Option<Wait>,
-    mut capture: impl FnMut(Region) -> Result<Option<Sample>, String>,
+    mut capture: impl FnMut(Region) -> Result<T, String>,
     mut input: impl FnMut() -> Result<u64, String>,
     mut cancelled: impl FnMut() -> Result<bool, String>,
     mut progress: impl FnMut(u64, Option<u64>, u64, u64),
@@ -146,7 +157,10 @@ pub fn replay(
         return input().map(|ms| Some((ms, 0)));
     };
     let region = w.region.ok_or("Выберите область")?;
-    let mut state = Detector::new(capture(region)?.ok_or("Нет исходного кадра")?);
+    let Observation::Frame(baseline) = capture(region)?.into() else {
+        return Err("Нет исходного кадра".into());
+    };
+    let mut state = Detector::new(baseline);
     if cancelled()? {
         return Ok(None);
     }
@@ -167,14 +181,18 @@ pub fn replay(
             return Ok(None);
         }
         let tick = clock();
-        let sample = capture(region);
+        let sample = capture(region).map(Into::into);
         let now = clock() - start;
         if cancelled()? {
             return Ok(None);
         }
-        // A missing frame cannot authorize input, even if the last frame was unchanged.
-        let fresh = matches!(sample, Ok(Some(_)));
-        let result = sample.and_then(|s| state.observe(w, now, s));
+        // A successful project probe can confirm the cached frame is still current.
+        // Only a new frame can provide another observation of a visual change.
+        let current = matches!(&sample, Ok(Observation::Frame(_) | Observation::Unchanged));
+        let result = sample.and_then(|s| match s {
+            Observation::Frame(pixels) => state.observe(w, now, Some(pixels)),
+            Observation::Unchanged | Observation::Missing => state.observe(w, now, None),
+        });
         if !matches!(result, Ok(false)) {
             eprintln!(
                 "[macro.wait] mode={:?} first_ms={:?} resets={} retries={retries} retry_ms={retry_ms} elapsed_ms={now} result={result:?}",
@@ -185,7 +203,7 @@ pub fn replay(
         }
         if retries < limit
             && now >= next_retry
-            && fresh
+            && current
             && !state.candidate
             && state.changed.is_none()
         {
@@ -355,6 +373,42 @@ mod tests {
             (vec![0], 500, Err("capture".into()))
         );
         assert_eq!(run(Mode::Change, 2, never, never, never, true).0, [0]);
+    }
+
+    #[test]
+    fn project_unchanged_allows_retry_but_does_not_confirm_change() {
+        use std::cell::Cell;
+        let time = Cell::new(0);
+        let mut taps = Vec::new();
+        let result = replay(
+            Some(Wait {
+                mode: Mode::Change,
+                retry_count: Some(2),
+                retry_interval_ms: Some(500),
+                timeout_ms: 3000,
+                ..wait()
+            }),
+            |_| {
+                Ok(match time.get() {
+                    0 => Observation::Frame(image(0)),
+                    600 | 1200 => Observation::Frame(image(100)),
+                    _ => Observation::Unchanged,
+                })
+            },
+            || {
+                taps.push(time.get());
+                Ok(0)
+            },
+            || Ok(false),
+            |_, _, _, _| {},
+            || time.get(),
+            |ms| {
+                time.set(time.get() + ms);
+                Ok(())
+            },
+        );
+        assert_eq!(taps, [0, 500]);
+        assert_eq!(result, Ok(Some((0, 1200))));
     }
 
     #[test]
