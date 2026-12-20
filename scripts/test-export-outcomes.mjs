@@ -187,12 +187,12 @@ for (const stage of ["opening including readiness", "replay"]) {
     saved.push(photoId);
     try {
       if (worker === 0 && job === 0) {
-        throw new Error("Meitu Android runtime lost: confirmation failed");
+        throw new Error("confirmation failed");
       }
       confirmed.push(actualPath);
       return true;
     } catch (error) {
-      if (shouldStopProjectRuntime(true, error.message)) runtimeFailed = true;
+      if (shouldStopProjectRuntime(error.message)) runtimeFailed = true;
       return false;
     }
   };
@@ -202,7 +202,8 @@ for (const stage of ["opening including readiness", "replay"]) {
   assert.equal(confirmed.length, 3);
   assert.ok(!confirmed.includes("C:\\project\\result-0.jpg"));
   assert.equal(runtimeFailed, false);
-  assert.equal(shouldStopProjectRuntime(false, "Meitu Android runtime lost: before save"), true);
+  assert.equal(shouldStopProjectRuntime("confirmation failed"), false);
+  assert.equal(shouldStopProjectRuntime("Meitu Android runtime lost: confirmation failed"), true);
 }
 
 console.log("Benchmark export outcome checks passed");

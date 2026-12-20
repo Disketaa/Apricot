@@ -7,6 +7,6 @@ export function findPersistedProjectExportPath(
   return project.photos.find((photo) => photo.id === photoId)?.processedPath;
 }
 
-export function shouldStopProjectRuntime(hostStored: boolean, message: string): boolean {
-  return !hostStored && message.includes("Meitu Android runtime lost:");
+export function shouldStopProjectRuntime(message: string): boolean {
+  return message.includes("Meitu Android runtime lost:");
 }

@@ -239,7 +239,7 @@ export async function runProjectScenarios(
         workerContexts.get(worker) ?? `worker_id=${worker} user_id=unknown display_id=unknown`;
       const outcome = classifyExportJobFailure(stage, hostStored, signal?.aborted === true);
       if (outcome.pendingCleanup) {
-        if (shouldStopProjectRuntime(hostStored, errorMessage(error))) runtimeFailed = true;
+        if (shouldStopProjectRuntime(errorMessage(error))) runtimeFailed = true;
         addLog(
           `[export] ${context} stage=${stage} photo=${photo.name} saved=true cleanup_pending=${errorMessage(error)}`
         );

@@ -286,6 +286,13 @@ pub async fn import_project_photos(
     .await
     .map_err(|e| e.to_string())?
 }
+
+fn cleanup_project_staging(source: &Path, staging_dir: Option<&Path>, preserve: bool) {
+    if !preserve && staging_dir == source.parent() {
+        let _ = fs::remove_file(source);
+    }
+}
+
 #[tauri::command]
 pub async fn save_project_result(
     project_id: String,
@@ -331,14 +338,34 @@ pub async fn save_project_result(
             return Err(error);
         }
         let persisted_path = base.join(&result).to_string_lossy().into_owned();
-        if let Ok(root) = root()
-            && let Err(error) = crate::commands::storage_hygiene::reconcile_export_journal_host_path(
-                &root,
-                &source,
-                &persisted_path,
-            )
-        {
-            eprintln!("[storage] project save could not update export journal: {error}");
+        let project_root = root();
+        let mut preserve_staging = false;
+        match &project_root {
+            Ok(root) => {
+                match crate::commands::storage_hygiene::reconcile_export_journal_host_path(
+                    root,
+                    &source,
+                    &persisted_path,
+                ) {
+                    Ok(true) => {}
+                    Ok(false) => {
+                        preserve_staging = true;
+                        eprintln!(
+                            "[storage] project export journal did not match; staging preserved"
+                        );
+                    }
+                    Err(error) => {
+                        preserve_staging = true;
+                        eprintln!(
+                            "[storage] project save could not update export journal: {error}"
+                        );
+                    }
+                }
+            }
+            Err(error) => {
+                preserve_staging = true;
+                eprintln!("[storage] project save could not resolve export journal: {error}");
+            }
         }
         if let Some(path) = previous
             .and_then(|path| checked_result(&base, &path).ok())
@@ -346,9 +373,13 @@ pub async fn save_project_result(
         {
             let _ = fs::remove_file(path);
         }
-        if Path::new(&source).parent() == Some(root()?.join(".meitu-temp").as_path()) {
-            let _ = fs::remove_file(&source);
-        }
+        let staging_dir = project_root
+            .as_ref()
+            .ok()
+            .map(|root| root.join(".meitu-temp"));
+        // A missing or failed journal reconciliation must leave the staging
+        // file available for recovery instead of deleting the only copy.
+        cleanup_project_staging(Path::new(&source), staging_dir.as_deref(), preserve_staging);
         let result = view(p);
         eprintln!(
             "[audit] photo.project_save_ms={}",
@@ -701,6 +732,21 @@ pub async fn open_project_folder(project_id: String) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn staging_is_preserved_when_journal_reconciliation_fails() -> Result<(), String> {
+        let directory = std::env::temp_dir().join(format!("apricot-staging-test-{}", unique_id()));
+        let staging = directory.join(".meitu-temp");
+        fs::create_dir_all(&staging).map_err(|e| e.to_string())?;
+        let source = staging.join("scenario.jpg");
+        fs::write(&source, b"export").map_err(|e| e.to_string())?;
+
+        cleanup_project_staging(&source, Some(&staging), true);
+        assert!(source.is_file());
+        cleanup_project_staging(&source, Some(&staging), false);
+        assert!(!source.exists());
+        fs::remove_dir_all(&directory).map_err(|e| e.to_string())
+    }
 
     #[test]
     fn favorite_files_follow_the_persisted_like_state() -> Result<(), String> {
