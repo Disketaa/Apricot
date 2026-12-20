@@ -66,8 +66,7 @@ pub fn canonical_media_path(android_user: u32, path: &str) -> Option<String> {
         }
         format!("/storage/emulated/{android_user}/{rest}")
     } else {
-        let rest = trimmed
-            .strip_prefix(&format!("/storage/emulated/{android_user}/"))?;
+        let rest = trimmed.strip_prefix(&format!("/storage/emulated/{android_user}/"))?;
         format!("/storage/emulated/{android_user}/{rest}")
     };
     // Reject traversal segments for any location.
@@ -134,7 +133,11 @@ pub fn extract_media_id_for_path(query_output: &str, canonical_path: &str) -> Op
         let id = row
             .split("_id=")
             .nth(1)
-            .map(|rest| rest.chars().take_while(|c| c.is_ascii_digit()).collect::<String>())
+            .map(|rest| {
+                rest.chars()
+                    .take_while(|c| c.is_ascii_digit())
+                    .collect::<String>()
+            })
             .filter(|id| !id.is_empty());
         let data = row
             .split("_data=")
@@ -248,7 +251,9 @@ pub fn load_export_journal(project_root: &Path) -> LoadedExportJournal {
         }
         let parsed = std::fs::read_to_string(&path)
             .map_err(|error| error.to_string())
-            .and_then(|text| serde_json::from_str::<ExportJournalEntry>(&text).map_err(|error| error.to_string()));
+            .and_then(|text| {
+                serde_json::from_str::<ExportJournalEntry>(&text).map_err(|error| error.to_string())
+            });
         match parsed {
             Ok(entry) => result.push((path, entry)),
             Err(error) => failures.push((path, error)),
@@ -377,7 +382,9 @@ pub struct PendingMediaCleanup {
 }
 
 fn pending_media_path(project_root: &Path) -> PathBuf {
-    project_root.join(".meitu-temp").join("pending-media-cleanup.json")
+    project_root
+        .join(".meitu-temp")
+        .join("pending-media-cleanup.json")
 }
 
 /// Record an unresolved MediaStore cleanup (deduplicated). Filesystem removal
@@ -409,9 +416,7 @@ pub fn record_pending_media_cleanup(
 /// Load pending MediaStore cleanups. Read/parse failures are reported as
 /// errors so the caller can log them; a corrupt list must not be silently
 /// truncated.
-pub fn load_pending_media_cleanup(
-    project_root: &Path,
-) -> Result<Vec<PendingMediaCleanup>, String> {
+pub fn load_pending_media_cleanup(project_root: &Path) -> Result<Vec<PendingMediaCleanup>, String> {
     match std::fs::read_to_string(pending_media_path(project_root)) {
         Ok(text) => serde_json::from_str(&text).map_err(|error| error.to_string()),
         Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
@@ -449,10 +454,7 @@ pub enum MediaRetryOutcome {
 
 /// Classify a retry attempt. A failed query is never treated as "row
 /// absent": only a successful query without a match proves the row is gone.
-pub fn classify_media_retry(
-    query_output: Option<&str>,
-    canonical_path: &str,
-) -> MediaRetryOutcome {
+pub fn classify_media_retry(query_output: Option<&str>, canonical_path: &str) -> MediaRetryOutcome {
     match query_output {
         None => MediaRetryOutcome::QueryFailed,
         Some(output) => match extract_media_id_for_path(output, canonical_path) {
@@ -497,9 +499,7 @@ pub fn plan_batch_cleanup(
             // Not MediaStore-deletable: filesystem removal only. Profile
             // isolation is preserved because canonicalization rejects
             // foreign profiles.
-            eprintln!(
-                "[storage] {path} not MediaStore-deletable, filesystem removal only"
-            );
+            eprintln!("[storage] {path} not MediaStore-deletable, filesystem removal only");
             plan.push(BatchDeletion {
                 remote_path: path.to_owned(),
                 canonical_path: path.to_owned(),
@@ -507,9 +507,8 @@ pub fn plan_batch_cleanup(
             });
             continue;
         };
-        let media_row = query_output.and_then(|output| {
-            extract_media_id_for_path(output, &canonical)
-        });
+        let media_row =
+            query_output.and_then(|output| extract_media_id_for_path(output, &canonical));
         plan.push(BatchDeletion {
             remote_path: path.to_owned(),
             canonical_path: canonical,
@@ -525,8 +524,12 @@ mod tests {
 
     #[test]
     fn recognizes_current_and_legacy_input_names() {
-        assert!(is_apricot_input_file_name("apricot_0_1797659536340240400.jpg"));
-        assert!(is_apricot_input_file_name("apricot_1_1797657773670973800.JPG"));
+        assert!(is_apricot_input_file_name(
+            "apricot_0_1797659536340240400.jpg"
+        ));
+        assert!(is_apricot_input_file_name(
+            "apricot_1_1797657773670973800.JPG"
+        ));
         assert!(is_apricot_input_file_name("apricot_1797637876395.jpg"));
         assert!(is_apricot_input_file_name("apricot_123.webp"));
         assert!(!is_apricot_input_file_name("MEITU_20261215_204218348.jpg"));
@@ -566,7 +569,9 @@ mod tests {
             "/storage/emulated/0/Pictures/Apricot/vacation.jpg".to_owned(),
             "/storage/emulated/0/Pictures/Apricot/apricot_0_1797727533016462200.jpg".to_owned(),
         ];
-        let tracked = vec!["/storage/emulated/0/Pictures/Apricot/apricot_0_1797727533016462200.jpg".to_owned()];
+        let tracked = vec![
+            "/storage/emulated/0/Pictures/Apricot/apricot_0_1797727533016462200.jpg".to_owned(),
+        ];
         let (candidates, skipped) = plan_orphan_sweep(&listing, 0, &tracked);
         assert_eq!(
             candidates,
@@ -583,8 +588,11 @@ mod tests {
         // Confirmed exports live in DCIM/Camera and MUST be MediaStore-
         // deletable: canonicalization is profile normalization only.
         assert_eq!(
-            canonical_media_path(10, "/data/media/10/DCIM/Camera/MEITU_20261218_201614706.jpg")
-                .as_deref(),
+            canonical_media_path(
+                10,
+                "/data/media/10/DCIM/Camera/MEITU_20261218_201614706.jpg"
+            )
+            .as_deref(),
             Some("/storage/emulated/10/DCIM/Camera/MEITU_20261218_201614706.jpg")
         );
         assert_eq!(
@@ -608,7 +616,10 @@ mod tests {
             canonical_media_path(10, "/data/media/11/Pictures/Apricot/apricot_2_1.jpg"),
             None
         );
-        assert_eq!(canonical_media_path(10, "/sdcard/Pictures/Apricot/x.jpg"), None);
+        assert_eq!(
+            canonical_media_path(10, "/sdcard/Pictures/Apricot/x.jpg"),
+            None
+        );
         assert_eq!(
             canonical_media_path(10, "/storage/emulated/11/DCIM/Camera/MEITU_1.jpg"),
             None
@@ -648,17 +659,11 @@ Row: 0 _id=1000008020, _data=/storage/emulated/10/Pictures/Apricot/dup.jpg
 Row: 1 _id=1000009000, _data=/storage/emulated/10/DCIM/Camera/dup.jpg
 ";
         assert_eq!(
-            extract_media_id_for_path(
-                output,
-                "/storage/emulated/10/DCIM/Camera/dup.jpg"
-            ),
+            extract_media_id_for_path(output, "/storage/emulated/10/DCIM/Camera/dup.jpg"),
             Some("1000009000".to_owned())
         );
         assert_eq!(
-            extract_media_id_for_path(
-                output,
-                "/storage/emulated/10/Pictures/Apricot/dup.jpg"
-            ),
+            extract_media_id_for_path(output, "/storage/emulated/10/Pictures/Apricot/dup.jpg"),
             Some("1000008020".to_owned())
         );
         assert_eq!(
@@ -684,7 +689,8 @@ Row: 1 _id=1000009000, _data=/storage/emulated/10/DCIM/Camera/dup.jpg
 
     #[test]
     fn journal_roundtrip_and_targeted_removal() {
-        let root = std::env::temp_dir().join(format!("apricot-journal-test-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("apricot-journal-test-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(root.join(".meitu-temp").join("journal"));
         let entry = ExportJournalEntry {
             worker: 2,
@@ -717,15 +723,11 @@ Row: 1 _id=1000009000, _data=/storage/emulated/10/DCIM/Camera/dup.jpg
         // Removing one worker's entry must preserve the other (an
         // unconfirmed export of a different worker stays recoverable), and
         // the same remote path under a different Android user never matches.
-        assert!(
-            remove_export_journal_entry(&root, 2, 11, &entry.remote_path).expect("remove")
-        );
+        assert!(remove_export_journal_entry(&root, 2, 11, &entry.remote_path).expect("remove"));
         let (loaded, _) = load_export_journal(&root);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].1, other);
-        assert!(
-            !remove_export_journal_entry(&root, 2, 11, &entry.remote_path).expect("remove")
-        );
+        assert!(!remove_export_journal_entry(&root, 2, 11, &entry.remote_path).expect("remove"));
         let _ = std::fs::remove_dir_all(root.join(".meitu-temp").join("journal"));
     }
 
@@ -811,7 +813,8 @@ Row: 1 _id=1000009000, _data=/storage/emulated/10/DCIM/Camera/dup.jpg
 
     #[test]
     fn pending_media_cleanup_roundtrip_and_dedup() {
-        let root = std::env::temp_dir().join(format!("apricot-media-pending-{}", std::process::id()));
+        let root =
+            std::env::temp_dir().join(format!("apricot-media-pending-{}", std::process::id()));
         let _ = std::fs::remove_dir_all(root.join(".meitu-temp"));
         record_pending_media_cleanup(&root, 10, "/storage/emulated/10/DCIM/a.jpg").expect("record");
         record_pending_media_cleanup(&root, 10, "/storage/emulated/10/DCIM/a.jpg").expect("dup");

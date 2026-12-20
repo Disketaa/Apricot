@@ -235,9 +235,8 @@ fn keep_meitu_open() -> bool {
     if KEEP_MEITU_OPEN_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
         return true;
     }
-    *KEEP_MEITU_OPEN_ENV.get_or_init(|| {
-        std::env::var("APRICOT_KEEP_MEITU_OPEN").as_deref() == Ok("1")
-    })
+    *KEEP_MEITU_OPEN_ENV
+        .get_or_init(|| std::env::var("APRICOT_KEEP_MEITU_OPEN").as_deref() == Ok("1"))
 }
 
 fn cleanup_batch_inputs() -> Result<(), String> {
@@ -293,9 +292,7 @@ fn run_batch_storage_cleanup(adb: &Path) -> Result<DeferredCleanupReport, String
         let exports: Vec<String> = entries
             .into_iter()
             .filter(|(_, entry)| {
-                entry.worker == worker::index()
-                    && entry.android_user == user
-                    && entry.host_verified
+                entry.worker == worker::index() && entry.android_user == user && entry.host_verified
             })
             .map(|(_, entry)| entry.remote_path)
             .collect();
@@ -311,15 +308,20 @@ fn run_batch_storage_cleanup(adb: &Path) -> Result<DeferredCleanupReport, String
         worker::root(adb, &query)
     };
     let query_output = query_result.ok();
-    let plan =
-        storage_hygiene::plan_batch_cleanup(user, &tracked, &deferred_exports, query_output.as_deref());
+    let plan = storage_hygiene::plan_batch_cleanup(
+        user,
+        &tracked,
+        &deferred_exports,
+        query_output.as_deref(),
+    );
     let mut report = DeferredCleanupReport {
         scheduled: plan.len(),
         ..Default::default()
     };
     let mut deleted_paths: Vec<String> = Vec::new();
     for deletion in plan {
-        let media_pending = query_output.is_none();        match remove_android_file(adb, &deletion.remote_path) {
+        let media_pending = query_output.is_none();
+        match remove_android_file(adb, &deletion.remote_path) {
             Ok(()) => {
                 match deletion.media_row.as_deref() {
                     Some(id) => {
@@ -378,9 +380,7 @@ fn run_batch_storage_cleanup(adb: &Path) -> Result<DeferredCleanupReport, String
     }
     if !deleted_paths.is_empty() {
         let mut batch = project_batch().lock().map_err(|error| error.to_string())?;
-        batch
-            .inputs
-            .retain(|path| !deleted_paths.contains(path));
+        batch.inputs.retain(|path| !deleted_paths.contains(path));
         batch
             .deferred_inputs
             .retain(|path| !deleted_paths.contains(path));
@@ -1094,44 +1094,45 @@ pub async fn confirm_meitu_project_export(
             } else if host_stored.unwrap_or(false) {
                 batch.mark_host_stored();
             }
-            let confirmed = confirm_pending_export_with(&mut batch, &worker::storage(), |remote| {
-                // Persist the verified-host + deletion-deferred state BEFORE
-                // the batch advances. The Android file is NOT deleted here;
-                // the coordinated batch teardown owns that duty.
-                let root = crate::commands::projects::root()?;
-                let updated = storage_hygiene::mark_export_journal_cleanup_deferred(
-                    &root,
-                    worker::index(),
-                    worker::user(),
-                    remote,
-                )?;
-                if !updated {
-                    // No journal entry exists (the pull-time record failed or
-                    // was unavailable): record a fresh durable entry so the
-                    // deletion duty survives a crash.
-                    storage_hygiene::record_export_journal(
+            let confirmed =
+                confirm_pending_export_with(&mut batch, &worker::storage(), |remote| {
+                    // Persist the verified-host + deletion-deferred state BEFORE
+                    // the batch advances. The Android file is NOT deleted here;
+                    // the coordinated batch teardown owns that duty.
+                    let root = crate::commands::projects::root()?;
+                    let updated = storage_hygiene::mark_export_journal_cleanup_deferred(
                         &root,
-                        &storage_hygiene::ExportJournalEntry {
-                            worker: worker::index(),
-                            android_user: worker::user(),
-                            remote_path: remote.to_owned(),
-                            token: format!(
-                                "confirm-{}-{}",
-                                worker::index(),
-                                std::time::SystemTime::now()
-                                    .duration_since(std::time::UNIX_EPOCH)
-                                    .map(|duration| duration.as_nanos())
-                                    .unwrap_or_default()
-                            ),
-                            expected_size: None,
-                            host_path: host_path.clone(),
-                            host_verified: true,
-                            cleanup_deferred: true,
-                        },
+                        worker::index(),
+                        worker::user(),
+                        remote,
                     )?;
-                }
-                Ok(())
-            })?;
+                    if !updated {
+                        // No journal entry exists (the pull-time record failed or
+                        // was unavailable): record a fresh durable entry so the
+                        // deletion duty survives a crash.
+                        storage_hygiene::record_export_journal(
+                            &root,
+                            &storage_hygiene::ExportJournalEntry {
+                                worker: worker::index(),
+                                android_user: worker::user(),
+                                remote_path: remote.to_owned(),
+                                token: format!(
+                                    "confirm-{}-{}",
+                                    worker::index(),
+                                    std::time::SystemTime::now()
+                                        .duration_since(std::time::UNIX_EPOCH)
+                                        .map(|duration| duration.as_nanos())
+                                        .unwrap_or_default()
+                                ),
+                                expected_size: None,
+                                host_path: host_path.clone(),
+                                host_verified: true,
+                                cleanup_deferred: true,
+                            },
+                        )?;
+                    }
+                    Ok(())
+                })?;
             eprintln!("[audit] photo.confirm_ms={}", confirmed);
             Ok(())
         })();
@@ -1348,7 +1349,9 @@ impl ShutdownConfig {
             .ok()
             .and_then(|v| v.parse::<u64>().ok())
             .unwrap_or(5);
-        Self { budget_secs: budget }
+        Self {
+            budget_secs: budget,
+        }
     }
 }
 
@@ -1964,11 +1967,16 @@ fn blocking_dialog_info(
             // Meitu's full-screen ad stops IMGMainActivity. Unlike a dialog it
             // owns a BASE_APPLICATION window, but needs the same Back action.
             if section.lines().next().is_some_and(|title| {
-                title.contains("com.mt.mtxx.mtxx/com.meitu.business.ads.core.activity.TemplateSplashActivity}")
+                title.contains(
+                    "com.mt.mtxx.mtxx/com.meitu.business.ads.core.activity.TemplateSplashActivity}",
+                )
             }) && section.contains("mViewVisibility=0x0")
                 && section.contains("mHasSurface=true")
             {
-                return Some((section.lines().next()?.trim().to_owned(), parse_window_frame(section)));
+                return Some((
+                    section.lines().next()?.trim().to_owned(),
+                    parse_window_frame(section),
+                ));
             }
             match classify_meitu_window(section) {
                 Some(MeituWindow::Dialog { title, frame }) => Some((title, frame)),
@@ -2057,26 +2065,30 @@ fn meitu_launch_screen(state: &CalibrationWindowState) -> Option<&'static str> {
     if state.editor_window.is_some() || state.blocking_dialog.is_some() {
         return None;
     }
-    state.scoped_dump.split("Window #").skip(1).find_map(|section| {
-        let title = section.lines().next()?;
-        if title.contains(" EXITING")
-            || !section.contains("mHasSurface=true")
-            || !section.contains("mViewVisibility=0x0")
-        {
-            return None;
-        }
-        if meitu_home_activity_section(section) {
-            return Some("MainActivity");
-        }
-        if title.split_whitespace().any(|part| {
-            part.trim_end_matches("}:")
-                == "com.mt.mtxx.mtxx/com.meitu.album.album2.ui.AlbumActivity"
-        }) && section.contains("ty=BASE_APPLICATION")
-        {
-            return Some("AlbumActivity");
-        }
-        None
-    })
+    state
+        .scoped_dump
+        .split("Window #")
+        .skip(1)
+        .find_map(|section| {
+            let title = section.lines().next()?;
+            if title.contains(" EXITING")
+                || !section.contains("mHasSurface=true")
+                || !section.contains("mViewVisibility=0x0")
+            {
+                return None;
+            }
+            if meitu_home_activity_section(section) {
+                return Some("MainActivity");
+            }
+            if title.split_whitespace().any(|part| {
+                part.trim_end_matches("}:")
+                    == "com.mt.mtxx.mtxx/com.meitu.album.album2.ui.AlbumActivity"
+            }) && section.contains("ty=BASE_APPLICATION")
+            {
+                return Some("AlbumActivity");
+            }
+            None
+        })
 }
 
 // Leave the previous editor with worker-scoped input while retaining the
@@ -3175,12 +3187,12 @@ fn save_project_scenario_photo(
                             remote_path: remote.to_owned(),
                             token: token.clone(),
                             expected_size: Some(size),
-                        host_path: None,
-                        host_verified: false,
-                        cleanup_deferred: false,
-                    },
-                )
-                .map_err(|error| format!("Export journal write failed: {error}"))?;
+                            host_path: None,
+                            host_verified: false,
+                            cleanup_deferred: false,
+                        },
+                    )
+                    .map_err(|error| format!("Export journal write failed: {error}"))?;
                 }
                 eprintln!(
                     "[audit] {} export.save_and_wait_ms={}",
@@ -5376,7 +5388,7 @@ mod meitu_window_tests {
         // failed with "requires verified host storage" while the pending
         // export was preserved forever.
         let contract = |host_stored: Option<bool>| -> (bool, Option<String>) {
-        let mut batch = ProjectBatch {
+            let mut batch = ProjectBatch {
                 export: Some("/data/media/10/DCIM/export.jpg".into()),
                 export_pending: false,
                 host_stored: false,
@@ -5487,15 +5499,13 @@ mod meitu_window_tests {
         // reconciliation persists the deletion duty and confirms the batch
         // without touching Android. No filesystem closures exist here by
         // construction.
-        reconcile_project_session_export_with(&mut batch, "/data/media/10", |_| Ok(()))
-            .unwrap();
+        reconcile_project_session_export_with(&mut batch, "/data/media/10", |_| Ok(())).unwrap();
         assert!(!batch.export_blocked());
         assert!(!batch.host_stored);
         assert!(batch.export.is_none());
         assert_eq!(batch.confirmed_exports, 1);
         // A second reconciliation is idempotent: nothing pending anymore.
-        reconcile_project_session_export_with(&mut batch, "/data/media/10", |_| Ok(()))
-            .unwrap();
+        reconcile_project_session_export_with(&mut batch, "/data/media/10", |_| Ok(())).unwrap();
         assert_eq!(batch.confirmed_exports, 1);
     }
 
@@ -5536,10 +5546,7 @@ mod meitu_window_tests {
             let previous = batch.inputs.remove(0);
             batch.deferred_inputs.push(previous);
         }
-        assert_eq!(
-            batch.inputs,
-            vec!["/data/media/10/Pictures/Apricot/b.jpg"]
-        );
+        assert_eq!(batch.inputs, vec!["/data/media/10/Pictures/Apricot/b.jpg"]);
         assert_eq!(
             batch.deferred_inputs,
             vec!["/data/media/10/Pictures/Apricot/a.jpg"]
@@ -5588,10 +5595,17 @@ mod meitu_window_tests {
         let exports = vec![batch.export.clone().unwrap()];
         let plan = storage_hygiene::plan_batch_cleanup(10, &tracked, &exports, Some(""));
         assert_eq!(plan.len(), 4);
-        let mut planned: Vec<&str> = plan.iter().map(|deletion| deletion.remote_path.as_str()).collect();
+        let mut planned: Vec<&str> = plan
+            .iter()
+            .map(|deletion| deletion.remote_path.as_str())
+            .collect();
         planned.sort_unstable();
         planned.dedup();
-        assert_eq!(planned.len(), 4, "each tracked path is planned exactly once");
+        assert_eq!(
+            planned.len(),
+            4,
+            "each tracked path is planned exactly once"
+        );
     }
 
     #[test]
@@ -5703,18 +5717,32 @@ mod meitu_window_tests {
         let editor = scoped_window(1, 0, 21, ACTIVITY, "BASE_APPLICATION", "0,0,374,805");
         let stopped = editor.replace("mHasSurface=true", "mHasSurface=false");
         let splash = scoped_window(
-            0, 0, 21,
+            0,
+            0,
+            21,
             "com.mt.mtxx.mtxx/com.meitu.business.ads.core.activity.TemplateSplashActivity",
-            "BASE_APPLICATION", "0,0,374,805",
+            "BASE_APPLICATION",
+            "0,0,374,805",
         );
         let inspect = |dump: &str| calibration_window_from_dump(dump, 21, 0, true);
         let blocked = inspect(&format!("{splash}\n{stopped}"));
         assert!(!blocked.editor_surface);
         assert_eq!(blocked.state, EditorState::EditorBlockedByDialog);
-        assert!(blocked.blocking_dialog.unwrap().contains("TemplateSplashActivity"));
+        assert!(
+            blocked
+                .blocking_dialog
+                .unwrap()
+                .contains("TemplateSplashActivity")
+        );
         let hidden = splash.replace("mHasSurface=true", "mHasSurface=false");
-        assert_eq!(inspect(&format!("{hidden}\n{stopped}")).state, EditorState::EditorInitializing);
-        assert_eq!(inspect(&format!("{hidden}\n{editor}")).state, EditorState::EditorReady);
+        assert_eq!(
+            inspect(&format!("{hidden}\n{stopped}")).state,
+            EditorState::EditorInitializing
+        );
+        assert_eq!(
+            inspect(&format!("{hidden}\n{editor}")).state,
+            EditorState::EditorReady
+        );
     }
 
     #[test]
@@ -5934,7 +5962,8 @@ mod meitu_window_tests {
 
         let dialog = scoped_window(1, 10, 4, ACTIVITY, "APPLICATION", "37,319,337,485")
             .replace("ty=APPLICATION", "ty=APPLICATION fl=DIM_BEHIND");
-        let blocked_album = calibration_window_from_dump(&format!("{dialog}\n{album}"), 4, 10, true);
+        let blocked_album =
+            calibration_window_from_dump(&format!("{dialog}\n{album}"), 4, 10, true);
         assert_eq!(meitu_launch_screen(&blocked_album), None);
     }
 

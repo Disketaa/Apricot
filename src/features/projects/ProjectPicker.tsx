@@ -1,11 +1,6 @@
 import { BenchmarkWorkspace } from "@features/benchmark/BenchmarkWorkspace";
 import { MeituMacroPanel } from "@features/meitu/MeituMacroPanel";
-import {
-  createProject,
-  deleteProject,
-  listProjects,
-  openMeituConsent,
-} from "@shared/lib/tauri";
+import { createProject, deleteProject, listProjects, openMeituConsent } from "@shared/lib/tauri";
 import type { Project } from "@shared/types";
 import {
   StudioButton,

@@ -2,8 +2,8 @@ use std::{
     cell::Cell,
     path::Path,
     sync::{
-        atomic::{AtomicU32, Ordering},
         Mutex,
+        atomic::{AtomicU32, Ordering},
     },
     time::Duration,
 };
@@ -392,16 +392,20 @@ mod tests {
     #[test]
     fn rejects_ambiguous_or_unowned_profiles() {
         assert!(discover_profile(&users(&(managed(10) + &managed(11))), "ApricotBatch").is_err());
-        assert!(discover_profile(
-            &users(&managed(10).replace("parentId=0", "parentId=5")),
-            "ApricotBatch"
-        )
-        .is_err());
-        assert!(discover_profile(
-            &users(&managed(10).replace("profile.MANAGED", "full.SECONDARY")),
-            "ApricotBatch"
-        )
-        .is_err());
+        assert!(
+            discover_profile(
+                &users(&managed(10).replace("parentId=0", "parentId=5")),
+                "ApricotBatch"
+            )
+            .is_err()
+        );
+        assert!(
+            discover_profile(
+                &users(&managed(10).replace("profile.MANAGED", "full.SECONDARY")),
+                "ApricotBatch"
+            )
+            .is_err()
+        );
         assert!(discover_profile("unexpected output", "ApricotBatch").is_err());
     }
 
