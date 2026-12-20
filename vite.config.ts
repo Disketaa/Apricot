@@ -1,11 +1,24 @@
 import path from "path";
+import { execFileSync } from "node:child_process";
 import tailwindcss from "@tailwindcss/vite";
 import react from "@vitejs/plugin-react";
 import { defineConfig } from "vite";
 
 const host = process.env.TAURI_DEV_HOST;
+const commit = (() => {
+  try {
+    return execFileSync("git", ["rev-parse", "--short=12", "HEAD"], {
+      cwd: import.meta.dirname,
+      encoding: "utf8",
+      stdio: ["ignore", "pipe", "ignore"],
+    }).trim();
+  } catch {
+    return "unavailable";
+  }
+})();
 
 export default defineConfig(async () => ({
+  define: { "import.meta.env.VITE_APRICOT_COMMIT": JSON.stringify(commit) },
   plugins: [react(), tailwindcss()],
   resolve: {
     alias: {

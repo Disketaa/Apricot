@@ -6,6 +6,7 @@ pub async fn store_benchmark_export(
     source: String,
     run_id: String,
     worker: usize,
+    job_id: usize,
 ) -> Result<String, String> {
     use tauri::Manager;
     tauri::async_runtime::spawn_blocking(move || {
@@ -32,13 +33,56 @@ pub async fn store_benchmark_export(
             .extension()
             .and_then(|ext| ext.to_str())
             .unwrap_or("jpg");
-        let target = directory.join(format!("worker_{worker}.{extension}"));
-        if std::fs::rename(source_path, &target).is_err() {
-            std::fs::copy(source_path, &target).map_err(|e| e.to_string())?;
-            let _ = std::fs::remove_file(source_path);
-        }
+        let target = directory.join(format!("job_{job_id}_worker_{worker}.{extension}"));
+        store_output(source_path, &target)?;
         Ok(target.to_string_lossy().into_owned())
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+fn store_output(source_path: &Path, target: &Path) -> Result<(), String> {
+    let mut input = std::fs::File::open(source_path).map_err(|e| e.to_string())?;
+    let mut output = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(target)
+        .map_err(|e| e.to_string())?;
+    if let Err(error) = std::io::copy(&mut input, &mut output) {
+        drop(output);
+        let _ = std::fs::remove_file(target);
+        return Err(error.to_string());
+    }
+    drop(output);
+    drop(input);
+    let _ = std::fs::remove_file(source_path);
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn existing_output_is_never_overwritten() {
+        let directory = std::env::temp_dir().join(format!(
+            "apricot-output-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory).unwrap();
+        let source = directory.join("source.jpg");
+        let target = directory.join("job_1_worker_0.jpg");
+        std::fs::write(&source, b"new").unwrap();
+        std::fs::write(&target, b"original").unwrap();
+        assert!(store_output(&source, &target).is_err());
+        assert_eq!(std::fs::read(&target).unwrap(), b"original");
+        assert_eq!(std::fs::read(&source).unwrap(), b"new");
+        std::fs::remove_file(source).unwrap();
+        std::fs::remove_file(target).unwrap();
+        std::fs::remove_dir(directory).unwrap();
+    }
 }

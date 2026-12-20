@@ -258,11 +258,53 @@ struct ProjectBatch {
     inputs: Vec<String>,
     export: Option<String>,
     export_pending: bool,
+    editor_active: bool,
+    opening: bool,
+    confirmed_exports: usize,
+    recovery_used: bool,
 }
 
 impl ProjectBatch {
     fn export_blocked(&self) -> bool {
         self.export_pending || self.export.is_some()
+    }
+
+    fn ensure_open_allowed(&self) -> Result<(), String> {
+        if self.export_blocked() {
+            Err("Meitu: an unconfirmed export remains for recovery".into())
+        } else if self.editor_active {
+            Err("Meitu: the previous editor has not been confirmed".into())
+        } else {
+            Ok(())
+        }
+    }
+
+    fn begin_open(&mut self) -> Result<(), String> {
+        self.ensure_open_allowed()?;
+        self.editor_active = true;
+        self.opening = true;
+        Ok(())
+    }
+
+    fn confirm_export(&mut self) {
+        self.export = None;
+        self.export_pending = false;
+        self.editor_active = false;
+        self.opening = false;
+        self.confirmed_exports += 1;
+        self.recovery_used = false;
+    }
+
+    fn begin_cold_recovery(&mut self) -> Result<(), String> {
+        if self.export_blocked()
+            || !self.opening
+            || self.confirmed_exports == 0
+            || self.recovery_used
+        {
+            return Err("Meitu: cold recovery is not safe for this worker".into());
+        }
+        self.recovery_used = true;
+        Ok(())
     }
 }
 
@@ -271,6 +313,10 @@ const fn empty_batch() -> std::sync::Mutex<ProjectBatch> {
         inputs: Vec::new(),
         export: None,
         export_pending: false,
+        editor_active: false,
+        opening: false,
+        confirmed_exports: 0,
+        recovery_used: false,
     })
 }
 static PROJECT_BATCHES: [std::sync::Mutex<ProjectBatch>; worker::MAX_WORKERS] =
@@ -324,6 +370,13 @@ fn prepare_project_session(adb: &Path) -> Result<String, String> {
     eprintln!("[audit] batch.stop_ms={}", phase.elapsed().as_millis());
     let phase = Instant::now();
     clear_meitu_session_temp(adb, worker::user())?;
+    {
+        let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
+        batch.editor_active = false;
+        batch.opening = false;
+        batch.confirmed_exports = 0;
+        batch.recovery_used = false;
+    }
     eprintln!("[audit] batch.clear_ms={}", phase.elapsed().as_millis());
     Ok(before)
 }
@@ -484,8 +537,7 @@ pub async fn confirm_meitu_project_export(project_worker: Option<usize>) -> Resu
                 "[audit] photo.confirm_cleanup_ms={}",
                 started.elapsed().as_millis()
             );
-            batch.export = None;
-            batch.export_pending = false;
+            batch.confirm_export();
             Ok(())
         })();
         result.map_err(|error| {
@@ -499,16 +551,53 @@ pub async fn confirm_meitu_project_export(project_worker: Option<usize>) -> Resu
 }
 
 #[tauri::command]
+pub async fn recover_meitu_project_open(project_worker: Option<usize>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _scope = worker::enter_project(project_worker)?;
+        let _operation = worker::operation(&MEITU_OPERATION)
+            .try_lock()
+            .map_err(|_| "Meitu operation already in progress")?;
+        let _system = lock_system_operation(false)?;
+        let adb = adb_path()?;
+        worker::require_profile()?;
+        check_project_transport(&adb)?;
+        if keep_meitu_open() {
+            return Err("Meitu: cold recovery is disabled while keeping Meitu open".into());
+        }
+        project_batch()
+            .lock()
+            .map_err(|e| e.to_string())?
+            .begin_cold_recovery()?;
+        let started = Instant::now();
+        force_stop_meitu().map_err(project_command_error)?;
+        let (display, _) = ensure_display(&adb).map_err(project_command_error)?;
+        check_project_runtime()?;
+        {
+            let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
+            batch.editor_active = false;
+            batch.opening = false;
+        }
+        Ok(format!(
+            "worker_id={} user_id={} display_id={display} cold recovery_ms={}",
+            worker::index(),
+            worker::user(),
+            started.elapsed().as_millis()
+        ))
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+#[tauri::command]
 pub async fn finish_meitu_project_batch(project_worker: Option<usize>) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _scope = worker::enter_project(project_worker)?;
         let _operation = worker::operation(&MEITU_OPERATION)
             .try_lock()
             .map_err(|_| "Meitu operation already in progress")?;
-        ensure_other_workers_idle()?;
-        let _system = PROJECT_SYSTEM_OPERATION.try_write().map_err(|_| {
-            "Cannot finish Meitu batch while another operation is active".to_string()
-        })?;
+        // Project displays, Android users and tracked input files belong to
+        // this worker. The shared side still excludes system-wide operations.
+        let _system = lock_system_operation(false)?;
         let adb = adb_path()?;
         if worker::index() != 0 && worker::user() == 0 {
             return Ok(String::new());
@@ -1373,6 +1462,19 @@ fn hierarchy_ui_status(xml: Option<&str>) -> Result<MacroEditorUi, String> {
         .ok_or_else(|| "hierarchy unavailable or timed out".into())
 }
 
+fn hierarchy_fallback_allows(loading: bool, hierarchy_failed: bool) -> bool {
+    !(loading && hierarchy_failed)
+}
+
+fn hierarchy_windows_pending(error: &str, display: u32) -> bool {
+    let message =
+        format!("java.lang.IllegalStateException: No accessibility windows on display {display}");
+    !android_runtime_lost(error)
+        && error
+            .lines()
+            .any(|line| line.trim_end().ends_with(&message))
+}
+
 fn editor_state_after_hierarchy(
     window_state: EditorState,
     hierarchy: &Result<MacroEditorUi, String>,
@@ -1399,10 +1501,11 @@ fn synchronous_hierarchy_and_frame<H, F>(
     worker_id: usize,
     target: Option<(u32, u32, String)>,
     inspect: impl FnOnce(usize, Option<(u32, u32, String)>) -> H,
-    capture: impl FnOnce() -> F,
+    capture: impl FnOnce(&H) -> F,
 ) -> (H, F) {
     let hierarchy = inspect(worker_id, target);
-    (hierarchy, capture())
+    let frame = capture(&hierarchy);
+    (hierarchy, frame)
 }
 
 fn inspect_macro_editor_ui(
@@ -1411,11 +1514,17 @@ fn inspect_macro_editor_ui(
     worker_id: usize,
     target: Option<(u32, u32, String)>,
 ) -> (Result<MacroEditorUi, String>, Option<String>) {
+    let display = target.as_ref().map(|(display, _, _)| *display);
     match target
         .ok_or_else(|| "hierarchy has no matching display".to_string())
         .and_then(|target| read_macro_editor_ui_for_target(adb, timeout, worker_id, target))
     {
         Ok(xml) => (hierarchy_ui_status(Some(&xml)), Some(xml)),
+        // WindowManager can see the editor before accessibility publishes its
+        // windows. Keep checking readiness within the original deadline.
+        Err(error) if display.is_some_and(|id| hierarchy_windows_pending(&error, id)) => {
+            (Ok(MacroEditorUi::Loading), None)
+        }
         Err(error) => (Err(error), None),
     }
 }
@@ -1770,6 +1879,9 @@ fn save_project_scenario_photo(
         let batch = project_batch().lock().map_err(|e| e.to_string())?;
         if batch.export_blocked() {
             return Err("Meitu: an unconfirmed export remains for recovery".into());
+        }
+        if batch.opening {
+            return Err("Meitu: editor opening has not completed".into());
         }
     }
     let labels = ["Сохранить", "Save"];
@@ -2247,6 +2359,9 @@ pub async fn open_photo_in_meitu(
         // exclusive write side.
         let _system = lock_system_operation(!project_scenario)?;
         worker::require_profile()?;
+        if project_scenario {
+            project_batch().lock().map_err(|e| e.to_string())?.ensure_open_allowed()?;
+        }
         if small && !project_scenario {
             meitu_live_capture::reset_preview(capture_session_id.as_deref().ok_or(
                 "Для сценария требуется активная сессия захвата Meitu",
@@ -2435,6 +2550,9 @@ pub async fn open_photo_in_meitu(
             None
         };
         let intent_started = std::time::Instant::now();
+        if project_scenario {
+            project_batch().lock().map_err(|e| e.to_string())?.begin_open()?;
+        }
         diag(&format!(
             "{} Activity start uri={content_uri}", worker_context()
         ));
@@ -2506,7 +2624,6 @@ pub async fn open_photo_in_meitu(
             let mut last_unmet_condition = "IMGMainActivity not observed".to_string();
             let mut hierarchy_error = None;
             let mut last_ui_loading = false;
-            let mut hierarchy_observed_ready = false;
             let mut captured_ui_states = [false; 3];
             let mut consecutive_loading = 0usize;
             let mut next_poll = Instant::now();
@@ -2574,7 +2691,6 @@ pub async fn open_photo_in_meitu(
                         }
 
                         if let Some(dialog) = state.blocking_dialog.as_deref() {
-                            hierarchy_observed_ready = false;
                             last_confirmed_state = EditorState::EditorBlockedByDialog;
                             last_unmet_condition = format!("close blocking dialog: {dialog}");
                             log_editor_state(
@@ -2605,7 +2721,6 @@ pub async fn open_photo_in_meitu(
                         }
 
                         if previous_editor.is_some() && state.editor_window == previous_editor {
-                            hierarchy_observed_ready = false;
                             previous = None;
                             continue;
                         }
@@ -2613,7 +2728,6 @@ pub async fn open_photo_in_meitu(
                             state.state,
                             EditorState::EditorMissing | EditorState::EditorInitializing
                         ) {
-                            hierarchy_observed_ready = false;
                             previous = None;
                             continue;
                         }
@@ -2666,7 +2780,6 @@ pub async fn open_photo_in_meitu(
                                     })
                                 }
                                 };
-                                let hierarchy_was_ready = hierarchy_observed_ready;
                                 let worker_id = worker::index();
                                 let target = hierarchy_target();
                                 let ui_timeout = deadline.saturating_duration_since(Instant::now())
@@ -2677,7 +2790,12 @@ pub async fn open_photo_in_meitu(
                                     let (hierarchy, sample) = synchronous_hierarchy_and_frame(
                                         worker_id, target,
                                         |worker_id, target| inspect_macro_editor_ui(&adb, ui_timeout, worker_id, target),
-                                        capture_sample,
+                                        |(status, _)| match status {
+                                            Ok(MacroEditorUi::Loading | MacroEditorUi::RestoreDialog) => None,
+                                            Err(error) if last_ui_loading || (project_scenario && android_runtime_lost(error)) => None,
+                                            _ if Instant::now() >= deadline => None,
+                                            _ => capture_sample(),
+                                        },
                                     );
                                     (Some(hierarchy), sample)
                                 } else {
@@ -2729,7 +2847,6 @@ pub async fn open_photo_in_meitu(
                                         editor_state_after_hierarchy(state.state, &hierarchy);
                                     match hierarchy {
                                         Ok(MacroEditorUi::RestoreDialog) => {
-                                            hierarchy_observed_ready = false;
                                             last_ui_loading = false;
                                             last_unmet_condition = "restore dialog is visible".into();
                                             log_editor_state(
@@ -2759,7 +2876,6 @@ pub async fn open_photo_in_meitu(
                                             continue;
                                         }
                                         Ok(MacroEditorUi::Loading) => {
-                                            hierarchy_observed_ready = false;
                                             last_ui_loading = true;
                                             last_confirmed_state = EditorState::EditorInitializing;
                                             last_unmet_condition = "editor UI controls are loading".into();
@@ -2767,7 +2883,6 @@ pub async fn open_photo_in_meitu(
                                             continue;
                                         }
                                         Ok(MacroEditorUi::Ready) => {
-                                            hierarchy_observed_ready = true;
                                             last_ui_loading = false;
                                             last_unmet_condition = if project_scenario {
                                                 "waiting for stable editor frame".into()
@@ -2788,11 +2903,8 @@ pub async fn open_photo_in_meitu(
                                     }
                                 }
                                 preview_checkpoint = checkpoint;
-                                // A concurrent sample is usable only after an earlier
-                                // hierarchy confirmed the editor controls were ready.
-                                if !hierarchy_was_ready && hierarchy_error.is_none() {
-                                    previous = None;
-                                    continue;
+                                if !hierarchy_fallback_allows(last_ui_loading, hierarchy_error.is_some()) {
+                                    return Err(format!("Meitu: editor controls were still loading when hierarchy failed: {}", hierarchy_error.as_deref().unwrap_or("unknown hierarchy error")));
                                 }
                                 let Some((sequence, patch)) = sample.filter(|(_, patch)| project_scenario || macro_photo_patch_is_ready(patch)) else {
                                     if hierarchy_error.is_none() {
@@ -2832,7 +2944,6 @@ pub async fn open_photo_in_meitu(
                                 previous = Some((f, sequence, patch));
                             }
                             Some(f) => {
-                                hierarchy_observed_ready = false;
                                 last_actual = Some((f[2] - f[0], f[3] - f[1]));
                                 let message = format!(
                                     "{} размер Android-области Meitu: ожидался {}x{}, фактический {}x{}, surface={}, frame={f:?}",
@@ -2872,13 +2983,11 @@ pub async fn open_photo_in_meitu(
                                 previous = None;
                             }
                             None => {
-                                hierarchy_observed_ready = false;
                                 previous = None;
                             }
                         }
                     }
                     Err(e) => {
-                        hierarchy_observed_ready = false;
                         if project_scenario && android_runtime_lost(&e) {
                             return Err(project_command_error(e));
                         }
@@ -2942,6 +3051,9 @@ pub async fn open_photo_in_meitu(
                 }
             }
             eprintln!("[audit] photo.previous_cleanup_ms={} photo.open_total_ms={}", phase.elapsed().as_millis(), open_started.elapsed().as_millis());
+            if project_scenario {
+                project_batch().lock().map_err(|e| e.to_string())?.opening = false;
+            }
             return Ok(MeituProcessResult { processed_path: None, logs, readiness_ms: Some(readiness_ms) });
         }
 
@@ -3361,6 +3473,9 @@ pub struct ReplayStepProgress {
     completed: bool,
     project_worker: Option<usize>,
     run_id: Option<String>,
+    input_ms: Option<u64>,
+    delay_ms: Option<u64>,
+    frame_wait_ms: Option<u64>,
 }
 
 #[derive(Default)]
@@ -3496,6 +3611,9 @@ pub async fn replay_meitu_macro(
         let adb = adb_path()?;
         if project_worker.is_some() {
             check_project_transport(&adb)?;
+            if project_batch().lock().map_err(|e| e.to_string())?.opening {
+                return Err("Meitu: editor opening has not completed".into());
+            }
         }
         let replay = ActiveReplay::start(run_id.clone())?;
         let replay_started = Instant::now();
@@ -3522,6 +3640,9 @@ pub async fn replay_meitu_macro(
                     completed: false,
                     project_worker,
                     run_id: run_id.clone(),
+                    input_ms: None,
+                    delay_ms: None,
+                    frame_wait_ms: None,
                 });
             }
             let delay = Duration::from_millis(step.delay_ms);
@@ -3633,6 +3754,9 @@ pub async fn replay_meitu_macro(
                     completed: true,
                     project_worker,
                     run_id: run_id.clone(),
+                    input_ms: Some(input_ms as u64),
+                    delay_ms: Some(delay_ms as u64),
+                    frame_wait_ms: Some(0),
                 });
             }
             completed += step.planned_ms();
@@ -3772,6 +3896,63 @@ mod meitu_window_tests {
         let other = ProjectBatch::default();
         assert!(failed.export_blocked());
         assert!(!other.export_blocked());
+        assert!(failed.ensure_open_allowed().is_err());
+        assert!(other.ensure_open_allowed().is_ok());
+        let unconfirmed = ProjectBatch {
+            export: Some("/worker/output.jpg".into()),
+            ..Default::default()
+        };
+        assert!(unconfirmed.ensure_open_allowed().is_err());
+        let unsaved = ProjectBatch {
+            editor_active: true,
+            ..Default::default()
+        };
+        assert!(unsaved.ensure_open_allowed().is_err());
+    }
+
+    #[test]
+    fn project_batch_reopens_only_after_export_confirmation() {
+        let mut batch = ProjectBatch::default();
+        assert!(batch.begin_open().is_ok());
+        assert!(batch.begin_open().is_err());
+        batch.export_pending = true;
+        batch.export = Some("/worker/output.jpg".into());
+        assert!(batch.begin_open().is_err());
+        batch.confirm_export();
+        assert!(batch.begin_open().is_ok());
+    }
+
+    #[test]
+    fn cold_recovery_requires_confirmed_export_and_failed_open() {
+        let mut batch = ProjectBatch::default();
+        batch.begin_open().unwrap();
+        assert!(batch.begin_cold_recovery().is_err());
+        batch.export_pending = true;
+        assert!(batch.begin_cold_recovery().is_err());
+        batch.confirm_export();
+        assert!(batch.begin_cold_recovery().is_err());
+        batch.begin_open().unwrap();
+        assert!(batch.begin_cold_recovery().is_ok());
+        assert!(batch.begin_cold_recovery().is_err());
+    }
+
+    #[test]
+    fn hierarchy_error_does_not_override_observed_loading() {
+        assert!(!hierarchy_fallback_allows(true, true));
+        assert!(hierarchy_fallback_allows(false, true));
+        assert!(hierarchy_fallback_allows(false, false));
+    }
+
+    #[test]
+    fn missing_accessibility_windows_only_marks_the_target_display_as_loading() {
+        let error = "worker_id=1 user_id=10 display_id=100 hierarchy timed_out=false duration_ms=815 exit=Some(137): [hierarchy.error] display_id=100 worker_id=1 user_id=10 stage=dump elapsed_ns=18493100 error=java.lang.IllegalStateException: No accessibility windows on display 100\r\nKilled";
+        assert!(hierarchy_windows_pending(error, 100));
+        assert!(!hierarchy_windows_pending(error, 10));
+        assert!(!hierarchy_windows_pending("exit=Some(137): Killed", 100));
+        assert!(!hierarchy_windows_pending(
+            &format!("{error}\nerror: device offline"),
+            100
+        ));
     }
 
     #[test]
@@ -3900,7 +4081,7 @@ mod meitu_window_tests {
                 inspected.set(true);
                 (worker, target)
             },
-            || {
+            |_| {
                 assert!(inspected.get());
                 42
             },
@@ -3911,7 +4092,7 @@ mod meitu_window_tests {
             3,
             Some((15, 12, "worker-3.jar".into())),
             |worker, target| (worker, target),
-            || (),
+            |_| (),
         );
         assert_eq!(next, (3, Some((15, 12, "worker-3.jar".into()))));
     }

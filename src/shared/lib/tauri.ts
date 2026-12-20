@@ -75,6 +75,8 @@ export const prepareMeituProjectBatch = (projectWorkers: number[]) =>
   loggedInvoke<string[]>("prepare_meitu_project_batch", { projectWorkers });
 export const confirmMeituProjectExport = (projectWorker: number) =>
   loggedInvoke<void>("confirm_meitu_project_export", { projectWorker });
+export const recoverMeituProjectOpen = (projectWorker: number) =>
+  loggedInvoke<string>("recover_meitu_project_open", { projectWorker });
 export const finishMeituProjectBatch = (projectWorker: number) =>
   loggedInvoke<string>("finish_meitu_project_batch", { projectWorker });
 
@@ -173,6 +175,9 @@ interface ReplayStepProgress {
   completed: boolean;
   projectWorker: number | null;
   runId: string | null;
+  inputMs: number | null;
+  delayMs: number | null;
+  frameWaitMs: number | null;
 }
 
 export const cancelMeituReplay = (options: { projectWorker?: number; runId?: string } = {}) =>
@@ -211,8 +216,8 @@ export const getMacroReferencePhoto = () => loggedInvoke<string>("macro_referenc
 // means the cached frame is unchanged; errors mean the display is gone.
 export const getBenchmarkPreviewFrame = (projectWorker: number, lastSequence: number) =>
   invoke<ArrayBuffer>("benchmark_preview_frame", { projectWorker, lastSequence });
-export const storeBenchmarkExport = (source: string, runId: string, worker: number) =>
-  loggedInvoke<string>("store_benchmark_export", { source, runId, worker });
+export const storeBenchmarkExport = (source: string, runId: string, worker: number, jobId: number) =>
+  loggedInvoke<string>("store_benchmark_export", { source, runId, worker, jobId });
 
 export interface BenchmarkTelemetry {
   elapsedSeconds: number;

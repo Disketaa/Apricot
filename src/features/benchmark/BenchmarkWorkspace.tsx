@@ -53,7 +53,7 @@ const referenceFileName = (path: string): string => {
 };
 
 const formatSummary = (result: BenchmarkRunResult): string => {
-  const parts = [`Завершено воркеров: ${result.completed} из ${result.workers}`];
+  const parts = [`Завершено фото: ${result.completed} из ${result.photos}`];
   if (result.cancelled) parts.push("замер отменён");
   if (result.failures.length) parts.push(`ошибок: ${result.failures.length}`);
   if (result.resultPaths[0])
@@ -84,6 +84,7 @@ export function BenchmarkWorkspace() {
   const [referencePath, setReferencePath] = useState<string | null>(null);
   const [referenceError, setReferenceError] = useState("");
   const [workerCount, setWorkerCount] = useState(loadWorkerCount);
+  const [photoCount, setPhotoCount] = useState(1);
   const [running, setRunning] = useState(false);
   const [activeWorkers, setActiveWorkers] = useState(0);
   const [workerStates, setWorkerStates] = useState<BenchmarkWorkerState[]>([]);
@@ -117,6 +118,7 @@ export function BenchmarkWorkspace() {
       scenario,
       referencePath,
       workerCount,
+      photoCount,
       controller.signal,
       setActiveWorkers,
       setWorkerStates,
@@ -280,6 +282,7 @@ export function BenchmarkWorkspace() {
               disabled={controlsDisabled}
               onChange={setWorkerCount}
             />
+            <StudioSlider label="Фото" value={photoCount} min={1} max={100} defaultValue={1} disabled={controlsDisabled} onChange={setPhotoCount} />
             <div className="mt-2 grid grid-cols-2 gap-2">
               <StudioButton
                 label="Запустить"
@@ -298,7 +301,7 @@ export function BenchmarkWorkspace() {
             </div>
             <p className="text-xs text-white/50 tabular-nums" role="status">
               {running
-                ? `Замер идёт: активных воркеров ${activeWorkers} из ${workerCount}`
+                ? `Фото: ${workerStates.reduce((sum, state) => sum + state.completedPhotos, 0)} / ${photoCount} · активных воркеров ${activeWorkers} из ${workerCount}`
                 : "Ожидание запуска"}
             </p>
             {telemetry ? (
@@ -513,6 +516,7 @@ function WorkerPreview({
       </div>
       {state ? (
         <div className="flex min-w-0 flex-col gap-0.5 px-1 text-[11px] text-white/60">
+          <span className="tabular-nums">Фото {state.job ?? "—"} · завершено {state.completedPhotos}</span>
           <span className="truncate tabular-nums">
             {state.stage === "running" && state.actionName
               ? `Действие ${state.actionIndex}/${state.actionTotal}: ${state.actionName}`

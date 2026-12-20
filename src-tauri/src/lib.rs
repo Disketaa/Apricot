@@ -53,6 +53,7 @@ pub fn run() {
             commands::bridge::start_meitu_project_batch,
             commands::bridge::prepare_meitu_project_batch,
             commands::bridge::confirm_meitu_project_export,
+            commands::bridge::recover_meitu_project_open,
             commands::bridge::finish_meitu_project_batch,
             commands::bridge::check_bridge_status,
             commands::bridge::ensure_meitu_launched,

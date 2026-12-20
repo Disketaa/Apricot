@@ -1,4 +1,7 @@
+import { timingSummary } from "@features/benchmark/benchmarkStats";
 import { enabledSteps, type NamedMacro } from "@features/meitu/macroModel";
+import { openProjectPhotoWithRecovery } from "@features/project-macros/openProjectPhotoWithRecovery";
+import { createWorkerQueue, runQueuedWorker } from "@features/project-macros/workerQueue";
 import {
   type BenchmarkTelemetry,
   cancelMeituReplay,
@@ -6,7 +9,6 @@ import {
   finishMeituProjectBatch,
   MAX_MEITU_WORKERS,
   type MeituMacroStep,
-  openProjectPhotoInMeitu,
   prepareMeituProjectBatch,
   replayMeituMacro,
   saveMeituPhoto,
@@ -19,6 +21,7 @@ import { useEditorStore } from "@/store/useEditorStore";
 
 export interface BenchmarkRunResult {
   workers: number;
+  photos: number;
   completed: number;
   failures: string[];
   cancelled: boolean;
@@ -38,6 +41,8 @@ export type BenchmarkWorkerStage =
 export interface BenchmarkWorkerState {
   runId: string;
   worker: number;
+  job: number | null;
+  completedPhotos: number;
   stage: BenchmarkWorkerStage;
   actionIndex: number;
   actionTotal: number;
@@ -69,6 +74,7 @@ export async function runBenchmark(
   scenario: NamedMacro,
   referencePath: string,
   workerCount: number,
+  photoCount: number,
   signal: AbortSignal,
   reportActiveWorkers: (count: number) => void,
   reportWorkerStates?: (states: BenchmarkWorkerState[]) => void,
@@ -87,26 +93,33 @@ export async function runBenchmark(
   if (!scenario.width || !scenario.height) {
     throw new Error(`«${scenario.name}»: запишите сценарий в редакторе.`);
   }
-  const workerLimit = Math.min(Math.max(1, Math.floor(workerCount) || 1), MAX_MEITU_WORKERS);
+  const totalPhotos = Math.min(100, Math.max(1, Math.floor(photoCount) || 1));
+  const workerLimit = Math.min(Math.max(1, Math.floor(workerCount) || 1), MAX_MEITU_WORKERS, totalPhotos);
   const runId = `run-${Date.now().toString(36)}`;
   const snapshot = { steps, width: scenario.width, height: scenario.height };
   const runStarted = performance.now();
-  const timings = new Map<number, Record<string, number>>();
+  const timings = new Map<number, Record<string, number[]>>();
   const actionStarts = new Map<string, number>();
   const actionTimes = new Map<number, number[]>();
+  const actionParts = new Map<number, { input: number[]; delay: number[]; frame: number[] }>();
   const warnings: string[] = [];
   let finalTelemetry: BenchmarkTelemetry | null = null;
   const record = (worker: number, stage: string, elapsed: number) => {
     const values = timings.get(worker) ?? {};
-    values[stage] = elapsed;
+    (values[stage] ??= []).push(elapsed);
     timings.set(worker, values);
   };
   const startedWorkers: number[] = [];
+  const finishedWorkers = new Set<number>();
   const failures: string[] = [];
   const resultPaths: string[] = [];
   let completed = 0;
   let failedExports = 0;
+  let failedPhotos = 0;
   let activeWorkers = 0;
+  let runtimeFailed = false;
+  const workerCompleted = new Map<number, number>();
+  const workerRecoveries = new Map<number, string[]>();
 
   // Per-worker state keyed by run ID + worker ID. Every patch merges into the
   // worker's own record, so one worker's progress never overwrites another's.
@@ -116,6 +129,8 @@ export async function runBenchmark(
     const current = workerStates.get(worker) ?? {
       runId,
       worker,
+      job: null,
+      completedPhotos: 0,
       stage: "preparing" as BenchmarkWorkerStage,
       actionIndex: 0,
       actionTotal: steps.length,
@@ -144,6 +159,18 @@ export async function runBenchmark(
 
   const markCancelled = (worker: number) =>
     setWorkerState(worker, { stage: "cancelled", finishedAt: Date.now() });
+  const finishWorker = async (worker: number) => {
+    if (finishedWorkers.has(worker)) return;
+    finishedWorkers.add(worker);
+    const cleanupStarted = performance.now();
+    try {
+      addLog(`Обработчик ${worker + 1} завершён: ${await finishMeituProjectBatch(worker)}`);
+    } catch (error) {
+      failures.push(`Не удалось завершить сессию Meitu: ${errorMessage(error)}`);
+    } finally {
+      record(worker, "cleanup", performance.now() - cleanupStarted);
+    }
+  };
 
   try {
     // Start sampling before batch preparation; telemetry failures never fail
@@ -161,6 +188,7 @@ export async function runBenchmark(
       workerIds.forEach(markCancelled);
       return {
         workers: workerLimit,
+        photos: totalPhotos,
         completed,
         failures,
         cancelled: true,
@@ -172,11 +200,11 @@ export async function runBenchmark(
     );
     let preparedWorkers: number[] = [];
     const preparationStarted = performance.now();
+    startedWorkers.push(...workerIds);
     try {
       const preparation = await prepareMeituProjectBatch(workerIds);
       preparation.forEach(addLog);
       preparedWorkers = workerIds;
-      startedWorkers.push(...preparedWorkers);
     } catch (error) {
       failures.push(`Не запустился обработчик: ${errorMessage(error)}`);
       workerIds.forEach((worker) =>
@@ -194,6 +222,7 @@ export async function runBenchmark(
       preparedWorkers.forEach(markCancelled);
       return {
         workers: workerLimit,
+        photos: totalPhotos,
         completed,
         failures,
         cancelled: true,
@@ -206,27 +235,37 @@ export async function runBenchmark(
     // opened/ready barrier — a ready worker starts replaying immediately.
     setStage(`Выполнение сценария: воркеров ${preparedWorkers.length}…`, 40);
 
-    const runWorker = async (worker: number): Promise<void> => {
+    const processJob = async (worker: number, job: number): Promise<boolean> => {
       reportActiveWorkers(++activeWorkers);
       let activeStage = "opening including readiness";
       let activeStageStarted = performance.now();
       try {
         if (signal.aborted) {
           markCancelled(worker);
-          return;
+          return false;
         }
-        setWorkerState(worker, { stage: "opening" });
+        setWorkerState(worker, { stage: "opening", job: job + 1, startedAt: Date.now(), finishedAt: null, error: null });
         const openingStarted = performance.now();
-        const opened = await openProjectPhotoInMeitu(referencePath, worker);
-        record(worker, "opening including readiness", performance.now() - openingStarted);
-        if (opened.readinessMs !== null) record(worker, "readiness", opened.readinessMs);
+        const warm = (workerCompleted.get(worker) ?? 0) > 0;
+        let restarted = false;
+        const opened = await openProjectPhotoWithRecovery(referencePath, worker, warm, signal, (reason, detail) => {
+          restarted = true;
+          const reasons = workerRecoveries.get(worker) ?? [];
+          reasons.push(reason);
+          workerRecoveries.set(worker, reasons);
+          warnings.push(`Воркер ${worker + 1}: восстановление после ошибки открытия: ${reason}`);
+          addLog(detail);
+        });
+        const openingKind = warm && !restarted ? "warm" : "cold";
+        record(worker, `${openingKind} opening`, performance.now() - openingStarted);
+        if (opened.readinessMs !== null) record(worker, `${openingKind} readiness`, opened.readinessMs);
         opened.logs.forEach(addLog);
         if (signal.aborted) {
           markCancelled(worker);
-          return;
+          return false;
         }
         setWorkerState(worker, { stage: "ready" });
-        setWorkerState(worker, { stage: "running", startedAt: Date.now(), actionIndex: 0 });
+        setWorkerState(worker, { stage: "running", actionIndex: 0 });
         const replayStarted = performance.now();
         activeStage = "replay";
         activeStageStarted = replayStarted;
@@ -239,6 +278,13 @@ export async function runBenchmark(
             const key = `${worker}:${progress.index}`;
             if (!progress.completed) actionStarts.set(key, performance.now());
             else {
+              if (progress.inputMs !== null && progress.delayMs !== null && progress.frameWaitMs !== null) {
+                const parts = actionParts.get(progress.index) ?? { input: [], delay: [], frame: [] };
+                parts.input.push(progress.inputMs);
+                parts.delay.push(progress.delayMs);
+                parts.frame.push(progress.frameWaitMs);
+                actionParts.set(progress.index, parts);
+              }
               const started = actionStarts.get(key);
               if (started !== undefined) {
                 const values = actionTimes.get(progress.index) ?? [];
@@ -261,7 +307,7 @@ export async function runBenchmark(
         record(worker, "replay", performance.now() - replayStarted);
         if (signal.aborted) {
           markCancelled(worker);
-          return;
+          return false;
         }
         setWorkerState(worker, { stage: "exporting" });
         const exportStarted = performance.now();
@@ -273,39 +319,35 @@ export async function runBenchmark(
         // Once export produced a photo, always finish storing and confirming
         // it, even if cancellation arrives: a stored export must never be
         // discarded or left unconfirmed on the Android side.
-        const stored = await storeBenchmarkExport(exported.processedPath, runId, worker);
+        const stored = await storeBenchmarkExport(exported.processedPath, runId, worker, job + 1);
         resultPaths.push(stored);
+        activeStage = "export confirmation";
+        await confirmMeituProjectExport(worker);
         completed++;
-        setWorkerState(worker, {
-          stage: "completed",
-          finishedAt: Date.now(),
-          resultPath: stored,
-          error: null,
-        });
-        try {
-          await confirmMeituProjectExport(worker);
-        } catch (confirmError: unknown) {
-          warnings.push(`Воркер ${worker + 1}: подтверждение: ${errorMessage(confirmError)}`);
-          addLog(
-            `Воркер ${worker + 1}: подтверждение экспорта не удалось: ${errorMessage(confirmError)}`
-          );
-        }
+        const count = (workerCompleted.get(worker) ?? 0) + 1;
+        workerCompleted.set(worker, count);
+        setWorkerState(worker, { stage: "completed", completedPhotos: count, finishedAt: Date.now(), resultPath: stored, error: null });
         record(worker, "export", performance.now() - exportStarted);
+        return true;
       } catch (error) {
         record(worker, activeStage, performance.now() - activeStageStarted);
         if (activeStage === "export") failedExports++;
-        failures.push(`Воркер ${worker + 1}: ${errorMessage(error)}`);
+        if (!signal.aborted) failedPhotos++;
+        if (errorMessage(error).includes("Meitu Android runtime lost:")) runtimeFailed = true;
+        failures.push(`Воркер ${worker + 1}, фото ${job + 1}, этап ${activeStage}: ${errorMessage(error)}`);
         setWorkerState(worker, {
           stage: signal.aborted ? "cancelled" : "failed",
           finishedAt: Date.now(),
           error: errorMessage(error),
         });
+        return false;
       } finally {
         reportActiveWorkers(--activeWorkers);
       }
     };
-    // Wait for every started worker task to settle before shared cleanup runs.
-    await Promise.all(preparedWorkers.map(runWorker));
+    const runQueue = createWorkerQueue(totalPhotos, () => signal.aborted || runtimeFailed);
+    await Promise.all(preparedWorkers.map((worker) =>
+      runQueuedWorker(worker, runQueue, processJob, finishWorker)));
     if (signal.aborted) {
       for (const worker of preparedWorkers) {
         const state = workerStates.get(worker);
@@ -316,14 +358,7 @@ export async function runBenchmark(
   } finally {
     signal.removeEventListener("abort", onAbort);
     for (const worker of startedWorkers.reverse()) {
-      const cleanupStarted = performance.now();
-      try {
-        addLog(`Обработчик ${worker + 1} завершён: ${await finishMeituProjectBatch(worker)}`);
-      } catch (error) {
-        failures.push(`Не удалось завершить сессию Meitu: ${errorMessage(error)}`);
-      } finally {
-        record(worker, "cleanup", performance.now() - cleanupStarted);
-      }
+      await finishWorker(worker);
     }
     setProcessing(false);
     // Stop sampling after final cleanup, including cancellation and failures.
@@ -344,20 +379,31 @@ export async function runBenchmark(
     }
     const elapsed = (performance.now() - runStarted) / 1000;
     const telemetry = finalTelemetry as BenchmarkTelemetry | null;
+    const openingSummary = ["cold opening", "cold readiness", "warm opening", "warm readiness"].map((stage) => {
+      const samples = [...timings.values()].flatMap((values) => values[stage] ?? []);
+      return `  ${stage}: ${timingSummary(samples)} ms (n=${samples.length})`;
+    });
     const lines = [
       `Apricot benchmark ${runId}`,
-      `Workers: ${workerLimit}; photos: ${workerLimit}; scenario: ${scenario.name}; monitoring: ${monitoring ? "on" : "off"}`,
-      `Elapsed: ${elapsed.toFixed(2)} s; throughput: ${(elapsed ? (completed * 60) / elapsed : 0).toFixed(2)} photos/min; exports: ${completed} successful, ${failedExports} failed; cancelled: ${signal.aborted}`,
+      `Build base commit: ${import.meta.env.VITE_APRICOT_COMMIT} (working tree may contain changes)`,
+      `Workers: ${workerLimit}; photos: ${totalPhotos}; scenario: ${scenario.name}; monitoring: ${monitoring ? "on" : "off"}`,
+      `Elapsed: ${elapsed.toFixed(2)} s; throughput: ${(elapsed ? (completed * 60) / elapsed : 0).toFixed(2)} photos/min; photos: ${completed} successful, ${failedPhotos} failed, ${signal.aborted ? totalPhotos - completed - failedPhotos : 0} cancelled, ${signal.aborted ? 0 : totalPhotos - completed - failedPhotos} unprocessed; export failures: ${failedExports}`,
       telemetry
         ? `CPU avg/peak: system ${telemetry.totalCpuAvg.toFixed(1)}/${telemetry.totalCpuPeak.toFixed(1)}%, WSA ${telemetry.wsaCpuAvg.toFixed(1)}/${telemetry.wsaCpuPeak.toFixed(1)}%, Apricot ${telemetry.apricotCpuAvg.toFixed(1)}/${telemetry.apricotCpuPeak.toFixed(1)}%; WSA RAM avg/peak: ${telemetry.wsaMemoryAvgMb.toFixed(1)}/${telemetry.wsaMemoryPeakMb.toFixed(1)} MB${telemetry.wsaVmDetected ? `; VM RAM avg/peak: ${telemetry.wsaVmMemoryAvgMb?.toFixed(1) ?? "?"}/${telemetry.wsaVmMemoryPeakMb?.toFixed(1) ?? "?"} MB` : " (VM unavailable)"}`
         : "CPU/RAM: unavailable",
+      "Opening/readiness (ms, min/avg/max):",
+      ...openingSummary,
       "Worker timings (ms; opening includes readiness):",
       ...Array.from(
         timings,
         ([worker, values]) =>
           `  ${worker + 1}: ${Object.entries(values)
-            .map(([stage, ms]) => `${stage}=${ms.toFixed(0)}`)
+            .map(([stage, ms]) => `${stage}=${timingSummary(ms)} (n=${ms.length})`)
             .join(", ")}`
+      ),
+      "Action breakdown (ms, min/avg/max):",
+      ...Array.from(actionParts, ([index, parts]) =>
+        `  ${index + 1}: input=${timingSummary(parts.input)} delay=${timingSummary(parts.delay)} frame wait=${timingSummary(parts.frame)}`
       ),
       "Action timings (ms, average across completed workers):",
       ...Array.from(
@@ -365,13 +411,19 @@ export async function runBenchmark(
         ([index, values]) =>
           `  ${index + 1}: ${(values.reduce((sum, value) => sum + value, 0) / values.length).toFixed(0)} (n=${values.length})`
       ),
-      "Cold/warm openings and restart counts: unavailable",
-      ...Array.from(new Set([...warnings, ...failures]), (entry) => `Warning/error: ${entry}`),
+      ...Array.from({ length: workerLimit }, (_, worker) => {
+        const count = workerCompleted.get(worker) ?? 0;
+        const reasons = workerRecoveries.get(worker) ?? [];
+        return `Worker ${worker + 1}: completed=${count}; reuse=${Math.max(0, count - 1 - reasons.length)}; restarts=${reasons.length}; recovery=${reasons.join(" | ") || "none"}`;
+      }),
+      ...(warnings.length ? Array.from(new Set(warnings), (entry) => `Warning: ${entry}`) : ["Warnings: none"]),
+      ...(failures.length ? Array.from(new Set(failures), (entry) => `Error: ${entry}`) : ["Errors: none"]),
     ];
     reportText?.(lines.join("\n"));
   }
   return {
     workers: workerLimit,
+    photos: totalPhotos,
     completed,
     failures,
     cancelled: signal.aborted,

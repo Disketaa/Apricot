@@ -3,7 +3,6 @@ import {
   confirmMeituProjectExport,
   finishMeituProjectBatch,
   MAX_MEITU_WORKERS,
-  openProjectPhotoInMeitu,
   prepareMeituProjectBatch,
   replayMeituMacro,
   saveMeituPhoto,
@@ -13,11 +12,13 @@ import type { PhotoItem } from "@shared/types";
 
 import { useEditorStore } from "@/store/useEditorStore";
 
+import { openProjectPhotoWithRecovery } from "./openProjectPhotoWithRecovery";
 import {
   appliedChainSignature,
   canApplyProjectMacroChain,
   instantiateMacro,
 } from "./projectMacroModel";
+import { createWorkerQueue, runQueuedWorker } from "./workerQueue";
 
 interface ProjectRunResult {
   total: number;
@@ -100,12 +101,13 @@ export async function runProjectScenarios(
   const activePhotos = new Map<number, string>();
   const failures: string[] = [];
   let saved = 0;
-  let next = 0;
   let activeWorkers = 0;
   let runtimeFailed = false;
   let commit = Promise.resolve();
   const startedWorkers: number[] = [];
+  const finishedWorkers = new Set<number>();
   const workerContexts = new Map<number, string>();
+  const workerOpenCounts = new Map<number, number>();
   setViewMode("after");
   const startedAt = performance.now();
 
@@ -142,11 +144,20 @@ export async function runProjectScenarios(
     assignWorkerPhoto(worker, photo);
     try {
       if (runtimeFailed) throw new Error("Пакет остановлен после сбоя Android.");
-      const opened = await openProjectPhotoInMeitu(photo.path, worker);
+      const previousOpens = workerOpenCounts.get(worker) ?? 0;
+      const openingStarted = performance.now();
+      const opened = await openProjectPhotoWithRecovery(photo.path, worker, previousOpens > 0, signal,
+        (reason, detail) => addLog(`[worker] worker_id=${worker} recovery_reason=${reason} ${detail}`));
+      workerOpenCounts.set(worker, previousOpens + 1);
+      addLog(
+        `[worker] worker_id=${worker} photo=${photo.name} opening_attempt=${previousOpens === 0 ? "cold" : "warm"} opening_ms=${Math.round(performance.now() - openingStarted)} readiness_ms=${opened.readinessMs ?? "unavailable"} reuse_count=${previousOpens}`
+      );
       opened.logs.forEach(addLog);
+      if (signal.aborted) return false;
 
       let completedMs = 0;
       for (const scenario of scenarios) {
+        if (signal.aborted) return false;
         const startPercent = 48 + Math.floor((44 * completedMs) / plannedMs);
         completedMs += scenario.plannedMs;
         const endPercent = 48 + Math.floor((44 * completedMs) / plannedMs);
@@ -166,6 +177,8 @@ export async function runProjectScenarios(
           },
         });
       }
+
+      if (signal.aborted) return false;
 
       setProgress({
         stage: "Сохранение результата…",
@@ -208,18 +221,20 @@ export async function runProjectScenarios(
       recordFailure(message);
       return false;
     } finally {
+      activePhotos.delete(worker);
+      updateProcessingPhotos();
       reportActiveWorkers(--activeWorkers);
     }
   };
 
-  const processQueue = async (worker: number) => {
-    if (signal.aborted || runtimeFailed) return;
-    while (!signal.aborted && next < total) {
-      if (runtimeFailed) break;
-      const index = next++;
-      const photo = targets[index];
-      const completed = await processPhoto(worker, index, photo);
-      if (!completed) break;
+  const processQueue = createWorkerQueue(total, () => signal.aborted || runtimeFailed);
+  const finishWorker = async (worker: number) => {
+    if (finishedWorkers.has(worker)) return;
+    finishedWorkers.add(worker);
+    try {
+      addLog(`Обработчик ${worker + 1} завершён: ${await finishMeituProjectBatch(worker)}`);
+    } catch (error) {
+      recordFailure(`Не удалось завершить сессию Meitu: ${errorMessage(error)}`);
     }
   };
 
@@ -257,7 +272,8 @@ export async function runProjectScenarios(
     // photo concurrently and starts replaying as soon as its own editor is
     // ready — no global first-open barrier.
     const workerResults = await Promise.allSettled(
-      preparedWorkers.map((worker) => processQueue(worker))
+      preparedWorkers.map((worker) => runQueuedWorker(worker, processQueue,
+        (id, index) => processPhoto(id, index, targets[index]), finishWorker))
     );
     for (const result of workerResults) {
       if (result.status === "rejected") {
@@ -266,11 +282,7 @@ export async function runProjectScenarios(
     }
   } finally {
     for (const worker of startedWorkers.reverse()) {
-      try {
-        addLog(`Обработчик ${worker + 1} завершён: ${await finishMeituProjectBatch(worker)}`);
-      } catch (error) {
-        recordFailure(`Не удалось завершить сессию Meitu: ${errorMessage(error)}`);
-      }
+      await finishWorker(worker);
     }
     addLog(`Время обработки: ${Math.round((performance.now() - startedAt) / 1000)} сек`);
     setProcessing(false);
