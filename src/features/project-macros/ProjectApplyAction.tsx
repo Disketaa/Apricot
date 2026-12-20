@@ -1,6 +1,6 @@
-import { MAX_MEITU_WORKERS } from "@shared/lib/tauri";
+import { MAX_MEITU_WORKERS, setMeituVisualTrace } from "@shared/lib/tauri";
 import { STUDIO_ACCENTS } from "@shared/tokens/studioAccent";
-import { StudioButton, StudioKnob } from "@shared/ui";
+import { StudioButton, StudioKnob, StudioToggle } from "@shared/ui";
 import { Bird, Cat, Dog, Fish, type LucideIcon, Rabbit, Rat, Squirrel, Turtle } from "lucide-react";
 import { useRef, useState } from "react";
 
@@ -34,6 +34,7 @@ export function ProjectApplyAction() {
     return Number.isInteger(stored) && stored >= 1 && stored <= MAX_MEITU_WORKERS ? stored : 1;
   });
   const [popupVisible, setPopupVisible] = useState(false);
+  const [visualTrace, setVisualTrace] = useState(false);
   const popupTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
   const AnimalIcon = WORKER_ANIMALS[workerCount - 1]?.icon ?? Rat;
   const animalColor = WORKER_ANIMALS[workerCount - 1]?.color ?? STUDIO_ACCENTS.neutral;
@@ -90,6 +91,11 @@ export function ProjectApplyAction() {
           }}
         />
       </div>
+      {import.meta.env.DEV && (
+        <fieldset className="w-32 shrink-0" disabled={isProcessing || batchAbort.current !== null}>
+          <StudioToggle label="Visual Trace" checked={visualTrace} onChange={setVisualTrace} />
+        </fieldset>
+      )}
       {isProcessing && batchAbort.current && (
         <span role="status" className="shrink-0 text-xs tabular-nums">
           Активно: {activeWorkers}
@@ -134,6 +140,7 @@ export function ProjectApplyAction() {
             batchAbort.current = controller;
             setResultMessage("");
             try {
+              if (import.meta.env.DEV && visualTrace) await setMeituVisualTrace(true);
               const result = await runProjectScenarios(
                 activePhotoId,
                 workerCount,
@@ -147,6 +154,11 @@ export function ProjectApplyAction() {
             } catch (error) {
               setResultMessage(error instanceof Error ? error.message : String(error));
             } finally {
+              if (import.meta.env.DEV && visualTrace) {
+                await setMeituVisualTrace(false).catch((error: unknown) =>
+                  setResultMessage(`Не удалось выключить Visual Trace: ${String(error)}`)
+                );
+              }
               batchAbort.current = null;
               setCancelling(false);
             }
