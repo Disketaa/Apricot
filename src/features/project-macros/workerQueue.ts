@@ -14,15 +14,13 @@ function errorWithCause(message: string, cause: unknown): Error {
 
 export async function runQueuedWorker(
   worker: number,
-  queue: (worker: number, process: (worker: number, job: number) => Promise<boolean>) => Promise<void>,
-  process: (worker: number, job: number) => Promise<boolean>,
-  finish: (worker: number) => Promise<void>
+  queue: (
+    worker: number,
+    process: (worker: number, job: number) => Promise<boolean>
+  ) => Promise<void>,
+  process: (worker: number, job: number) => Promise<boolean>
 ): Promise<void> {
-  try {
-    await queue(worker, process);
-  } finally {
-    await finish(worker);
-  }
+  await queue(worker, process);
 }
 
 export async function openWithRecovery<T>(
@@ -41,7 +39,10 @@ export async function openWithRecovery<T>(
     try {
       detail = await recover();
     } catch (recoveryError) {
-      throw errorWithCause(`Warm opening: ${reason}; recovery: ${String(recoveryError)}`, recoveryError);
+      throw errorWithCause(
+        `Warm opening: ${reason}; recovery: ${String(recoveryError)}`,
+        recoveryError
+      );
     }
     onRecovered(reason, detail);
     if (cancelled()) throw errorWithCause("Открытие отменено после восстановления Meitu", error);

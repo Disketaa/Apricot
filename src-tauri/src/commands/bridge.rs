@@ -595,9 +595,10 @@ pub async fn finish_meitu_project_batch(project_worker: Option<usize>) -> Result
         let _operation = worker::operation(&MEITU_OPERATION)
             .try_lock()
             .map_err(|_| "Meitu operation already in progress")?;
-        // Project displays, Android users and tracked input files belong to
-        // this worker. The shared side still excludes system-wide operations.
-        let _system = lock_system_operation(false)?;
+        ensure_other_workers_idle()?;
+        let _system = PROJECT_SYSTEM_OPERATION.try_write().map_err(|_| {
+            "Cannot finish Meitu batch while another operation is active".to_string()
+        })?;
         let adb = adb_path()?;
         if worker::index() != 0 && worker::user() == 0 {
             return Ok(String::new());

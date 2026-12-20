@@ -146,8 +146,14 @@ export async function runProjectScenarios(
       if (runtimeFailed) throw new Error("Пакет остановлен после сбоя Android.");
       const previousOpens = workerOpenCounts.get(worker) ?? 0;
       const openingStarted = performance.now();
-      const opened = await openProjectPhotoWithRecovery(photo.path, worker, previousOpens > 0, signal,
-        (reason, detail) => addLog(`[worker] worker_id=${worker} recovery_reason=${reason} ${detail}`));
+      const opened = await openProjectPhotoWithRecovery(
+        photo.path,
+        worker,
+        previousOpens > 0,
+        signal,
+        (reason, detail) =>
+          addLog(`[worker] worker_id=${worker} recovery_reason=${reason} ${detail}`)
+      );
       workerOpenCounts.set(worker, previousOpens + 1);
       addLog(
         `[worker] worker_id=${worker} photo=${photo.name} opening_attempt=${previousOpens === 0 ? "cold" : "warm"} opening_ms=${Math.round(performance.now() - openingStarted)} readiness_ms=${opened.readinessMs ?? "unavailable"} reuse_count=${previousOpens}`
@@ -270,10 +276,15 @@ export async function runProjectScenarios(
 
     // Independent per-worker pipelines: each worker opens its first queued
     // photo concurrently and starts replaying as soon as its own editor is
-    // ready — no global first-open barrier.
+    // ready — no global first-open barrier. Workers that exhaust their queue
+    // or fail stop processing jobs but keep their Android sessions until the
+    // final sequential teardown below.
     const workerResults = await Promise.allSettled(
-      preparedWorkers.map((worker) => runQueuedWorker(worker, processQueue,
-        (id, index) => processPhoto(id, index, targets[index]), finishWorker))
+      preparedWorkers.map((worker) =>
+        runQueuedWorker(worker, processQueue, (id, index) =>
+          processPhoto(id, index, targets[index])
+        )
+      )
     );
     for (const result of workerResults) {
       if (result.status === "rejected") {
