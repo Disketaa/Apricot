@@ -2027,42 +2027,35 @@ fn inspect_calibration_window(
     ))
 }
 
-// True when the Meitu home activity (launched as `com.mt.mtxx.mtxx/
-// .alias.MainActivity`) has a visible window on this worker's display and
-// user. The editor window (`com.meitu.mtxx.img.IMGMainActivity`) is excluded
-// positively rather than accepting any non-editor Meitu window.
-fn meitu_home_window_visible_in_scoped_dump(dump: &str) -> bool {
-    let editor_index = select_editor_window(dump).map(|(index, _)| index);
-    let dialog_present = blocking_dialog_info(dump, editor_index).is_some();
-    !dialog_present
-        && editor_index.is_none()
-        && dump.split("Window #").skip(1).any(|section| {
-            meitu_home_activity_section(section)
-                && section.contains("mHasSurface=true")
-                && section.contains("mViewVisibility=0x0")
-        })
-}
-
-fn meitu_home_window_visible(adb: &Path, timeout: Duration) -> Result<bool, String> {
-    let mut cmd = adb_cmd(adb);
-    cmd.args(["shell", "dumpsys", "window", "windows"]);
-    let result = run_command(&mut cmd, timeout);
-    if !result.success {
-        return Err(format!(
-            "{} Cannot read Android window bounds: {}",
-            worker_context(),
-            describe_result(&result)
-        ));
+// The explicit EDIT Intent can start from either Meitu's home or its album.
+fn meitu_launch_screen(state: &CalibrationWindowState) -> Option<&'static str> {
+    if state.editor_window.is_some() || state.blocking_dialog.is_some() {
+        return None;
     }
-    let display_windows = windows_for_worker(&result.stdout, display_id()?, worker::user());
-    Ok(meitu_home_window_visible_in_scoped_dump(&display_windows))
+    state.scoped_dump.split("Window #").skip(1).find_map(|section| {
+        let title = section.lines().next()?;
+        if title.contains(" EXITING")
+            || !section.contains("mHasSurface=true")
+            || !section.contains("mViewVisibility=0x0")
+        {
+            return None;
+        }
+        if meitu_home_activity_section(section) {
+            return Some("MainActivity");
+        }
+        if title.split_whitespace().any(|part| {
+            part.trim_end_matches("}:")
+                == "com.mt.mtxx.mtxx/com.meitu.album.album2.ui.AlbumActivity"
+        }) && section.contains("ty=BASE_APPLICATION")
+        {
+            return Some("AlbumActivity");
+        }
+        None
+    })
 }
 
-// After a confirmed export Meitu may still show the previous editor. Navigate
-// back to the Meitu home screen with worker/display-scoped input while the
-// profile, process, virtual display and ImageReader channel stay alive, and
-// only hand the worker back once the previous editor is closed and the home
-// screen is visible.
+// Leave the previous editor with worker-scoped input while retaining the
+// worker's Meitu process, virtual display and ImageReader channel.
 #[derive(Debug, PartialEq, Eq)]
 enum HomeTransitionAction {
     Back,
@@ -2075,7 +2068,7 @@ fn home_transition_action(
     state: &CalibrationWindowState,
     discard_point: Option<(i32, i32)>,
     discard_sent: bool,
-    home_visible: bool,
+    launch_screen_visible: bool,
     backs_sent: usize,
 ) -> HomeTransitionAction {
     if state.blocking_dialog.is_some() {
@@ -2092,7 +2085,7 @@ fn home_transition_action(
             HomeTransitionAction::WaitForHome
         };
     }
-    if home_visible {
+    if launch_screen_visible {
         HomeTransitionAction::Complete
     } else {
         HomeTransitionAction::WaitForHome
@@ -2120,7 +2113,7 @@ fn transition_diag(
     ));
 }
 
-fn transition_previous_editor_to_home(adb: &Path) -> Result<(), String> {
+fn transition_previous_editor_to_launch_screen(adb: &Path) -> Result<(), String> {
     {
         let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
         if batch.export_blocked() {
@@ -2154,7 +2147,7 @@ fn transition_previous_editor_to_home(adb: &Path) -> Result<(), String> {
         let remaining = deadline.saturating_duration_since(Instant::now());
         if remaining.is_zero() {
             return Err(project_command_error(format!(
-                "Meitu: the previous editor did not reach the home screen in {} ms",
+                "Meitu: the previous editor did not reach a Meitu launch screen in {} ms",
                 started.elapsed().as_millis()
             )));
         }
@@ -2218,7 +2211,7 @@ fn transition_previous_editor_to_home(adb: &Path) -> Result<(), String> {
             let hierarchy_deadline = deadline.saturating_duration_since(Instant::now());
             if hierarchy_deadline.is_zero() {
                 return Err(project_command_error(format!(
-                    "Meitu: the previous editor did not reach the home screen in {} ms",
+                    "Meitu: the previous editor did not reach a Meitu launch screen in {} ms",
                     started.elapsed().as_millis()
                 )));
             }
@@ -2261,49 +2254,12 @@ fn transition_previous_editor_to_home(adb: &Path) -> Result<(), String> {
             }
         }
 
-        let home_visible = if state.editor_window.is_none() && state.blocking_dialog.is_none() {
-            let home_deadline = deadline.saturating_duration_since(Instant::now());
-            if home_deadline.is_zero() {
-                return Err(project_command_error(format!(
-                    "Meitu: the previous editor did not reach the home screen in {} ms",
-                    started.elapsed().as_millis()
-                )));
-            }
-            let home_started = Instant::now();
-            let home_timeout = home_deadline.min(Duration::from_secs(COMMAND_TIMEOUT_SECS));
-            match meitu_home_window_visible(adb, home_timeout) {
-                Ok(visible) => {
-                    transition_diag(
-                        started,
-                        deadline,
-                        "home_snapshot",
-                        home_started,
-                        home_timeout,
-                        &format!("visible={visible}"),
-                    );
-                    visible
-                }
-                Err(error) => {
-                    transition_diag(
-                        started,
-                        deadline,
-                        "home_snapshot_error",
-                        home_started,
-                        home_timeout,
-                        &format!("error={error}"),
-                    );
-                    return Err(project_command_error(error));
-                }
-            }
-        } else {
-            false
-        };
-
+        let launch_screen = meitu_launch_screen(&state);
         let action = home_transition_action(
             &state,
             discard_point,
             discard_sent,
-            home_visible,
+            launch_screen.is_some(),
             backs_sent,
         );
         let action_started = Instant::now();
@@ -2314,14 +2270,14 @@ fn transition_previous_editor_to_home(adb: &Path) -> Result<(), String> {
             action_started,
             Duration::ZERO,
             &format!(
-                "action={action:?} discard_point={discard_point:?} discard_sent={discard_sent} home_visible={home_visible} backs_sent={backs_sent}"
+                "action={action:?} discard_point={discard_point:?} discard_sent={discard_sent} launch_screen={launch_screen:?} backs_sent={backs_sent}"
             ),
         );
         match action {
             HomeTransitionAction::Complete => {
                 project_batch().lock().map_err(|e| e.to_string())?.phase = ProjectEditorPhase::Home;
                 diag(&format!(
-                    "{} предыдущий редактор закрыт, домашний экран Meitu достигнут за {} мс",
+                    "{} предыдущий редактор закрыт, экран Meitu {launch_screen:?} достигнут за {} мс",
                     worker_context(),
                     started.elapsed().as_millis()
                 ));
@@ -2348,7 +2304,7 @@ fn transition_previous_editor_to_home(adb: &Path) -> Result<(), String> {
                 let back_deadline = deadline.saturating_duration_since(Instant::now());
                 if back_deadline.is_zero() {
                     return Err(project_command_error(format!(
-                        "Meitu: the previous editor did not reach the home screen in {} ms",
+                        "Meitu: the previous editor did not reach a Meitu launch screen in {} ms",
                         started.elapsed().as_millis()
                     )));
                 }
@@ -2358,7 +2314,7 @@ fn transition_previous_editor_to_home(adb: &Path) -> Result<(), String> {
                 );
                 if !back_result.success {
                     return Err(project_command_error(format!(
-                        "Meitu: Back to the home screen failed: {}",
+                        "Meitu: Back out of the previous editor failed: {}",
                         describe_result(&back_result)
                     )));
                 }
@@ -2369,7 +2325,7 @@ fn transition_previous_editor_to_home(adb: &Path) -> Result<(), String> {
                 let input_deadline = deadline.saturating_duration_since(Instant::now());
                 if input_deadline.is_zero() {
                     return Err(project_command_error(format!(
-                        "Meitu: the previous editor did not reach the home screen in {} ms",
+                        "Meitu: the previous editor did not reach a Meitu launch screen in {} ms",
                         started.elapsed().as_millis()
                     )));
                 }
@@ -3812,10 +3768,10 @@ pub async fn open_photo_in_meitu(
         emit_open_stage("Открытие редактора Meitu...", 40, 8);
         if project_scenario {
             // A confirmed export does not imply Meitu left the previous
-            // editor. Navigate back to the Meitu home screen first, keeping
+            // editor. Wait for the Meitu home screen or album, keeping
             // the profile, process, virtual display and ImageReader channel;
             // the freshness baseline below is taken after this transition.
-            transition_previous_editor_to_home(&adb)?;
+            transition_previous_editor_to_launch_screen(&adb)?;
         }
         let previous_editor = if project_scenario {
             let snapshot_started = Instant::now();
@@ -5834,6 +5790,45 @@ mod meitu_window_tests {
     }
 
     #[test]
+    fn warm_editor_exit_accepts_visible_album_on_the_worker_display() {
+        let album = scoped_window(
+            0,
+            10,
+            4,
+            "com.mt.mtxx.mtxx/com.meitu.album.album2.ui.AlbumActivity",
+            "BASE_APPLICATION",
+            "0,0,374,805",
+        );
+        let album_state = calibration_window_from_dump(&album, 4, 10, true);
+        assert_eq!(meitu_launch_screen(&album_state), Some("AlbumActivity"));
+        assert_eq!(
+            home_transition_action(
+                &album_state,
+                None,
+                false,
+                meitu_launch_screen(&album_state).is_some(),
+                1,
+            ),
+            HomeTransitionAction::Complete
+        );
+
+        let hidden = album.replace("mHasSurface=true", "mHasSurface=false");
+        let exiting = album.replace("AlbumActivity}", "AlbumActivity EXITING}");
+        let other_activity = album.replace("AlbumActivity", "OtherActivity");
+        for dump in [&hidden, &exiting, &other_activity] {
+            let state = calibration_window_from_dump(dump, 4, 10, true);
+            assert_eq!(meitu_launch_screen(&state), None);
+        }
+        let other_display = calibration_window_from_dump(&album, 5, 10, true);
+        assert_eq!(meitu_launch_screen(&other_display), None);
+
+        let dialog = scoped_window(1, 10, 4, ACTIVITY, "APPLICATION", "37,319,337,485")
+            .replace("ty=APPLICATION", "ty=APPLICATION fl=DIM_BEHIND");
+        let blocked_album = calibration_window_from_dump(&format!("{dialog}\n{album}"), 4, 10, true);
+        assert_eq!(meitu_launch_screen(&blocked_album), None);
+    }
+
+    #[test]
     fn warm_editor_exit_confirms_discard_dialog_before_home() {
         let editor = scoped_window(0, 10, 4, ACTIVITY, "BASE_APPLICATION", "0,0,374,805");
         let dialog = scoped_window(
@@ -5882,11 +5877,11 @@ mod meitu_window_tests {
             HomeTransitionAction::WaitForHome
         );
 
-        assert!(meitu_home_window_visible_in_scoped_dump(&home));
-        assert!(!meitu_home_window_visible_in_scoped_dump(&format!(
-            "{editor}\n{dialog}\n{home}"
-        )));
         let home_state = calibration_window_from_dump(&home, 4, 10, true);
+        assert_eq!(meitu_launch_screen(&home_state), Some("MainActivity"));
+        let blocked_home =
+            calibration_window_from_dump(&format!("{editor}\n{dialog}\n{home}"), 4, 10, true);
+        assert_eq!(meitu_launch_screen(&blocked_home), None);
         assert!(home_state.blocking_dialog.is_none());
         assert_eq!(
             home_transition_action(&home_state, None, false, true, 1),
