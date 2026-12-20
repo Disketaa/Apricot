@@ -390,6 +390,62 @@ fn android_file_exists(adb: &Path, path: &str) -> Result<bool, String> {
     }
 }
 
+fn cleanup_pending_export_with(
+    batch: &mut ProjectBatch,
+    storage: &str,
+    mut file_exists: impl FnMut(&str) -> Result<bool, String>,
+    mut remove_file: impl FnMut(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    if !batch.export_blocked() {
+        return Ok(());
+    }
+    if !batch.host_stored {
+        return Err(
+            "Android export cleanup requires verified host storage; pending export preserved"
+                .into(),
+        );
+    }
+    let path = batch
+        .export
+        .as_deref()
+        .ok_or("Meitu export is still in progress; nothing to confirm yet")?
+        .to_owned();
+    if !export_path_in_storage(&path, storage) {
+        return Err("Meitu export is outside the worker storage".into());
+    }
+
+    let started = Instant::now();
+    let android_exists =
+        file_exists(&path).map_err(|error| format!("Cannot check Android export file: {error}"))?;
+    if android_exists {
+        remove_file(&path).map_err(|error| {
+            format!("Android cleanup failed after host export was stored: {error}")
+        })?;
+        eprintln!(
+            "[audit] photo.confirm_cleanup_ms={}",
+            started.elapsed().as_millis()
+        );
+    }
+    // An absent Android file is successful cleanup only after host storage was
+    // verified above. Removal errors return before this point and preserve the
+    // exact pending export for a later confirmation or session reconciliation.
+    batch.confirm_export();
+    Ok(())
+}
+
+fn reconcile_project_session_export_with(
+    batch: &mut ProjectBatch,
+    storage: &str,
+    file_exists: impl FnMut(&str) -> Result<bool, String>,
+    remove_file: impl FnMut(&str) -> Result<(), String>,
+) -> Result<(), String> {
+    if !batch.export_blocked() || !batch.host_stored {
+        return Ok(());
+    }
+    cleanup_pending_export_with(batch, storage, file_exists, remove_file)
+        .map_err(|error| format!("Stored host export reconciliation failed: {error}"))
+}
+
 fn batch_storage(adb: &Path) -> String {
     if worker::index() != 0 {
         return format!("Профиль Android: {}", worker::user());
@@ -406,11 +462,18 @@ fn batch_storage(adb: &Path) -> String {
 }
 
 fn prepare_project_session(adb: &Path) -> Result<String, String> {
-    let batch = project_batch().lock().map_err(|e| e.to_string())?;
-    if batch.export_blocked() {
-        return Err("Meitu: an unconfirmed export remains for recovery".into());
+    {
+        let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
+        reconcile_project_session_export_with(
+            &mut batch,
+            &worker::storage(),
+            |path| android_file_exists(adb, path),
+            |path| remove_android_file(adb, path),
+        )?;
+        if batch.export_blocked() {
+            return Err("Meitu: an unconfirmed export remains for recovery".into());
+        }
     }
-    drop(batch);
     let phase = Instant::now();
     let before = batch_storage(adb);
     eprintln!("[audit] batch.storage_ms={}", phase.elapsed().as_millis());
@@ -591,38 +654,12 @@ pub async fn confirm_meitu_project_export(
                 batch.mark_host_stored();
             }
 
-            let path = batch
-                .export
-                .as_deref()
-                .ok_or("Meitu export is still in progress; nothing to confirm yet")?;
-            if !export_path_in_storage(path, &worker::storage()) {
-                return Err("Meitu export is outside the worker storage".into());
-            }
-
-            let started = Instant::now();
-            let android_exists = android_file_exists(&adb, path)
-                .map_err(|error| format!("Cannot check Android export file: {error}"))?;
-            if android_exists {
-                remove_android_file(&adb, path).map_err(|error| {
-                    format!("Android cleanup failed (host export may be stored): {error}")
-                })?;
-                eprintln!(
-                    "[audit] photo.confirm_cleanup_ms={}",
-                    started.elapsed().as_millis()
-                );
-            } else if !batch.host_stored {
-                // The Android file is already gone but the host copy is not
-                // verified. Refuse to clear the pending state blindly.
-                return Err(
-                    "Android export file is absent but host storage is not verified; \
-                     refusing to clear pending export"
-                        .into(),
-                );
-            }
-            // Either the Android file was removed, or it was already absent
-            // and the host export is verified. Clear the pending state.
-            batch.confirm_export();
-            Ok(())
+            cleanup_pending_export_with(
+                &mut batch,
+                &worker::storage(),
+                |path| android_file_exists(&adb, path),
+                |path| remove_android_file(&adb, path),
+            )
         })();
         result.map_err(|error| {
             let message = format!("{} export confirmation failed: {error}", worker_context());
@@ -4220,6 +4257,115 @@ mod meitu_window_tests {
         assert!(batch.export.is_some());
         batch.confirm_export();
         assert!(!batch.export_blocked());
+    }
+
+    #[test]
+    fn session_reconciliation_preserves_unverified_pending_export() {
+        let mut batch = ProjectBatch {
+            export: Some("/data/media/10/DCIM/export.jpg".into()),
+            host_stored: false,
+            ..Default::default()
+        };
+        let result = reconcile_project_session_export_with(
+            &mut batch,
+            "/data/media/10",
+            |_| -> Result<bool, String> { panic!("unverified export checked Android") },
+            |_| -> Result<(), String> { panic!("unverified export deleted") },
+        );
+        assert!(result.is_ok());
+        assert!(batch.export_blocked());
+        assert!(!batch.host_stored);
+        assert_eq!(
+            batch.export.as_deref(),
+            Some("/data/media/10/DCIM/export.jpg")
+        );
+    }
+
+    #[test]
+    fn confirmation_cleanup_requires_verified_host_storage() {
+        let mut batch = ProjectBatch {
+            export: Some("/data/media/10/DCIM/export.jpg".into()),
+            host_stored: false,
+            ..Default::default()
+        };
+        let error = cleanup_pending_export_with(
+            &mut batch,
+            "/data/media/10",
+            |_| -> Result<bool, String> { panic!("unverified export checked Android") },
+            |_| -> Result<(), String> { panic!("unverified export deleted") },
+        )
+        .unwrap_err();
+        assert!(error.contains("requires verified host storage"));
+        assert!(batch.export_blocked());
+        assert_eq!(
+            batch.export.as_deref(),
+            Some("/data/media/10/DCIM/export.jpg")
+        );
+    }
+
+    #[test]
+    fn session_reconciliation_retries_cleanup_after_failure() {
+        let mut batch = ProjectBatch {
+            export: Some("/data/media/10/DCIM/export.jpg".into()),
+            host_stored: true,
+            ..Default::default()
+        };
+        let mut remove_attempts = 0;
+        let error = reconcile_project_session_export_with(
+            &mut batch,
+            "/data/media/10",
+            |_| Ok(true),
+            |_| {
+                remove_attempts += 1;
+                Err("ADB lost during removal".into())
+            },
+        )
+        .unwrap_err();
+        assert!(error.contains("host export was stored"));
+        assert_eq!(remove_attempts, 1);
+        assert!(batch.export_blocked());
+        assert!(batch.host_stored);
+        assert_eq!(
+            batch.export.as_deref(),
+            Some("/data/media/10/DCIM/export.jpg")
+        );
+
+        // A later preparation sees the Android file is already absent. Host
+        // verification makes that a successful, idempotent reconciliation.
+        reconcile_project_session_export_with(
+            &mut batch,
+            "/data/media/10",
+            |_| Ok(false),
+            |_| -> Result<(), String> { panic!("absent export removed again") },
+        )
+        .unwrap();
+        assert!(!batch.export_blocked());
+        assert!(!batch.host_stored);
+        assert!(batch.export.is_none());
+        assert_eq!(batch.confirmed_exports, 1);
+    }
+
+    #[test]
+    fn session_reconciliation_preserves_export_outside_worker_storage() {
+        let mut batch = ProjectBatch {
+            export: Some("/data/media/11/DCIM/export.jpg".into()),
+            host_stored: true,
+            ..Default::default()
+        };
+        let error = reconcile_project_session_export_with(
+            &mut batch,
+            "/data/media/10",
+            |_| -> Result<bool, String> { panic!("foreign export checked Android") },
+            |_| -> Result<(), String> { panic!("foreign export deleted") },
+        )
+        .unwrap_err();
+        assert!(error.contains("outside the worker storage"));
+        assert!(batch.export_blocked());
+        assert!(batch.host_stored);
+        assert_eq!(
+            batch.export.as_deref(),
+            Some("/data/media/11/DCIM/export.jpg")
+        );
     }
 
     #[test]
