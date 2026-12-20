@@ -185,7 +185,7 @@ export const Filmstrip: React.FC = () => {
           onConfirm={() => void confirmRestore()}
         />
       )}
-      <div className="relative flex min-h-0 w-full flex-1 flex-col justify-end">
+      <div className="relative mt-auto flex w-full shrink-0 flex-col">
         <div
           data-gallery-actions
           className="absolute bottom-full left-1/2 mb-2 flex h-12 max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-4 rounded-xl border border-white/[0.12] bg-[#1C1C1E]/55 px-3 shadow-xl backdrop-blur-2xl backdrop-saturate-180"
