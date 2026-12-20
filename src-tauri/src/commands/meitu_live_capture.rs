@@ -416,9 +416,12 @@ fn benchmark_preview_frame_sync(
     if project_worker >= super::meitu_worker::MAX_WORKERS {
         return Err("Meitu: unknown project worker".into());
     }
-    let slot = project_display_slot(project_worker)
-        .lock()
-        .map_err(|e| e.to_string())?;
+    // Preview polling is optional: while a worker holds its display slot for a
+    // critical capture operation, skip the request entirely instead of
+    // queueing behind it or injecting traffic into the shared channel.
+    let Ok(slot) = project_display_slot(project_worker).try_lock() else {
+        return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
+    };
     let Some(display) = slot.as_ref() else {
         return Ok(tauri::ipc::Response::new(Vec::<u8>::new()));
     };

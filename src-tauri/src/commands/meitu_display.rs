@@ -73,13 +73,137 @@ struct ProjectChannel {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
     broken: bool,
+    // Set after a header timeout: the abandoned request may still deliver a
+    // delayed response, so the next command must drain it before sending.
+    pending_response: bool,
+}
+
+// Header answers are tiny: one second is enough to decide the device is not
+// going to answer this request right now.
+const LATEST_HEADER_TIMEOUT: Duration = Duration::from_millis(1000);
+// Per-read slice for RGBA payload transfers.
+const PAYLOAD_READ_TIMEOUT: Duration = Duration::from_millis(500);
+// A ~1.2MB payload must survive transient WSA stalls: keep reading while the
+// transfer makes progress, and only fail when the whole budget is exhausted.
+const PAYLOAD_TRANSFER_BUDGET: Duration = Duration::from_secs(5);
+
+fn is_read_timeout(error: &std::io::Error) -> bool {
+    matches!(
+        error.kind(),
+        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+    )
+}
+
+// Outcome of reading one response header line.
+enum HeaderRead {
+    Line(String),
+    // Timed out before any byte of the response arrived: nothing was consumed
+    // from the stream, so it stays protocol-synchronized and the request can
+    // simply be abandoned without poisoning the channel.
+    CleanTimeout(std::io::Error),
+    Fatal(String),
 }
 
 impl ProjectChannel {
-    fn read_payload(&mut self, length: usize, sequence: u64) -> Result<Vec<u8>, String> {
+    // Reads one '\n'-terminated line manually: unlike `read_line`, the
+    // per-byte progress stays visible when a socket timeout interrupts the
+    // read, which is what makes the clean-timeout detection sound.
+    fn read_header(&mut self) -> HeaderRead {
+        let mut line = Vec::new();
+        loop {
+            match self.reader.fill_buf() {
+                Ok([]) => {
+                    return HeaderRead::Fatal("ImageReader latest channel closed".into());
+                }
+                Ok(available) => {
+                    if let Some(pos) = available.iter().position(|&byte| byte == b'\n') {
+                        line.extend_from_slice(&available[..pos]);
+                        self.reader.consume(pos + 1);
+                        return HeaderRead::Line(String::from_utf8_lossy(&line).into_owned());
+                    }
+                    line.extend_from_slice(available);
+                    let consumed = available.len();
+                    self.reader.consume(consumed);
+                }
+                Err(error) if is_read_timeout(&error) && line.is_empty() => {
+                    return HeaderRead::CleanTimeout(error);
+                }
+                Err(error) => {
+                    let stage = if line.is_empty() {
+                        "ImageReader latest read"
+                    } else {
+                        "ImageReader latest partial header"
+                    };
+                    return HeaderRead::Fatal(format!("{stage}: {error}"));
+                }
+            }
+        }
+    }
+
+    // Parses the payload size of a FRAME header, if the header announces one.
+    fn frame_payload_length(header: &str) -> Option<(u64, usize)> {
+        let fields = header.strip_prefix("FRAME ")?.split_whitespace();
+        let mut fields = fields;
+        let sequence = fields.next()?.parse::<u64>().ok()?;
+        let length = fields.nth(2)?.parse::<usize>().ok()?;
+        Some((sequence, length))
+    }
+
+    // Drains the response of a request whose header already timed out. The
+    // delayed answer must be consumed (without sending anything) before the
+    // next command, or the connection is safely invalidated.
+    fn resume_pending(&mut self) -> Result<(), String> {
+        if !self.pending_response {
+            return Ok(());
+        }
+        let _ = self
+            .reader
+            .get_ref()
+            .set_read_timeout(Some(LATEST_HEADER_TIMEOUT));
+        let header = match self.read_header() {
+            HeaderRead::Line(header) => header,
+            HeaderRead::CleanTimeout(_) => {
+                self.pending_response = false;
+                self.broken = true;
+                return Err("ImageReader pending response timeout: channel invalidated".into());
+            }
+            HeaderRead::Fatal(error) => {
+                self.pending_response = false;
+                self.broken = true;
+                return Err(error);
+            }
+        };
+        self.pending_response = false;
+        let header = header.trim_end();
+        if let Some((sequence, length)) = Self::frame_payload_length(header) {
+            // A delayed FRAME carries its RGBA payload on the same stream:
+            // discard it too, or every later response would desynchronize.
+            self.read_payload(length, sequence, PAYLOAD_TRANSFER_BUDGET)?;
+        }
+        Ok(())
+    }
+
+    fn read_payload(
+        &mut self,
+        length: usize,
+        sequence: u64,
+        budget: Duration,
+    ) -> Result<Vec<u8>, String> {
         let mut rgba = vec![0; length];
         let mut transferred = 0;
+        let deadline = Instant::now() + budget;
         while transferred < length {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                self.broken = true;
+                return Err(format!(
+                    "ImageReader payload read: transfer budget exhausted sequence={sequence} transferred={transferred} expected={length}"
+                ));
+            }
+            let _ = self
+                .reader
+                .get_ref()
+                .set_read_timeout(Some(remaining.min(PAYLOAD_READ_TIMEOUT)));
             match self.reader.read(&mut rgba[transferred..]) {
                 Ok(0) => {
                     self.broken = true;
@@ -89,6 +213,10 @@ impl ProjectChannel {
                 }
                 Ok(count) => transferred += count,
                 Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+                // A timed-out read consumed no bytes from the stream: the same
+                // request is still in flight, so keep reading until the budget
+                // runs out instead of poisoning the channel.
+                Err(error) if is_read_timeout(&error) => continue,
                 Err(error) => {
                     self.broken = true;
                     return Err(format!(
@@ -109,6 +237,7 @@ impl ProjectChannel {
         if self.broken {
             return Err("ImageReader capture channel is closed".into());
         }
+        self.resume_pending()?;
         self.writer
             .write_all(format!("latest {last_sequence}\n").as_bytes())
             .and_then(|_| self.writer.flush())
@@ -118,17 +247,19 @@ impl ProjectChannel {
             })?;
         self.reader
             .get_ref()
-            .set_read_timeout(Some(Duration::from_millis(1000)))
+            .set_read_timeout(Some(LATEST_HEADER_TIMEOUT))
             .map_err(|error| format!("ImageReader latest timeout: {error}"))?;
-        let mut header = String::new();
-        let read = self.reader.read_line(&mut header).map_err(|error| {
-            self.broken = true;
-            format!("ImageReader latest read: {error}")
-        })?;
-        if read == 0 {
-            self.broken = true;
-            return Err("ImageReader latest channel closed".into());
-        }
+        let header = match self.read_header() {
+            HeaderRead::Line(header) => header,
+            HeaderRead::CleanTimeout(error) => {
+                self.pending_response = true;
+                return Err(format!("ImageReader latest header timeout: {error}"));
+            }
+            HeaderRead::Fatal(error) => {
+                self.broken = true;
+                return Err(error);
+            }
+        };
         let header = header.trim_end();
         if header == "EMPTY" {
             return Ok(LatestSnapshot::Empty);
@@ -166,7 +297,7 @@ impl ProjectChannel {
         if length > 16 * 1024 * 1024 {
             return Err(format!("ImageReader payload is too large: {length}"));
         }
-        let rgba = self.read_payload(length, sequence)?;
+        let rgba = self.read_payload(length, sequence, PAYLOAD_TRANSFER_BUDGET)?;
         Ok(LatestSnapshot::Frame((width, height, rgba, sequence)))
     }
 
@@ -174,6 +305,7 @@ impl ProjectChannel {
         if self.broken {
             return Err("ImageReader capture channel is closed".into());
         }
+        self.resume_pending()?;
         self.writer
             .write_all(b"capture\n")
             .and_then(|_| self.writer.flush())
@@ -225,7 +357,7 @@ impl ProjectChannel {
         if length > 16 * 1024 * 1024 {
             return Err(format!("ImageReader payload is too large: {length}"));
         }
-        let rgba = self.read_payload(length, sequence)?;
+        let rgba = self.read_payload(length, sequence, timeout)?;
         Ok((width, height, rgba, sequence))
     }
 
@@ -235,6 +367,7 @@ impl ProjectChannel {
         if self.broken {
             return Err("ImageReader capture channel is closed".into());
         }
+        self.resume_pending()?;
         self.writer
             .write_all(b"stats\n")
             .and_then(|_| self.writer.flush())
@@ -575,6 +708,7 @@ impl AndroidDisplay {
                 reader,
                 writer,
                 broken: false,
+                pending_response: false,
             }));
             display.keep_awake()?;
             Ok(())
@@ -891,6 +1025,7 @@ mod tests {
                 reader: BufReader::new(client.try_clone().unwrap()),
                 writer: client,
                 broken: false,
+                pending_response: false,
             })),
         });
 
@@ -955,6 +1090,144 @@ mod tests {
     }
 
     #[test]
+    fn delayed_stale_response_is_drained_before_the_next_request() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut commands = BufReader::new(stream.try_clone().unwrap());
+            let mut command = String::new();
+            commands.read_line(&mut command).unwrap();
+            assert_eq!(command, "latest 0\n");
+            // The response for the abandoned request arrives only after the
+            // client's header timeout has expired.
+            thread::sleep(LATEST_HEADER_TIMEOUT + Duration::from_millis(400));
+            stream.write_all(b"FRAME 7 1 1 4\nABCD").unwrap();
+            stream.flush().unwrap();
+            let mut command = String::new();
+            commands.read_line(&mut command).unwrap();
+            assert_eq!(command, "latest 0\n");
+            stream.write_all(b"UNCHANGED 8\n").unwrap();
+            stream.flush().unwrap();
+        });
+        let client = TcpStream::connect(address).unwrap();
+        let mut channel = ProjectChannel {
+            reader: BufReader::new(client.try_clone().unwrap()),
+            writer: client,
+            broken: false,
+            pending_response: false,
+        };
+        let first = channel.latest(0).err().unwrap();
+        assert!(first.contains("header timeout"), "{first}");
+        assert!(!channel.broken);
+        assert!(channel.pending_response);
+        // The next request must drain the stale FRAME (header and payload)
+        // before sending its own command: it cannot be consumed as the fresh
+        // answer, and no stale bytes may remain in the stream.
+        assert!(matches!(channel.latest(0), Ok(LatestSnapshot::Unchanged)));
+        assert!(!channel.broken);
+        assert!(!channel.pending_response);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn pending_response_that_never_arrives_invalidates_the_channel() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut commands = BufReader::new(stream.try_clone().unwrap());
+            let mut command = String::new();
+            commands.read_line(&mut command).unwrap();
+            // The abandoned request never produces a response: the second
+            // timeout must invalidate the connection instead of resending.
+            thread::sleep(LATEST_HEADER_TIMEOUT * 2 + Duration::from_millis(300));
+        });
+        let client = TcpStream::connect(address).unwrap();
+        let mut channel = ProjectChannel {
+            reader: BufReader::new(client.try_clone().unwrap()),
+            writer: client,
+            broken: false,
+            pending_response: false,
+        };
+        let first = channel.latest(0).err().unwrap();
+        assert!(first.contains("header timeout"), "{first}");
+        assert!(channel.pending_response);
+        let second = channel.latest(0).err().unwrap();
+        assert!(second.contains("pending response timeout"), "{second}");
+        assert!(channel.broken);
+        assert_eq!(
+            channel.latest(0).err().unwrap(),
+            "ImageReader capture channel is closed"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn latest_partial_header_response_poisons_the_channel() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut commands = BufReader::new(stream.try_clone().unwrap());
+            let mut command = String::new();
+            commands.read_line(&mut command).unwrap();
+            // A partial line without a newline desynchronizes the protocol:
+            // after this the channel must refuse every further request.
+            stream.write_all(b"FRAME 42").unwrap();
+            stream.flush().unwrap();
+            thread::sleep(LATEST_HEADER_TIMEOUT * 2);
+        });
+        let client = TcpStream::connect(address).unwrap();
+        let mut channel = ProjectChannel {
+            reader: BufReader::new(client.try_clone().unwrap()),
+            writer: client,
+            broken: false,
+            pending_response: false,
+        };
+        let first = channel.latest(0).err().unwrap();
+        assert!(
+            first.contains("ImageReader latest partial header"),
+            "{first}"
+        );
+        assert!(channel.broken);
+        assert_eq!(
+            channel.latest(0).err().unwrap(),
+            "ImageReader capture channel is closed"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn payload_transfer_budget_exhaustion_breaks_channel_mid_frame() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut commands = BufReader::new(stream.try_clone().unwrap());
+            let mut command = String::new();
+            commands.read_line(&mut command).unwrap();
+            // A started but stalled payload can never resynchronize: the
+            // budget must end the request and poison the channel.
+            stream.write_all(b"FRAME 42 2 3 24\n1234").unwrap();
+            stream.flush().unwrap();
+            thread::sleep(PAYLOAD_TRANSFER_BUDGET + Duration::from_millis(500));
+        });
+        let client = TcpStream::connect(address).unwrap();
+        let mut channel = ProjectChannel {
+            reader: BufReader::new(client.try_clone().unwrap()),
+            writer: client,
+            broken: false,
+            pending_response: false,
+        };
+        let error = channel.latest(0).err().unwrap();
+        assert!(error.contains("transfer budget exhausted"), "{error}");
+        assert!(error.contains("transferred=4 expected=24"), "{error}");
+        assert!(channel.broken);
+        server.join().unwrap();
+    }
+
+    #[test]
     fn broken_channel_preserves_first_payload_error() {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
@@ -973,6 +1246,7 @@ mod tests {
             reader: BufReader::new(client.try_clone().unwrap()),
             writer: client,
             broken: false,
+            pending_response: false,
         }));
         let first = display.try_latest_frame(0).unwrap().unwrap_err();
         assert!(first.contains("transferred=7 expected=24"), "{first}");
@@ -1059,6 +1333,7 @@ mod tests {
                 reader: BufReader::new(client.try_clone().unwrap()),
                 writer: client,
                 broken: false,
+                pending_response: false,
             })),
         });
 
@@ -1110,6 +1385,7 @@ mod tests {
             reader: BufReader::new(client.try_clone().unwrap()),
             writer: client,
             broken: false,
+            pending_response: false,
         };
         assert_eq!(channel.stats().unwrap().acquired_frames, 0);
         assert_eq!(channel.stats().unwrap().acquired_frames, 42);
@@ -1151,6 +1427,7 @@ mod tests {
                 reader: BufReader::new(client.try_clone().unwrap()),
                 writer: client,
                 broken: false,
+                pending_response: false,
             })),
         });
 
