@@ -255,14 +255,14 @@ export const Filmstrip: React.FC = () => {
       </div>
       <div className="relative flex min-h-0 w-full flex-1 flex-col px-3">
         <GalleryTabs />
-        <div className="flex min-h-0 flex-1 items-stretch gap-3 pt-2">
+        <div className="flex min-h-0 flex-1 items-stretch gap-3">
           {pendingImportCount > 0 && (
             <span role="status" className="sr-only">
               Импорт фото…
             </span>
           )}
           {itemCount === 0 ? (
-            <div className="flex min-w-0 flex-1 items-center px-3 text-xs text-white/45">
+            <div className="flex h-full min-w-0 flex-1 items-center px-3 text-xs text-white/45">
               {folder === "favorites" && "Пока нет лучших фотографий"}
               {folder === "processed" && "Пока нет обработанных фотографий"}
             </div>
@@ -295,7 +295,7 @@ export const Filmstrip: React.FC = () => {
                     requestDelete();
                   }
                 }}
-                className={`min-w-0 flex-1 overflow-x-hidden overflow-y-auto rounded ${showFocusOutline ? "focus-visible:outline focus-visible:outline-white/40" : "outline-none"}`}
+                className={`h-full min-w-0 flex-1 overflow-x-hidden overflow-y-auto rounded ${showFocusOutline ? "focus-visible:outline focus-visible:outline-white/40" : "outline-none"}`}
               >
                 <div
                   key={folder}
