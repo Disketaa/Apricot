@@ -4,7 +4,7 @@ import {
   PhotoFavoriteIndicator,
 } from "@features/photo-favorites/PhotoFavorites";
 import { galleryPhotos } from "@features/photo-favorites/photoFavoritesModel";
-import { ProjectApplyAction } from "@features/project-macros/ProjectApplyAction";
+import { ProjectApplyAction, WORKER_ANIMALS } from "@features/project-macros/ProjectApplyAction";
 import { deleteProjectPhoto, restoreProjectPhoto } from "@shared/lib/tauri";
 import type { PhotoItem } from "@shared/types";
 import { StudioConfirmDialog, StudioIconButton, StudioLoadingGradient } from "@shared/ui";
@@ -23,9 +23,21 @@ import {
 } from "./PhotoSelectionSurface";
 import { ProcessedIndicator } from "./ProcessedIndicator";
 
+function WorkerAnimalBadge({ worker }: { worker: number }) {
+  const animal = WORKER_ANIMALS[worker] ?? WORKER_ANIMALS[0];
+  const Icon = animal.icon;
+  return (
+    <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
+      <span className="worker-animal-badge flex h-8 w-8 items-center justify-center rounded-full border border-white/[0.12] bg-[#1C1C1E]/80 shadow-lg backdrop-blur-md">
+        <Icon size={18} strokeWidth={1.5} color={animal.color} aria-hidden="true" />
+      </span>
+    </div>
+  );
+}
+
 export const Filmstrip: React.FC = () => {
   const [deleting, setDeleting] = useState<PhotoItem[] | null>(null);
-  const [restoring, setRestoring] = useState<PhotoItem | null>(null);
+  const [restoring, setRestoring] = useState<PhotoItem[] | null>(null);
   const [galleryWidth, setGalleryWidth] = useState(0);
   const [showFocusOutline, setShowFocusOutline] = useState(true);
   const [selectionFlash, setSelectionFlash] = useState(0);
@@ -50,14 +62,13 @@ export const Filmstrip: React.FC = () => {
   const selectPhotoArea = useEditorStore((state) => state.selectPhotoArea);
   const { footerRef, scrollRef, rowRef, previewSelection } = usePhotoSelectionGallery();
   const selected = previewSelection ?? new Set(selectedIds);
-  const activePhoto = photos.find((photo) => photo.id === activePhotoId);
   const canEdit = (photo: PhotoItem) =>
     !isUpdatingPhotos &&
     !isPhotoLocked({ isProcessing, processingPhotoIds, queuedPhotoIds }, photo.id);
-  const deletablePhoto = activePhoto && canEdit(activePhoto) ? activePhoto : undefined;
   const deletablePhotos = photos.filter(
     (photo) => selectedIds.includes(photo.id) && canEdit(photo)
   );
+  const restorablePhotos = deletablePhotos.filter((photo) => photo.processedPath);
   const activeIndex = photos.findIndex((photo) => photo.id === activePhotoId);
   const itemCount = photos.length + pendingImportCount;
 
@@ -131,13 +142,23 @@ export const Filmstrip: React.FC = () => {
     }
   };
 
+  const requestRestore = () => {
+    if (!restorablePhotos.length) return;
+    setDeleteError("");
+    setRestoring(restorablePhotos);
+  };
+
   const confirmRestore = async () => {
     const { beginPhotoUpdate, finishPhotoUpdate, syncProjectPhotos } = useEditorStore.getState();
-    if (!project || !restoring || deleteBusy || !beginPhotoUpdate([restoring.id])) return;
+    if (!project || !restoring || deleteBusy || !beginPhotoUpdate(restoring.map(({ id }) => id)))
+      return;
     setDeleteBusy(true);
     setDeleteError("");
     try {
-      syncProjectPhotos(await restoreProjectPhoto(project.id, restoring.id), false, [restoring.id]);
+      for (const photo of restoring) {
+        syncProjectPhotos(await restoreProjectPhoto(project.id, photo.id), false, [photo.id]);
+        setRestoring((remaining) => remaining?.filter((item) => item.id !== photo.id) ?? null);
+      }
       setRestoring(null);
     } catch (error) {
       setDeleteError(String(error));
@@ -183,10 +204,14 @@ export const Filmstrip: React.FC = () => {
       )}
       {restoring && (
         <StudioConfirmDialog
-          title="Вернуть исходное фото?"
+          title={restoring.length === 1 ? "Вернуть исходное фото?" : "Вернуть исходные фото?"}
           confirmLabel="Вернуть"
           busyLabel="Возвращение..."
-          description={`Фото «${restoring.name}» вернётся к исходному виду. Его обработанные файлы будут удалены с диска.`}
+          description={
+            restoring.length === 1
+              ? `Фото «${restoring[0].name}» вернётся к исходному виду. Его обработанные файлы будут удалены с диска.`
+              : `Фото вернутся к исходному виду: ${restoring.length}. Их обработанные файлы будут удалены с диска.`
+          }
           busy={deleteBusy}
           error={deleteError}
           onCancel={() => setRestoring(null)}
@@ -199,11 +224,13 @@ export const Filmstrip: React.FC = () => {
       >
         <div className="flex shrink-0 items-center gap-4 text-xs font-medium text-white/60 tabular-nums">
           <span
-            className="whitespace-nowrap"
+            className="flex items-center gap-1 whitespace-nowrap"
             title="Текущее фото / всего фото"
             aria-label={`Фото ${activeIndex >= 0 ? activeIndex + 1 : 0} из ${photos.length}`}
           >
-            {activeIndex >= 0 ? activeIndex + 1 : 0} / {photos.length}
+            <span>
+              № {activeIndex >= 0 ? activeIndex + 1 : 0} из {photos.length}
+            </span>
           </span>
           <span
             className="flex items-center gap-1 whitespace-nowrap"
@@ -226,13 +253,8 @@ export const Filmstrip: React.FC = () => {
             icon={RotateCcw}
             label="Вернуть исходное фото"
             variant="ghost"
-            disabled={!deletablePhoto?.processedPath}
-            onClick={() => {
-              if (deletablePhoto) {
-                setDeleteError("");
-                setRestoring(deletablePhoto);
-              }
-            }}
+            disabled={!restorablePhotos.length}
+            onClick={requestRestore}
           />
           <StudioIconButton
             icon={Trash2}
@@ -365,6 +387,11 @@ export const Filmstrip: React.FC = () => {
                           <ProcessedIndicator />
                         )}
                         {isCurrentProcessing && <StudioLoadingGradient />}
+                        {isCurrentProcessing && (
+                          <WorkerAnimalBadge
+                            worker={Math.max(0, processingPhotoIds.indexOf(photo.id))}
+                          />
+                        )}
                         <PhotoFavoriteIndicator liked={Boolean(photo.liked)} />
                       </div>
                     );
