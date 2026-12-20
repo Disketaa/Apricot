@@ -317,15 +317,17 @@ impl ProjectChannel {
             .get_ref()
             .set_read_timeout(Some(timeout))
             .map_err(|error| format!("ImageReader capture timeout: {error}"))?;
-        let mut header = String::new();
-        let read = self.reader.read_line(&mut header).map_err(|error| {
-            self.broken = true;
-            format!("ImageReader capture read: {error}")
-        })?;
-        if read == 0 {
-            self.broken = true;
-            return Err("ImageReader capture channel closed".into());
-        }
+        let header = match self.read_header() {
+            HeaderRead::Line(header) => header,
+            HeaderRead::CleanTimeout(error) => {
+                self.pending_response = true;
+                return Err(format!("ImageReader capture header timeout: {error}"));
+            }
+            HeaderRead::Fatal(error) => {
+                self.broken = true;
+                return Err(error);
+            }
+        };
         let header = header.trim_end();
         if let Some(error) = header.strip_prefix("ERROR ") {
             return Err(error.to_owned());
@@ -377,17 +379,19 @@ impl ProjectChannel {
             })?;
         self.reader
             .get_ref()
-            .set_read_timeout(Some(Duration::from_millis(1000)))
+            .set_read_timeout(Some(LATEST_HEADER_TIMEOUT))
             .map_err(|error| format!("ImageReader stats timeout: {error}"))?;
-        let mut header = String::new();
-        let read = self.reader.read_line(&mut header).map_err(|error| {
-            self.broken = true;
-            format!("ImageReader stats read: {error}")
-        })?;
-        if read == 0 {
-            self.broken = true;
-            return Err("ImageReader stats channel closed".into());
-        }
+        let header = match self.read_header() {
+            HeaderRead::Line(header) => header,
+            HeaderRead::CleanTimeout(error) => {
+                self.pending_response = true;
+                return Err(format!("ImageReader stats header timeout: {error}"));
+            }
+            HeaderRead::Fatal(error) => {
+                self.broken = true;
+                return Err(error);
+            }
+        };
         parse_stats(header.trim_end())
     }
 }
@@ -1459,5 +1463,367 @@ mod tests {
             project_channel: None,
         });
         assert!(display.project_counters().is_none());
+    }
+
+    #[test]
+    fn capture_uses_caller_timeout_not_latest_timeout() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut commands = BufReader::new(stream.try_clone().unwrap());
+            let mut command = String::new();
+            commands.read_line(&mut command).unwrap();
+            assert_eq!(command, "capture\n");
+            // Never respond: the capture header read must time out at the
+            // caller's timeout, not at LATEST_HEADER_TIMEOUT.
+            thread::sleep(Duration::from_secs(2));
+        });
+        let client = TcpStream::connect(address).unwrap();
+        let mut channel = ProjectChannel {
+            reader: BufReader::new(client.try_clone().unwrap()),
+            writer: client,
+            broken: false,
+            pending_response: false,
+        };
+        let started = Instant::now();
+        let error = channel.capture(Duration::from_millis(50)).err().unwrap();
+        let elapsed = started.elapsed();
+        assert!(error.contains("header timeout"), "{error}");
+        // Should time out at ~50ms, not at 1s (LATEST_HEADER_TIMEOUT).
+        assert!(elapsed < Duration::from_secs(1), "elapsed={elapsed:?}");
+        assert!(channel.pending_response);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn capture_delayed_response_is_drained_before_next_capture() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut commands = BufReader::new(stream.try_clone().unwrap());
+            let mut command = String::new();
+            commands.read_line(&mut command).unwrap();
+            assert_eq!(command, "capture\n");
+            // The response arrives only after the capture header timeout.
+            thread::sleep(Duration::from_millis(100) + Duration::from_millis(400));
+            stream.write_all(b"FRAME 7 1 1 4\nABCD").unwrap();
+            stream.flush().unwrap();
+            let mut command = String::new();
+            commands.read_line(&mut command).unwrap();
+            assert_eq!(command, "capture\n");
+            stream.write_all(b"FRAME 8 2 2 8\n12345678").unwrap();
+            stream.flush().unwrap();
+        });
+        let client = TcpStream::connect(address).unwrap();
+        let mut channel = ProjectChannel {
+            reader: BufReader::new(client.try_clone().unwrap()),
+            writer: client,
+            broken: false,
+            pending_response: false,
+        };
+        let first = channel.capture(Duration::from_millis(100)).err().unwrap();
+        assert!(first.contains("header timeout"), "{first}");
+        assert!(!channel.broken);
+        assert!(channel.pending_response);
+        // The next capture drains the stale FRAME (header + payload) before
+        // sending its own command: no stale bytes may remain in the stream.
+        let result = channel.capture(Duration::from_millis(100));
+        assert!(matches!(result, Ok((_, _, _, 8))), "{result:?}");
+        assert!(!channel.broken);
+        assert!(!channel.pending_response);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn capture_header_timeout_never_arrives_invalidates_channel() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut commands = BufReader::new(stream.try_clone().unwrap());
+            let mut command = String::new();
+            commands.read_line(&mut command).unwrap();
+            // The abandoned capture never produces a response: the second
+            // timeout must invalidate the connection instead of resending.
+            thread::sleep(LATEST_HEADER_TIMEOUT * 2 + Duration::from_millis(300));
+        });
+        let client = TcpStream::connect(address).unwrap();
+        let mut channel = ProjectChannel {
+            reader: BufReader::new(client.try_clone().unwrap()),
+            writer: client,
+            broken: false,
+            pending_response: false,
+        };
+        let first = channel.capture(Duration::from_millis(100)).err().unwrap();
+        assert!(first.contains("header timeout"), "{first}");
+        assert!(channel.pending_response);
+        let second = channel.capture(Duration::from_millis(100)).err().unwrap();
+        assert!(second.contains("pending response timeout"), "{second}");
+        assert!(channel.broken);
+        assert_eq!(
+            channel.capture(Duration::from_millis(100)).err().unwrap(),
+            "ImageReader capture channel is closed"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn capture_partial_header_poisons_channel() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut commands = BufReader::new(stream.try_clone().unwrap());
+            let mut command = String::new();
+            commands.read_line(&mut command).unwrap();
+            assert_eq!(command, "capture\n");
+            // A partial line without a newline desynchronizes the protocol:
+            // after this the channel must refuse every further request.
+            stream.write_all(b"FRAME 42").unwrap();
+            stream.flush().unwrap();
+            thread::sleep(Duration::from_millis(100) * 2);
+        });
+        let client = TcpStream::connect(address).unwrap();
+        let mut channel = ProjectChannel {
+            reader: BufReader::new(client.try_clone().unwrap()),
+            writer: client,
+            broken: false,
+            pending_response: false,
+        };
+        let first = channel.capture(Duration::from_millis(100)).err().unwrap();
+        assert!(
+            first.contains("ImageReader latest partial header"),
+            "{first}"
+        );
+        assert!(channel.broken);
+        assert_eq!(
+            channel.capture(Duration::from_millis(100)).err().unwrap(),
+            "ImageReader capture channel is closed"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn capture_payload_eof_poisons_channel() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut commands = BufReader::new(stream.try_clone().unwrap());
+            let mut command = String::new();
+            commands.read_line(&mut command).unwrap();
+            assert_eq!(command, "capture\n");
+            // Announce a 24-byte payload but close after 4 bytes: incomplete
+            // payload must invalidate the channel.
+            stream.write_all(b"FRAME 42 2 3 24\n1234").unwrap();
+            stream.flush().unwrap();
+            thread::sleep(Duration::from_millis(100));
+            drop(stream);
+        });
+        let client = TcpStream::connect(address).unwrap();
+        let mut channel = ProjectChannel {
+            reader: BufReader::new(client.try_clone().unwrap()),
+            writer: client,
+            broken: false,
+            pending_response: false,
+        };
+        let error = channel.capture(Duration::from_secs(2)).err().unwrap();
+        assert!(error.contains("unexpected EOF"), "{error}");
+        assert!(channel.broken);
+        assert_eq!(
+            channel.capture(Duration::from_millis(100)).err().unwrap(),
+            "ImageReader capture channel is closed"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stats_delayed_response_is_drained_before_next_stats() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut commands = BufReader::new(stream.try_clone().unwrap());
+            let mut command = String::new();
+            commands.read_line(&mut command).unwrap();
+            assert_eq!(command, "stats\n");
+            // The response arrives only after the stats header timeout.
+            thread::sleep(LATEST_HEADER_TIMEOUT + Duration::from_millis(400));
+            stream.write_all(b"STATS 7 3 15000000\n").unwrap();
+            stream.flush().unwrap();
+            let mut command = String::new();
+            commands.read_line(&mut command).unwrap();
+            assert_eq!(command, "stats\n");
+            stream.write_all(b"STATS 8 4 20000000\n").unwrap();
+            stream.flush().unwrap();
+        });
+        let client = TcpStream::connect(address).unwrap();
+        let mut channel = ProjectChannel {
+            reader: BufReader::new(client.try_clone().unwrap()),
+            writer: client,
+            broken: false,
+            pending_response: false,
+        };
+        let first = channel.stats().err().unwrap();
+        assert!(first.contains("header timeout"), "{first}");
+        assert!(!channel.broken);
+        assert!(channel.pending_response);
+        // The next stats drains the stale STATS before sending its own command.
+        let counters = channel.stats().unwrap();
+        assert_eq!(counters.acquired_frames, 8);
+        assert_eq!(counters.converted_frames, 4);
+        assert_eq!(counters.conversion_micros, 20_000);
+        assert!(!channel.broken);
+        assert!(!channel.pending_response);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stats_header_timeout_never_arrives_invalidates_channel() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (stream, _) = listener.accept().unwrap();
+            let mut commands = BufReader::new(stream.try_clone().unwrap());
+            let mut command = String::new();
+            commands.read_line(&mut command).unwrap();
+            // The abandoned stats never produces a response: the second
+            // timeout must invalidate the connection instead of resending.
+            thread::sleep(LATEST_HEADER_TIMEOUT * 2 + Duration::from_millis(300));
+        });
+        let client = TcpStream::connect(address).unwrap();
+        let mut channel = ProjectChannel {
+            reader: BufReader::new(client.try_clone().unwrap()),
+            writer: client,
+            broken: false,
+            pending_response: false,
+        };
+        let first = channel.stats().err().unwrap();
+        assert!(first.contains("header timeout"), "{first}");
+        assert!(channel.pending_response);
+        let second = channel.stats().err().unwrap();
+        assert!(second.contains("pending response timeout"), "{second}");
+        assert!(channel.broken);
+        assert_eq!(
+            channel.stats().err().unwrap(),
+            "ImageReader capture channel is closed"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stats_partial_header_poisons_channel() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut commands = BufReader::new(stream.try_clone().unwrap());
+            let mut command = String::new();
+            commands.read_line(&mut command).unwrap();
+            assert_eq!(command, "stats\n");
+            // A partial line without a newline desynchronizes the protocol:
+            // after this the channel must refuse every further request.
+            stream.write_all(b"STATS 8").unwrap();
+            stream.flush().unwrap();
+            thread::sleep(LATEST_HEADER_TIMEOUT * 2);
+        });
+        let client = TcpStream::connect(address).unwrap();
+        let mut channel = ProjectChannel {
+            reader: BufReader::new(client.try_clone().unwrap()),
+            writer: client,
+            broken: false,
+            pending_response: false,
+        };
+        let first = channel.stats().err().unwrap();
+        assert!(
+            first.contains("ImageReader latest partial header"),
+            "{first}"
+        );
+        assert!(channel.broken);
+        assert_eq!(
+            channel.stats().err().unwrap(),
+            "ImageReader capture channel is closed"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn capture_then_stats_shares_pending_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut commands = BufReader::new(stream.try_clone().unwrap());
+            let mut command = String::new();
+            commands.read_line(&mut command).unwrap();
+            assert_eq!(command, "capture\n");
+            // The capture response arrives only after the capture header
+            // timeout: it must be drained before the stats command.
+            thread::sleep(Duration::from_millis(100) + Duration::from_millis(400));
+            stream.write_all(b"FRAME 7 1 1 4\nABCD").unwrap();
+            stream.flush().unwrap();
+            let mut command = String::new();
+            commands.read_line(&mut command).unwrap();
+            assert_eq!(command, "stats\n");
+            stream.write_all(b"STATS 8 4 20000000\n").unwrap();
+            stream.flush().unwrap();
+        });
+        let client = TcpStream::connect(address).unwrap();
+        let mut channel = ProjectChannel {
+            reader: BufReader::new(client.try_clone().unwrap()),
+            writer: client,
+            broken: false,
+            pending_response: false,
+        };
+        let first = channel.capture(Duration::from_millis(100)).err().unwrap();
+        assert!(first.contains("header timeout"), "{first}");
+        assert!(channel.pending_response);
+        // stats drains the stale FRAME (header + payload) before sending
+        // stats: at most one outstanding request across command types.
+        let counters = channel.stats().unwrap();
+        assert_eq!(counters.acquired_frames, 8);
+        assert!(!channel.broken);
+        assert!(!channel.pending_response);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn stats_then_capture_shares_pending_response() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut commands = BufReader::new(stream.try_clone().unwrap());
+            let mut command = String::new();
+            commands.read_line(&mut command).unwrap();
+            assert_eq!(command, "stats\n");
+            // The stats response arrives only after the stats header timeout.
+            thread::sleep(LATEST_HEADER_TIMEOUT + Duration::from_millis(400));
+            stream.write_all(b"STATS 7 3 15000000\n").unwrap();
+            stream.flush().unwrap();
+            let mut command = String::new();
+            commands.read_line(&mut command).unwrap();
+            assert_eq!(command, "capture\n");
+            stream.write_all(b"FRAME 8 2 2 8\n12345678").unwrap();
+            stream.flush().unwrap();
+        });
+        let client = TcpStream::connect(address).unwrap();
+        let mut channel = ProjectChannel {
+            reader: BufReader::new(client.try_clone().unwrap()),
+            writer: client,
+            broken: false,
+            pending_response: false,
+        };
+        let first = channel.stats().err().unwrap();
+        assert!(first.contains("header timeout"), "{first}");
+        assert!(channel.pending_response);
+        // capture drains the stale STATS before sending capture.
+        let result = channel.capture(Duration::from_millis(100));
+        assert!(matches!(result, Ok((_, _, _, 8))), "{result:?}");
+        assert!(!channel.broken);
+        assert!(!channel.pending_response);
+        server.join().unwrap();
     }
 }
