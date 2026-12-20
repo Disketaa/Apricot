@@ -18,6 +18,7 @@ Read before you edit:
 - Focused Rust tests: `cargo test --manifest-path src-tauri/Cargo.toml --lib -- <filter>`.
 - Live smoke tests (marked `#[ignore]`): `cargo test --manifest-path src-tauri/Cargo.toml --lib -- <filter> --ignored`.
 - Run heavy cargo and npm commands one at a time, each with its own log file. Start none of them while a benchmark is running (details in `src-tauri/AGENTS.md`).
+- Commits: use one plain-line subject only; put any generated-by/co-author note in that line, with no body or Conventional Commits prefix.
 
 ## 3. Definition of done
 A task is finished when all of these are true. Report each one in your final message.
