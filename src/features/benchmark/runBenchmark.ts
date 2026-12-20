@@ -1,3 +1,4 @@
+import { sourceForJob } from "@features/benchmark/benchmarkInputs";
 import { timingSummary } from "@features/benchmark/benchmarkStats";
 import { enabledSteps, type NamedMacro } from "@features/meitu/macroModel";
 import { openProjectPhotoWithRecovery } from "@features/project-macros/openProjectPhotoWithRecovery";
@@ -72,7 +73,7 @@ function actionLabel(step: MeituMacroStep): { type: string; name: string } {
 
 export async function runBenchmark(
   scenario: NamedMacro,
-  referencePath: string,
+  referencePaths: string[],
   workerCount: number,
   photoCount: number,
   signal: AbortSignal,
@@ -94,6 +95,13 @@ export async function runBenchmark(
     throw new Error(`«${scenario.name}»: запишите сценарий в редакторе.`);
   }
   const totalPhotos = Math.min(100, Math.max(1, Math.floor(photoCount) || 1));
+  if (!referencePaths.length) throw new Error("Не выбрано ни одного исходного фото.");
+  // Job n opens jobSources[n]: distinct inputs cycle across jobs, so with one
+  // input every job opens the same reference (single-reference mode).
+  const jobSources = Array.from({ length: totalPhotos }, (_, job) =>
+    sourceForJob(referencePaths, job)
+  );
+  const jobInputNames = new Map<number, string>();
   const workerLimit = Math.min(
     Math.max(1, Math.floor(workerCount) || 1),
     MAX_MEITU_WORKERS,
@@ -266,9 +274,11 @@ export async function runBenchmark(
         const warm = (workerCompleted.get(worker) ?? 0) > 0;
         let restarted = false;
         recoveredBeforeOpen = recoveryOutcomes.length;
-        distinctInputs.add(referencePath);
+        const sourcePath = jobSources[job];
+        distinctInputs.add(sourcePath);
+        jobInputNames.set(job, sourcePath);
         const opened = await openProjectPhotoWithRecovery(
-          referencePath,
+          sourcePath,
           worker,
           warm,
           signal,
@@ -447,11 +457,24 @@ export async function runBenchmark(
       `Warm openings: ${warmOpenings}; successful warm exports: ${successfulWarmExports}; ` +
       `recoveries: ${recoveryOutcomes.length} (succeeded ${recovered}, failed ${failedRecoveries}); ` +
       `distinct input images: ${distinctInputs.size}`;
+    // Actual job→source mapping for the jobs that were attempted, grouped by
+    // source (job numbers are 1-based to match the report elsewhere).
+    const jobsBySource = new Map<string, number[]>();
+    for (const [job, source] of jobInputNames) {
+      const jobs = jobsBySource.get(source) ?? [];
+      jobs.push(job + 1);
+      jobsBySource.set(source, jobs);
+    }
+    const inputAssignmentLines = Array.from(
+      jobsBySource,
+      ([source, jobs]) => `  ${source}: jobs ${jobs.join(", ")}`
+    );
     const lines = [
       `Apricot benchmark ${runId}`,
       `Build base commit: ${import.meta.env.VITE_APRICOT_COMMIT} (working tree may contain changes)`,
       `Workers: ${workerLimit}; photos: ${totalPhotos}; scenario: ${scenario.name}; monitoring: ${monitoring ? "on" : "off"}`,
       warmExportsLine,
+      ...(jobInputNames.size ? ["Input assignment (job → source):", ...inputAssignmentLines] : []),
       `Elapsed: ${elapsed.toFixed(2)} s; throughput: ${(elapsed ? (completed * 60) / elapsed : 0).toFixed(2)} photos/min; photos: ${completed} successful, ${failedPhotos} failed, ${signal.aborted ? totalPhotos - completed - failedPhotos : 0} cancelled, ${signal.aborted ? 0 : totalPhotos - completed - failedPhotos} unprocessed; export failures: ${failedExports}`,
       telemetry
         ? `CPU avg/peak: system ${telemetry.totalCpuAvg.toFixed(1)}/${telemetry.totalCpuPeak.toFixed(1)}%, WSA ${telemetry.wsaCpuAvg.toFixed(1)}/${telemetry.wsaCpuPeak.toFixed(1)}%, Apricot ${telemetry.apricotCpuAvg.toFixed(1)}/${telemetry.apricotCpuPeak.toFixed(1)}%; WSA RAM avg/peak: ${telemetry.wsaMemoryAvgMb.toFixed(1)}/${telemetry.wsaMemoryPeakMb.toFixed(1)} MB${telemetry.wsaVmDetected ? `; VM RAM avg/peak: ${telemetry.wsaVmMemoryAvgMb?.toFixed(1) ?? "?"}/${telemetry.wsaVmMemoryPeakMb?.toFixed(1) ?? "?"} MB` : " (VM unavailable)"}`
