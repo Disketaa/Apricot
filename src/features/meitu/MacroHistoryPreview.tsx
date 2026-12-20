@@ -4,6 +4,8 @@ import React, { useEffect, useRef, useState } from "react";
 import { getMacroFrame, type MacroFrameMetadata } from "./macroTimeline";
 
 interface Props {
+  children?: React.ReactNode;
+  forcedId?: string;
   frames: MacroFrameMetadata[];
   events: EventTarget;
   points?: StudioImagePoint[];
@@ -13,10 +15,13 @@ interface Props {
 export const MacroHistoryPreview: React.FC<Props> = ({
   frames,
   events,
+  children,
+  forcedId,
   points = [],
   highlightedId = null,
 }) => {
-  const [id, setId] = useState<string | null>(null);
+  const [selected, setId] = useState<string | null>(null);
+  const id = forcedId ?? selected;
   const [src, setSrc] = useState("");
   const displayedUrl = useRef("");
   useEffect(() => () => URL.revokeObjectURL(displayedUrl.current), []);
@@ -76,6 +81,7 @@ export const MacroHistoryPreview: React.FC<Props> = ({
       <span className="absolute left-2 top-2 z-10 rounded bg-black/70 px-2 py-1 text-xs text-white">
         История
       </span>
+      {children}
     </div>
   );
 };

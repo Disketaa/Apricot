@@ -70,7 +70,9 @@ export async function runProjectScenarios(
     // Include input and ADB overhead in addition to the recorded delay.
     const plannedMs = steps.reduce((sum, step) => {
       const inputMs = step.type === "swipe" ? Math.min(step.durationMs ?? 300, 500) : 100;
-      return sum + step.delayMs + inputMs + 250;
+      return (
+        sum + step.delayMs + (step.wait?.mode === "fixed" ? step.wait.fixedMs : 0) + inputMs + 250
+      );
     }, 0);
     return { ...scenario, steps, plannedMs };
   });

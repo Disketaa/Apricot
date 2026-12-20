@@ -1,3 +1,4 @@
+import { limitWait, migrateWait, enabledSteps } from "../src/features/meitu/macroModel.ts";
 import assert from "node:assert/strict";
 
 import { projectMacroTimeline } from "../src/features/meitu/macroTimelineProjection.ts";
@@ -34,3 +35,43 @@ assert.equal(result.frames.find((frame) => frame.id === "manual").capturedAt, 12
 assert.equal(projectMacroTimeline([tap("off", 5000, false)], []).duration, 0);
 assert.equal(projectMacroTimeline([{ ...swipe, durationMs: 2000 }], []).duration, 1500);
 console.log("Macro timeline projection checks passed");
+
+const legacy = {
+  width: 10,
+  height: 20,
+  steps: [tap("a", 250), tap("off", 900, false), swipe, tap("b", 12000)],
+};
+const migrated = migrateWait(legacy);
+assert.deepEqual(migrateWait(JSON.parse(JSON.stringify(migrated))), migrated);
+assert.deepEqual(
+  enabledSteps(migrated).map((s) => [s.delayMs, s.wait.fixedMs]),
+  [
+    [250, 1000],
+    [0, 12000],
+    [0, 0],
+  ]
+);
+const plan = (m) => projectMacroTimeline(m.steps, [], m.initialDelayMs);
+assert.equal(plan(migrated).duration, plan(legacy).duration);
+assert.deepEqual(
+  plan(migrated)
+    .actions.filter((s) => s.enabled)
+    .map((s) => s.timelineMs),
+  [250, 1250, 13750]
+);
+const swapped = { ...migrated, steps: [migrated.steps[2], migrated.steps[0]] };
+assert.deepEqual(
+  enabledSteps(swapped).map((s) => s.wait.fixedMs),
+  [12000, 1000]
+);
+swapped.steps[0].wait.mode = "result";
+assert.equal(plan(swapped).duration, 1750);
+assert.equal(enabledSteps(swapped)[1].delayMs, 0);
+
+assert.equal(migrated.steps[0].wait.timeoutMs, 5000);
+assert.equal(limitWait({ ...migrated.steps[0].wait, timeoutMs: 30000 }).timeoutMs, 15000);
+assert.equal(
+  limitWait({ ...migrated.steps[0].wait, mode: "result", timeoutMs: 1000, stabilityMs: 3000 })
+    .timeoutMs,
+  4000
+);

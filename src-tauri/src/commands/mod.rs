@@ -1,3 +1,4 @@
+mod adaptive_wait;
 pub mod adb_connection;
 pub mod benchmark;
 pub mod benchmark_telemetry;

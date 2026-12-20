@@ -8,15 +8,25 @@ import type { MacroFrameMetadata } from "./macroTimeline";
  * timelineMs is their actual recorded (or user-moved) position and is kept
  * as-is, including their original capturedAt.
  */
-export const projectMacroTimeline = (actions: MacroAction[], frames: MacroFrameMetadata[]) => {
-  let elapsed = 0;
+export const projectMacroTimeline = (
+  actions: MacroAction[],
+  frames: MacroFrameMetadata[],
+  initialDelayMs = 0
+) => {
+  let elapsed = initialDelayMs;
   const positions = new Map<string, number>();
   const projectedActions = actions.map((action) => {
     if (action.enabled) elapsed += action.delayMs;
     const position = elapsed;
     if (action.enabled && action.type === "swipe") elapsed += Math.min(action.durationMs, 500);
     positions.set(action.id, elapsed);
-    return { ...action, timelineMs: position };
+    const delayMs = action.wait
+      ? action.wait.mode === "fixed"
+        ? action.wait.fixedMs
+        : 0
+      : action.delayMs;
+    if (action.enabled && action.wait) elapsed += delayMs;
+    return { ...action, delayMs, timelineMs: position };
   });
   const projectedFrames = frames
     .flatMap((frame) => {

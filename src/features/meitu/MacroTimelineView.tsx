@@ -6,6 +6,8 @@ import { frameAtTime, type MacroFrameMetadata } from "./macroTimeline";
 import { projectMacroTimeline } from "./macroTimelineProjection";
 
 interface Props {
+  initialDelayMs?: number;
+  waitStatus?: string;
   scenarioId: string | null;
   actions: MacroAction[];
   frames: MacroFrameMetadata[];
@@ -23,6 +25,8 @@ interface Props {
 const SEGMENT_WIDTH = 240;
 
 export const MacroTimeline: React.FC<Props> = ({
+  initialDelayMs,
+  waitStatus,
   scenarioId,
   actions,
   frames,
@@ -36,12 +40,18 @@ export const MacroTimeline: React.FC<Props> = ({
   onFrame,
   onCurrentAction,
 }) => {
-  const projection = useMemo(() => projectMacroTimeline(actions, frames), [actions, frames]);
+  const projection = useMemo(
+    () => projectMacroTimeline(actions, frames, initialDelayMs),
+    [actions, frames, initialDelayMs]
+  );
   const displayedActions = useMemo(
     () =>
       projection.actions.map((action) => ({
         ...action,
-        timelineMs: Math.max(0, (action.timelineMs ?? 0) - (action.enabled ? action.delayMs : 0)),
+        timelineMs: Math.max(
+          0,
+          (action.timelineMs ?? 0) - (action.enabled && !action.wait ? action.delayMs : 0)
+        ),
       })),
     [projection.actions]
   );
@@ -196,6 +206,11 @@ export const MacroTimeline: React.FC<Props> = ({
       className={`macro-timeline ${disabled && !playbackStepId ? "macro-timeline--disabled" : ""}`}
       aria-label="История сценария"
     >
+      {waitStatus && (
+        <span className="absolute right-2 top-1 z-10 text-xs tabular-nums pointer-events-none">
+          {waitStatus}
+        </span>
+      )}
       <div
         ref={scroller}
         className={`macro-timeline__scroll ${dragging ? "macro-timeline__scroll--dragging" : ""}`}
@@ -306,6 +321,23 @@ export const MacroTimeline: React.FC<Props> = ({
                       style={{ left: x - start, width: delayWidth + swipeWidth }}
                       title={`${index + 1}. ${action.name}${coordinates}`}
                     >
+                      {swipeWidth > 0 && (
+                        <>
+                          <span
+                            className="macro-timeline__swipe-line"
+                            style={{ width: swipeWidth }}
+                          />
+                          <span className="macro-timeline__diamond" style={{ left: swipeWidth }} />
+                        </>
+                      )}
+                      {(action.wait?.mode === "change" || action.wait?.mode === "result") && (
+                        <span
+                          className="absolute -top-3 motion-safe:transition-opacity"
+                          style={{ left: swipeWidth + 4, opacity: highlighted ? 1 : 0.65 }}
+                        >
+                          ◷
+                        </span>
+                      )}
                       <span
                         data-group-highlighted={(showCount && groupHighlighted) || undefined}
                         className={`macro-timeline__diamond ${showCount ? "macro-timeline__diamond--group" : ""}`}

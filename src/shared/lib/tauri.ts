@@ -162,7 +162,21 @@ export const setProjectPhotosLiked = (projectId: string, photoIds: string[], lik
     liked,
   });
 
+export interface WaitRegion {
+  x: number;
+  y: number;
+  width: number;
+  height: number;
+}
+export interface ActionWait {
+  mode: "immediate" | "fixed" | "change" | "result";
+  fixedMs: number;
+  stabilityMs: number;
+  timeoutMs: number;
+  region?: WaitRegion;
+}
 export interface MeituMacroStep {
+  wait?: ActionWait;
   x: number;
   y: number;
   delayMs: number;
@@ -191,7 +205,8 @@ export const sendMeituPreviewTouch = (
   x: number,
   y: number
 ) => invoke<number | null>("meitu_preview_touch", { id, action, x, y });
-interface ReplayStepProgress {
+export interface ReplayStepProgress {
+  stableMs: number | null;
   index: number;
   completed: boolean;
   projectWorker: number | null;

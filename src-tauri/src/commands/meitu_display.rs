@@ -737,6 +737,22 @@ impl AndroidDisplay {
     // `last_sequence` is the consumer's last seen sequence; the device skips
     // the RGBA transfer when its cached frame is not newer. Fresh frames
     // update the shared `latest` cache reused by diagnostics.
+    pub(super) fn visual_probe(&self, sequence: u64) -> Result<Option<TimedPixels>, String> {
+        let mut channel = self
+            .project_channel
+            .as_ref()
+            .ok_or("Нет канала захвата")?
+            .lock()
+            .map_err(|e| e.to_string())?;
+        match channel.latest(sequence)? {
+            LatestSnapshot::Empty => Err("Нет кадра Meitu".into()),
+            LatestSnapshot::Unchanged => Ok(None),
+            LatestSnapshot::Frame((w, h, data, next)) => {
+                Ok(Some((w as i32, h as i32, data, next, Some(Instant::now()))))
+            }
+        }
+    }
+
     pub fn try_latest_frame(
         &self,
         last_sequence: u64,

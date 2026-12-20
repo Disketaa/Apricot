@@ -1,0 +1,295 @@
+use serde::{Deserialize, Serialize};
+
+#[derive(Clone, Copy, Debug, Deserialize, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub enum Mode {
+    Immediate,
+    Fixed,
+    Change,
+    Result,
+}
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Region {
+    x: f64,
+    y: f64,
+    width: f64,
+    height: f64,
+}
+#[derive(Clone, Copy, Deserialize, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Wait {
+    pub mode: Mode,
+    pub fixed_ms: u64,
+    pub region: Option<Region>,
+    pub stability_ms: u64,
+    pub timeout_ms: u64,
+}
+
+pub type Sample = Vec<[u8; 3]>;
+const CHANGE: f64 = 0.03;
+const MOTION: f64 = 0.01;
+impl Region {
+    pub fn sample(self, frame: [i32; 4], w: i32, h: i32, data: &[u8]) -> Result<Sample, String> {
+        let [l, t, r, b] = frame;
+        if l < 0
+            || t < 0
+            || r > w
+            || b > h
+            || r <= l
+            || b <= t
+            || data.len() != w as usize * h as usize * 4
+        {
+            return Err("Неверный размер кадра".into());
+        }
+        let axis = |a: f64, d: f64, start: i32, end: i32| {
+            let lo = a.clamp(0., 1.);
+            let hi = (a + d).clamp(0., 1.);
+            if !a.is_finite() || !d.is_finite() || hi <= lo {
+                return Err("Некорректная область ожидания");
+            }
+            Ok(std::array::from_fn::<_, 64, _>(|i| {
+                (start + ((lo + (hi - lo) * (i as f64 + 0.5) / 64.) * (end - start) as f64) as i32)
+                    .min(end - 1) as usize
+            }))
+        };
+        let xs = axis(self.x, self.width, l, r)?;
+        let ys = axis(self.y, self.height, t, b)?;
+        let mut out = Vec::with_capacity(4096);
+        for y in ys {
+            for x in xs {
+                let i = (y * w as usize + x) * 4;
+                out.push([data[i], data[i + 1], data[i + 2]])
+            }
+        }
+        Ok(out)
+    }
+}
+// Fraction of pixels with a visible channel shift, ignoring decoder noise.
+fn diff(a: &Sample, b: &Sample) -> f64 {
+    a.iter()
+        .zip(b)
+        .filter(|(p, q)| (0..3).any(|i| p[i].abs_diff(q[i]) > 12))
+        .count() as f64
+        / a.len() as f64
+}
+pub struct Detector {
+    base: Sample,
+    last: Sample,
+    anchor: Sample,
+    candidate: bool,
+    pub changed: Option<u64>,
+    pub resets: u32,
+    since: u64,
+}
+impl Detector {
+    pub fn new(base: Sample) -> Self {
+        Self {
+            base,
+            last: vec![],
+            anchor: vec![],
+            candidate: false,
+            changed: None,
+            resets: 0,
+            since: 0,
+        }
+    }
+    pub fn stable(&self, now: u64) -> Option<u64> {
+        self.changed.map(|_| now - self.since)
+    }
+    pub fn observe(&mut self, wait: Wait, now: u64, fresh: Option<Sample>) -> Result<bool, String> {
+        if now >= wait.timeout_ms.clamp(1000, 15000) {
+            return Err(if self.changed.is_none() {
+                "область не изменилась"
+            } else {
+                "область не стабилизировалась"
+            }
+            .into());
+        }
+        if let Some(s) = fresh {
+            if self.changed.is_none() {
+                let hit = diff(&self.base, &s) >= CHANGE;
+                if !hit || !self.candidate {
+                    self.candidate = hit;
+                    return Ok(false);
+                }
+                self.changed = Some(now);
+                self.since = now;
+                self.anchor = s.clone();
+            } else if diff(&self.last, &s) >= MOTION || diff(&self.anchor, &s) >= MOTION {
+                self.resets += 1;
+                self.since = now;
+                self.anchor = s.clone();
+            }
+            self.last = s;
+        }
+        Ok(self.changed.is_some()
+            && (wait.mode == Mode::Change
+                || now - self.since >= wait.stability_ms.clamp(300, 3000)))
+    }
+}
+
+pub fn replay(
+    wait: Option<Wait>,
+    mut capture: impl FnMut(Region) -> Result<Option<Sample>, String>,
+    input: impl FnOnce() -> Result<u64, String>,
+    mut cancelled: impl FnMut() -> Result<bool, String>,
+    mut progress: impl FnMut(u64, Option<u64>),
+    mut clock: impl FnMut() -> u64,
+    mut pause: impl FnMut(u64) -> Result<(), String>,
+) -> Result<Option<(u64, u64)>, String> {
+    let Some(w) = wait else {
+        return input().map(|ms| Some((ms, 0)));
+    };
+    let region = w.region.ok_or("Выберите область")?;
+    let mut state = Detector::new(capture(region)?.ok_or("Нет исходного кадра")?);
+    if cancelled()? {
+        return Ok(None);
+    }
+    let input_ms = input()?;
+    let start = clock();
+    let mut last_update = None;
+    loop {
+        if cancelled()? {
+            return Ok(None);
+        }
+        let tick = clock();
+        let sample = capture(region);
+        let now = clock() - start;
+        if cancelled()? {
+            return Ok(None);
+        }
+        let result = sample.and_then(|s| state.observe(w, now, s));
+        if !matches!(result, Ok(false)) {
+            eprintln!(
+                "[macro.wait] mode={:?} first_ms={:?} resets={} elapsed_ms={now} result={result:?}",
+                w.mode, state.changed, state.resets
+            );
+            result?;
+            return Ok(Some((input_ms, now)));
+        }
+        let stable = state.stable(now);
+        let update = (now / 250, stable.is_some(), state.resets);
+        if last_update != Some(update) {
+            last_update = Some(update);
+            progress(now, stable);
+        }
+        pause(100u64.saturating_sub(clock() - tick))?;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn wait() -> Wait {
+        serde_json::from_str(r#"{"mode":"result","fixedMs":2000,"timeoutMs":15000,"stabilityMs":1500,"region":{"x":0.5,"y":0,"width":0.5,"height":1}}"#).unwrap()
+    }
+    fn image(v: u8) -> Sample {
+        vec![[v; 3]; 1000]
+    }
+    #[test]
+    fn replay_pipeline() {
+        use std::cell::Cell;
+        for (cancel_at, fail_at) in [
+            (0, 9999),
+            (100, 9999),
+            (400, 9999),
+            (9999, 1600),
+            (9999, 9999),
+        ] {
+            let time = Cell::new(0);
+            let taps = Cell::new(0);
+            let result = replay(
+                Some(wait()),
+                |_| {
+                    if taps.get() == 0 {
+                        return Ok(Some(image(0)));
+                    }
+                    if time.get() == fail_at {
+                        return Err("capture".into());
+                    }
+                    Ok((time.get() < 200).then(|| image(100)))
+                },
+                || {
+                    taps.set(taps.get() + 1);
+                    Ok(25)
+                },
+                || Ok(time.get() >= cancel_at),
+                |_, _| {},
+                || time.get(),
+                |ms| {
+                    time.set(time.get() + ms);
+                    Ok(())
+                },
+            );
+            assert_eq!(taps.get(), u32::from(cancel_at > 0));
+            if fail_at == 1600 {
+                assert_eq!(result.unwrap_err(), "capture")
+            } else if cancel_at < 9999 {
+                assert!(result.unwrap().is_none())
+            } else {
+                assert_eq!(result.unwrap(), Some((25, 1600)))
+            }
+        }
+    }
+    #[test]
+    fn mapping() {
+        let w: Wait = serde_json::from_str(&serde_json::to_string(&wait()).unwrap()).unwrap();
+        let mut r = w.region.unwrap();
+        let data = [0, 0, 0, 0, 1, 1, 1, 0, 2, 2, 2, 0];
+        assert_eq!(
+            r.sample([1, 0, 3, 1], 3, 1, &data).unwrap(),
+            vec![[2; 3]; 4096]
+        );
+        r.width = 0.;
+        assert!(r.sample([1, 0, 3, 1], 3, 1, &data).is_err());
+    }
+    #[test]
+    fn delayed_change_and_drift() {
+        let mut d = Detector::new(image(0));
+        let mut other = Detector::new(image(0));
+        let w = wait();
+        for (t, v) in [
+            (0, 0),
+            (500, 3),
+            (600, 255),
+            (700, 0),
+            (1500, 100),
+            (1600, 100),
+            (2300, 160),
+            (3400, 200),
+            (4000, 0),
+            (5000, 50),
+            (5300, 100),
+            (6000, 108),
+            (6600, 116),
+        ] {
+            assert!(!d.observe(w, t, Some(image(v))).unwrap());
+        }
+        assert_eq!(d.changed, Some(1600));
+        assert_eq!(d.resets, 6);
+        assert!(!d.observe(w, 8000, None).unwrap());
+        assert!(d.observe(w, 8100, None).unwrap());
+        assert!(!other.observe(w, 8100, None).unwrap());
+        assert!(
+            other
+                .observe(w, 15000, None)
+                .unwrap_err()
+                .contains("изменилась")
+        );
+        assert!(
+            d.observe(w, 15000, None)
+                .unwrap_err()
+                .contains("стабилизировалась")
+        );
+    }
+    #[test]
+    fn change_needs_confirmation() {
+        let mut d = Detector::new(image(0));
+        let mut w = wait();
+        w.mode = Mode::Change;
+        assert!(!d.observe(w, 0, Some(image(100))).unwrap());
+        assert!(!d.observe(w, 500, None).unwrap());
+        assert!(d.observe(w, 600, Some(image(100))).unwrap());
+    }
+}

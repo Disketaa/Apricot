@@ -1,7 +1,8 @@
 import type { MacroAppearance } from "@features/macro-appearance/macroAppearance";
-import type { MeituMacroStep } from "@shared/lib/tauri";
+import type { ActionWait, MeituMacroStep } from "@shared/lib/tauri";
 
 interface MacroActionBase {
+  wait?: ActionWait;
   id: string;
   name: string;
   enabled: boolean;
@@ -26,6 +27,7 @@ export interface SwipeMacroAction extends MacroActionBase {
 export type MacroAction = TapMacroAction | SwipeMacroAction;
 
 export interface Macro {
+  initialDelayMs?: number;
   width: number;
   height: number;
   steps: MacroAction[];
@@ -135,7 +137,7 @@ export const loadMacros = (): NamedMacro[] => {
   if (!Array.isArray(parsed) || !parsed.every(isNamedMacro)) {
     return resetMacros("ожидался NamedMacro[]");
   }
-  return parsed;
+  return (parsed as NamedMacro[]).map(migrateWait);
 };
 
 export const saveMacros = (macros: NamedMacro[]): void => {
@@ -146,19 +148,54 @@ export const saveMacros = (macros: NamedMacro[]): void => {
   }
 };
 
-export const enabledSteps = (macro: Macro): MeituMacroStep[] =>
-  macro.steps
+export const defaultWait = (ms = 0): ActionWait => ({
+  mode: ms > 0 ? "fixed" : "immediate",
+  fixedMs: ms,
+  stabilityMs: 1500,
+  timeoutMs: 5000,
+});
+export const minTimeout = (wait: ActionWait) =>
+  wait.mode === "result" ? (Math.floor(wait.stabilityMs / 1000) + 1) * 1000 : 1000;
+export function limitWait(wait: ActionWait): ActionWait {
+  const bounded = {
+    ...wait,
+    stabilityMs: Math.max(300, Math.min(3000, Math.round(wait.stabilityMs))),
+    fixedMs: Math.max(0, Math.min(30000, Math.round(wait.fixedMs))),
+  };
+  return {
+    ...bounded,
+    timeoutMs: Math.max(minTimeout(bounded), Math.min(15000, Math.round(wait.timeoutMs))),
+  };
+}
+export function migrateWait<T extends Macro>(macro: T): T {
+  if (macro.initialDelayMs !== undefined)
+    return {
+      ...macro,
+      steps: macro.steps.map((s) => (s.wait ? { ...s, wait: limitWait(s.wait) } : s)),
+    };
+  const enabled = macro.steps.filter((s) => s.enabled);
+  let i = 0;
+  return {
+    ...macro,
+    initialDelayMs: enabled[0]?.delayMs ?? 0,
+    steps: macro.steps.map((s) => ({
+      ...s,
+      delayMs: 0,
+      wait: s.wait ?? defaultWait(s.enabled ? enabled[++i]?.delayMs : 0),
+    })),
+  };
+}
+
+export const enabledSteps = (macro: Macro): MeituMacroStep[] => {
+  const { steps, initialDelayMs } = migrateWait(macro);
+  return steps
     .filter((step) => step.enabled)
-    .map((step) =>
-      step.type === "swipe"
-        ? {
-            x: step.x,
-            y: step.y,
-            delayMs: step.delayMs,
-            type: step.type,
-            x2: step.x2,
-            y2: step.y2,
-            durationMs: step.durationMs,
-          }
-        : { x: step.x, y: step.y, delayMs: step.delayMs, type: step.type }
-    );
+    .map((step, index) => ({
+      x: step.x,
+      y: step.y,
+      type: step.type,
+      delayMs: index === 0 ? (initialDelayMs ?? 0) : 0,
+      wait: step.wait,
+      ...(step.type === "swipe" ? { x2: step.x2, y2: step.y2, durationMs: step.durationMs } : {}),
+    }));
+};

@@ -632,6 +632,42 @@ pub async fn stop_meitu_live_capture(id: String) -> Result<(), String> {
     Ok(())
 }
 
+pub(super) fn observe_region(
+    frame: [i32; 4],
+    region: super::adaptive_wait::Region,
+    seq: &mut u64,
+) -> Result<Option<super::adaptive_wait::Sample>, String> {
+    let slot = display_slot().lock().map_err(|e| e.to_string())?;
+    let display = slot.as_ref().ok_or("Нет дисплея Meitu")?;
+    if display.is_project() {
+        let Some((w, h, data, next, _)) = display.visual_probe(*seq)? else {
+            return Ok(None);
+        };
+        if next <= *seq {
+            return Err("Устаревший кадр".into());
+        }
+        *seq = next;
+        return region.sample(frame, w, h, &data).map(Some);
+    }
+    let latest = display.latest.lock().map_err(|e| e.to_string())?;
+    if let Some(error) = &latest.error {
+        return Err(error.clone());
+    }
+    if latest
+        .received
+        .is_none_or(|t| t.elapsed() > Duration::from_secs(2))
+    {
+        return Err("Поток кадров остановлен".into());
+    }
+    if latest.sequence <= *seq {
+        return Ok(None);
+    }
+    *seq = latest.sequence;
+    region
+        .sample(frame, WIDTH as i32, HEIGHT as i32, &latest.rgba)
+        .map(Some)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

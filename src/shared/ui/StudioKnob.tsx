@@ -1,9 +1,11 @@
+import { STUDIO_ACCENTS, type StudioAccent } from "@shared/tokens/studioAccent";
 import React, { useEffect, useRef, useState } from "react";
 
 interface Props {
   value: number;
   onChange: (value: number) => void;
   label?: string;
+  accent?: StudioAccent;
   min?: number;
   max?: number;
   step?: number;
@@ -36,6 +38,7 @@ export const StudioKnob: React.FC<Props> = ({
   value,
   onChange,
   label = "Задержка",
+  accent = "apricot",
   min = 0,
   max = 30000,
   step = 250,
@@ -130,10 +133,10 @@ export const StudioKnob: React.FC<Props> = ({
         <path
           d={arcPath(progress)}
           fill="none"
-          stroke="#FB9F3A"
+          stroke={STUDIO_ACCENTS[accent]}
           strokeWidth={changing ? 5 : 4}
           strokeLinecap="round"
-          style={{ transition: "stroke-width 150ms ease" }}
+          className="motion-safe:transition-[stroke,stroke-width] duration-150"
         />
       )}
       <text

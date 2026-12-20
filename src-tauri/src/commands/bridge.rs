@@ -4692,6 +4692,7 @@ pub async fn meitu_preview_tap(
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MeituMacroStep {
+    wait: Option<super::adaptive_wait::Wait>,
     x: f32,
     y: f32,
     delay_ms: u64,
@@ -4715,13 +4716,18 @@ pub struct ProjectReplayProgress {
 }
 
 impl MeituMacroStep {
+    fn fixed_ms(&self) -> u64 {
+        self.wait
+            .filter(|w| w.mode == super::adaptive_wait::Mode::Fixed)
+            .map_or(0, |w| w.fixed_ms.min(30000))
+    }
     fn planned_ms(&self) -> u64 {
         let input_ms = if self.step_type.as_deref() == Some("swipe") {
             self.duration_ms.unwrap_or(300).min(500)
         } else {
             100
         };
-        self.delay_ms.min(30000) + input_ms + 250
+        self.delay_ms.min(30000) + self.fixed_ms() + input_ms + 250
     }
 }
 
@@ -4755,6 +4761,7 @@ pub struct ReplayStepProgress {
     input_ms: Option<u64>,
     delay_ms: Option<u64>,
     frame_wait_ms: Option<u64>,
+    stable_ms: Option<u64>,
 }
 
 #[derive(Default)]
@@ -4897,13 +4904,29 @@ pub async fn replay_meitu_macro(
             }
         }
         let replay = ActiveReplay::start(run_id.clone())?;
+        // Release both guards between visual probes. A shutdown or replacement
+        // display invalidates this replay even if Android recycles the display ID.
+        let identity = hierarchy_target().ok_or("Нет дисплея Meitu")?;
+        let mut guards = Some((_operation, _system));
+        let mut pause = |ms| -> Result<(), String> {
+            drop(guards.take());
+            std::thread::sleep(Duration::from_millis(ms));
+            let operation = worker::operation(&MEITU_OPERATION).try_lock()
+                .map_err(|_| "Meitu operation already in progress")?;
+            let system = PROJECT_SYSTEM_OPERATION.try_read().map_err(|e| e.to_string())?;
+            if hierarchy_target().as_ref() != Some(&identity) {
+                return Err("Дисплей Meitu изменился".into());
+            }
+            guards = Some((operation, system));
+            Ok(())
+        };
         let replay_started = Instant::now();
         eprintln!("[macro] replay.start display={} actions={}", display_id()?, steps.len());
         let count = steps.len();
         let budget = steps.iter().map(MeituMacroStep::planned_ms).sum();
         let mut completed = 0;
         // The editor is calibrated on a fixed virtual display. Check its
-        // geometry once for this replay, which holds MEITU_OPERATION throughout.
+        // geometry once for this replay, rechecking display identity after a visual wait.
         let mut replay_frame = None;
         for (index, step) in steps.into_iter().enumerate() {
             let step_started = Instant::now();
@@ -4923,7 +4946,7 @@ pub async fn replay_meitu_macro(
                     run_id: run_id.clone(),
                     input_ms: None,
                     delay_ms: None,
-                    frame_wait_ms: None,
+                    frame_wait_ms: None, stable_ms: None,
                 });
             }
             let delay = Duration::from_millis(step.delay_ms);
@@ -4977,67 +5000,105 @@ pub async fn replay_meitu_macro(
                     step.step_type.as_deref().unwrap_or("tap"),
                 );
             }
-            let input_started = Instant::now();
-            let input_result = match step.step_type.as_deref() {
-                None | Some("tap") => {
-                    adb_tap_rel(&adb, frame, step.x, step.y).map(|(abs_x, abs_y)| {
-                        diag(&format!(
-                            "replay tap: frame={frame:?} rel=({:.3}, {:.3}) abs=({abs_x}, {abs_y})",
-                            step.x, step.y
-                        ));
-                    })
-                }
-                Some("swipe") => {
-                    let valid_coord =
-                        |value: f32| value.is_finite() && (0.0..=1.0).contains(&value);
-                    let (Some(x2), Some(y2)) = (step.x2, step.y2) else {
-                        return Err("Некорректный шаг макроса".into());
+            use super::adaptive_wait::{Mode,replay as run_step};
+            let adaptive = step.wait.filter(|w| matches!(w.mode, Mode::Change | Mode::Result));
+            let mut sequence = 0;
+            let clock = Instant::now();
+            if replay.cancelled() { return Ok(()) }
+            let result = run_step(
+                adaptive,
+                |region| meitu_live_capture::observe_region(frame, region, &mut sequence),
+                || {
+                    let input_started = Instant::now();
+                    let input_result = match step.step_type.as_deref() {
+                        None | Some("tap") => {
+                            adb_tap_rel(&adb, frame, step.x, step.y).map(|(abs_x, abs_y)| {
+                                diag(&format!(
+                                    "replay tap: frame={frame:?} rel=({:.3}, {:.3}) abs=({abs_x}, {abs_y})",
+                                    step.x, step.y
+                                ));
+                            })
+                        }
+                        Some("swipe") => {
+                            let valid_coord =
+                                |value: f32| value.is_finite() && (0.0..=1.0).contains(&value);
+                            let (Some(x2), Some(y2)) = (step.x2, step.y2) else {
+                                return Err("Некорректный шаг макроса".into());
+                            };
+                            let duration_ms = step.duration_ms.unwrap_or(300);
+                            if !valid_coord(x2) || !valid_coord(y2) || !(50..=5000).contains(&duration_ms) {
+                                return Err("Некорректный шаг макроса".into());
+                            }
+                            adb_swipe_rel(&adb, frame, step.x, step.y, x2, y2, duration_ms).map(|()| {
+                                diag(&format!(
+                                    "replay swipe: frame={frame:?} rel=({:.3}, {:.3})->({x2:.3}, {y2:.3}) abs={:?}->{:?} duration_ms={duration_ms}",
+                                    step.x,
+                                    step.y,
+                                    rel_pt(frame, step.x, step.y),
+                                    rel_pt(frame, x2, y2),
+                                ));
+                            })
+                        }
+                        Some(_) => return Err("Некорректный тип шага макроса".into()),
                     };
-                    let duration_ms = step.duration_ms.unwrap_or(300);
-                    if !valid_coord(x2) || !valid_coord(y2) || !(50..=5000).contains(&duration_ms) {
-                        return Err("Некорректный шаг макроса".into());
+                    let input_ms = input_started.elapsed().as_millis();
+                    if project_worker.is_some() {
+                        meitu_visual_trace::capture(
+                            "scenario",
+                            index + 1,
+                            "after",
+                            step.step_type.as_deref().unwrap_or("tap"),
+                        );
                     }
-                    adb_swipe_rel(&adb, frame, step.x, step.y, x2, y2, duration_ms).map(|()| {
-                        diag(&format!(
-                            "replay swipe: frame={frame:?} rel=({:.3}, {:.3})->({x2:.3}, {y2:.3}) abs={:?}->{:?} duration_ms={duration_ms}",
-                            step.x,
-                            step.y,
-                            rel_pt(frame, step.x, step.y),
-                            rel_pt(frame, x2, y2),
-                        ));
-                    })
-                }
-                Some(_) => return Err("Некорректный тип шага макроса".into()),
-            };
-            let input_ms = input_started.elapsed().as_millis();
-            if project_worker.is_some() {
-                meitu_visual_trace::capture(
-                    "scenario",
-                    index + 1,
-                    "after",
-                    step.step_type.as_deref().unwrap_or("tap"),
-                );
-            }
-            eprintln!(
-                "[macro.perf] step={} geometry_ms={geometry_ms} wake_ms=0 input_ms={input_ms} frame_wait_ms=0 delay_ms={delay_ms} total_ms={}",
-                index + 1,
-                step_started.elapsed().as_millis()
+
+                    if project_worker.is_some() {
+                        input_result.map_err(project_command_error)?;
+                        check_project_runtime()?;
+                    } else {
+                        input_result?;
+                    }
+                    Ok(input_ms as u64)
+                },
+                || {
+                    if project_worker.is_some() { check_project_runtime()?; }
+                    Ok(replay.cancelled())
+                },
+                |elapsed, stable_ms| {
+                    if project_progress.is_none() {
+                        let _ = step_progress.send(ReplayStepProgress {
+                            index, completed: false, project_worker, run_id: run_id.clone(),
+                            input_ms: None, delay_ms: None, frame_wait_ms: Some(elapsed), stable_ms,
+                        });
+                    }
+                },
+                || clock.elapsed().as_millis() as u64,
+                &mut pause,
             );
-            if project_worker.is_some() {
-                input_result.map_err(project_command_error)?;
-                check_project_runtime()?;
-            } else {
-                input_result?;
+            let Some((input_ms, adaptive_ms)) = result.map_err(|error| {
+                if let Some(wait) = adaptive {
+                    let name = if wait.mode == Mode::Change { "До изменения" } else { "До результата" };
+                    eprintln!("[macro.wait] worker={project_worker:?} action={} {name}: {error}", index+1);
+                    format!("Действие {} · {name}: {error}", index+1)
+                } else { error }
+            })? else { return Ok(()) };
+            let fixed = Duration::from_millis(step.fixed_ms());
+            let fixed_start = Instant::now();
+            while let Some(left) = fixed.checked_sub(fixed_start.elapsed()) {
+                if replay.cancelled() { return Ok(()) }
+                if project_worker.is_some() { check_project_runtime()?; }
+                std::thread::sleep(left.min(Duration::from_millis(100)));
             }
+            let delay_ms = delay_ms as u64 + step.fixed_ms();
+            eprintln!("[macro.perf] worker={project_worker:?} step={} geometry_ms={geometry_ms} wake_ms=0 input_ms={input_ms} frame_wait_ms={adaptive_ms} delay_ms={delay_ms} total_ms={}", index+1, step_started.elapsed().as_millis());
             if project_progress.is_none() {
                 let _ = step_progress.send(ReplayStepProgress {
                     index,
                     completed: true,
                     project_worker,
                     run_id: run_id.clone(),
-                    input_ms: Some(input_ms as u64),
-                    delay_ms: Some(delay_ms as u64),
-                    frame_wait_ms: Some(0),
+                    input_ms: Some(input_ms),
+                    delay_ms: Some(delay_ms),
+                    frame_wait_ms: Some(adaptive_ms), stable_ms: None,
                 });
             }
             completed += step.planned_ms();
