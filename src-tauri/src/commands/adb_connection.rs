@@ -974,12 +974,16 @@ mod tests {
 
     #[test]
     fn global_exit_request_sequence() {
-        // Only this test touches the global state.
+        // Only this test touches the global state. It must restore `Running`
+        // afterwards: the flag is process-global and parallel tests (e.g. the
+        // Meitu shutdown orchestration tests) early-return while it reads
+        // anything but `Running`.
         assert_eq!(begin_exit_request(), ExitRequestDecision::StartShutdown);
         assert!(app_shutting_down());
         assert_eq!(begin_exit_request(), ExitRequestDecision::SuppressExit);
         complete_app_shutdown();
         assert_eq!(begin_exit_request(), ExitRequestDecision::AllowExit);
+        APP_SHUTDOWN_STATE.store(AppShutdownState::Running as u8, Ordering::Release);
     }
 
     #[test]

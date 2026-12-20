@@ -222,8 +222,22 @@ fn force_stop_meitu() -> Result<(), String> {
     Ok(())
 }
 
+/// Test override for `keep_meitu_open`: tests toggle this instead of mutating
+/// the process environment, whose `set_var`/`var` races made unrelated tests
+/// flake under the parallel test runner.
+#[cfg(test)]
+static KEEP_MEITU_OPEN_OVERRIDE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+static KEEP_MEITU_OPEN_ENV: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 fn keep_meitu_open() -> bool {
-    std::env::var("APRICOT_KEEP_MEITU_OPEN").as_deref() == Ok("1")
+    #[cfg(test)]
+    if KEEP_MEITU_OPEN_OVERRIDE.load(std::sync::atomic::Ordering::Relaxed) {
+        return true;
+    }
+    *KEEP_MEITU_OPEN_ENV.get_or_init(|| {
+        std::env::var("APRICOT_KEEP_MEITU_OPEN").as_deref() == Ok("1")
+    })
 }
 
 fn cleanup_batch_inputs() -> Result<(), String> {
@@ -5868,11 +5882,11 @@ mod stop_meitu_on_exit_tests {
     }
 
     fn set_keep_open() {
-        unsafe { std::env::set_var("APRICOT_KEEP_MEITU_OPEN", "1") };
+        KEEP_MEITU_OPEN_OVERRIDE.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn clear_keep_open() {
-        unsafe { std::env::remove_var("APRICOT_KEEP_MEITU_OPEN") };
+        KEEP_MEITU_OPEN_OVERRIDE.store(false, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn clear_profiles() {
