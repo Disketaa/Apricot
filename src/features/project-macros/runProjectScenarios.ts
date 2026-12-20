@@ -1,3 +1,4 @@
+import { classifyExportJobFailure } from "@features/benchmark/exportOutcome";
 import { enabledSteps, loadMacros } from "@features/meitu/macroModel";
 import {
   confirmMeituProjectExport,
@@ -140,6 +141,9 @@ export async function runProjectScenarios(
     photo: PhotoItem
   ): Promise<boolean> => {
     let stage = "open";
+    // Set once the project save commits: a confirmation failure after that
+    // keeps the photo saved and only leaves Android cleanup pending.
+    let hostStored = false;
     reportActiveWorkers(++activeWorkers);
     assignWorkerPhoto(worker, photo);
     try {
@@ -213,6 +217,7 @@ export async function runProjectScenarios(
       });
       commit = savedResult.catch(() => {});
       await savedResult;
+      hostStored = true;
       stage = "export confirmation";
       // The project save succeeded, so the host export is safely stored.
       // Pass this so confirmation can treat an absent Android file as
@@ -225,6 +230,17 @@ export async function runProjectScenarios(
       updateProcessingPhotos();
       const context =
         workerContexts.get(worker) ?? `worker_id=${worker} user_id=unknown display_id=unknown`;
+      const outcome = classifyExportJobFailure(stage, hostStored, signal?.aborted === true);
+      if (outcome.pendingCleanup) {
+        if (errorMessage(error).includes("Meitu Android runtime lost:")) runtimeFailed = true;
+        // The photo is saved; the confirmation failure only leaves Android
+        // cleanup pending and blocks the worker from replaying over the
+        // unconfirmed editor.
+        addLog(
+          `[export] ${context} stage=${stage} photo=${photo.name} saved=true cleanup_pending=${errorMessage(error)}`
+        );
+        return false;
+      }
       const message = `[export] ${context} stage=${stage} photo=${photo.name} error=${errorMessage(error)}`;
       console.error(message, error);
       recordFailure(message);

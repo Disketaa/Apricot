@@ -1,5 +1,6 @@
 import { sourceForJob } from "@features/benchmark/benchmarkInputs";
 import { timingSummary } from "@features/benchmark/benchmarkStats";
+import { classifyExportJobFailure } from "@features/benchmark/exportOutcome";
 import { enabledSteps, type NamedMacro } from "@features/meitu/macroModel";
 import { openProjectPhotoWithRecovery } from "@features/project-macros/openProjectPhotoWithRecovery";
 import { createWorkerQueue, runQueuedWorker } from "@features/project-macros/workerQueue";
@@ -137,6 +138,7 @@ export async function runBenchmark(
   let warmOpenings = 0;
   let successfulWarmExports = 0;
   const distinctInputs = new Set<string>();
+  const pendingCleanups: { worker: number; job: number; error: string }[] = [];
   const recoveryOutcomes: { worker: number; reason: string; succeeded: boolean }[] = [];
 
   // Per-worker state keyed by run ID + worker ID. Every patch merges into the
@@ -258,6 +260,9 @@ export async function runBenchmark(
       let activeStage = "opening including readiness";
       let activeStageStarted = performance.now();
       let recoveredBeforeOpen = 0;
+      // Set once the host output for THIS job is stored: everything before it
+      // can fail the photo, everything after it only delays cleanup.
+      let hostStored = false;
       try {
         if (signal.aborted) {
           markCancelled(worker);
@@ -370,11 +375,9 @@ export async function runBenchmark(
         // discarded or left unconfirmed on the Android side.
         const stored = await storeBenchmarkExport(exported.processedPath, runId, worker, job + 1);
         resultPaths.push(stored);
-        activeStage = "export confirmation";
-        // The host export is safely stored in the benchmark cache; pass this
-        // so confirmation can treat an absent Android file as successful
-        // cleanup after ADB reconnection.
-        await confirmMeituProjectExport(worker, true);
+        hostStored = true;
+        // The host output is safely stored from here on: this photo counts as
+        // a success exactly once, regardless of what Android cleanup does.
         completed++;
         if (openingKind === "warm") successfulWarmExports++;
         const count = (workerCompleted.get(worker) ?? 0) + 1;
@@ -387,24 +390,46 @@ export async function runBenchmark(
           error: null,
         });
         record(worker, "export", performance.now() - exportStarted);
+        activeStage = "export confirmation";
+        // Android cleanup/confirmation status is tracked separately from the
+        // stored result: a confirmation failure keeps the success and blocks
+        // the worker instead of reclassifying the photo as failed.
+        await confirmMeituProjectExport(worker, true);
         return true;
       } catch (error) {
         record(worker, activeStage, performance.now() - activeStageStarted);
-        if (activeStage === "export") failedExports++;
-        if (!signal.aborted) failedPhotos++;
+        // The host export is safely stored in the benchmark cache; pass this
+        // so confirmation can treat an absent Android file as successful
+        // cleanup after ADB reconnection.
+        const outcome = classifyExportJobFailure(activeStage, hostStored, signal.aborted);
+        if (outcome.failedExport) failedExports++;
+        if (outcome.countedFailed) failedPhotos++;
         // An open that failed even after recovery marks those recoveries failed.
         if (activeStage === "opening including readiness")
           for (let i = recoveredBeforeOpen; i < recoveryOutcomes.length; i++)
             recoveryOutcomes[i].succeeded = false;
         if (errorMessage(error).includes("Meitu Android runtime lost:")) runtimeFailed = true;
-        failures.push(
-          `Воркер ${worker + 1}, фото ${job + 1}, этап ${activeStage}: ${errorMessage(error)}`
-        );
-        setWorkerState(worker, {
-          stage: signal.aborted ? "cancelled" : "failed",
-          finishedAt: Date.now(),
-          error: errorMessage(error),
-        });
+        if (outcome.pendingCleanup) {
+          pendingCleanups.push({ worker, job: job + 1, error: errorMessage(error) });
+          warnings.push(
+            `Воркер ${worker + 1}: фото ${job + 1} сохранено на хосте, подтверждение Android не выполнено: ${errorMessage(error)}`
+          );
+          addLog(
+            `Воркер ${worker + 1}: фото ${job + 1} учтено успешным, очистка Android отложена: ${errorMessage(error)}`
+          );
+        } else {
+          failures.push(
+            `Воркер ${worker + 1}, фото ${job + 1}, этап ${activeStage}: ${errorMessage(error)}`
+          );
+          setWorkerState(worker, {
+            stage: signal.aborted ? "cancelled" : "failed",
+            finishedAt: Date.now(),
+            error: errorMessage(error),
+          });
+        }
+        // Blocked worker in both cases: a failed job stops the queue, and a
+        // stored-but-unconfirmed editor must not be replayed over by the
+        // next job.
         return false;
       } finally {
         reportActiveWorkers(--activeWorkers);
@@ -469,12 +494,20 @@ export async function runBenchmark(
       jobsBySource,
       ([source, jobs]) => `  ${source}: jobs ${jobs.join(", ")}`
     );
+    const cleanupLine = pendingCleanups.length
+      ? `Android cleanup pending: ${pendingCleanups.length} (` +
+        pendingCleanups
+          .map((entry) => `worker ${entry.worker + 1}, photo ${entry.job}`)
+          .join("; ") +
+        `)`
+      : "Android cleanup: all confirmed";
     const lines = [
       `Apricot benchmark ${runId}`,
       `Build base commit: ${import.meta.env.VITE_APRICOT_COMMIT} (working tree may contain changes)`,
       `Workers: ${workerLimit}; photos: ${totalPhotos}; scenario: ${scenario.name}; monitoring: ${monitoring ? "on" : "off"}`,
       warmExportsLine,
       ...(jobInputNames.size ? ["Input assignment (job → source):", ...inputAssignmentLines] : []),
+      cleanupLine,
       `Elapsed: ${elapsed.toFixed(2)} s; throughput: ${(elapsed ? (completed * 60) / elapsed : 0).toFixed(2)} photos/min; photos: ${completed} successful, ${failedPhotos} failed, ${signal.aborted ? totalPhotos - completed - failedPhotos : 0} cancelled, ${signal.aborted ? 0 : totalPhotos - completed - failedPhotos} unprocessed; export failures: ${failedExports}`,
       telemetry
         ? `CPU avg/peak: system ${telemetry.totalCpuAvg.toFixed(1)}/${telemetry.totalCpuPeak.toFixed(1)}%, WSA ${telemetry.wsaCpuAvg.toFixed(1)}/${telemetry.wsaCpuPeak.toFixed(1)}%, Apricot ${telemetry.apricotCpuAvg.toFixed(1)}/${telemetry.apricotCpuPeak.toFixed(1)}%; WSA RAM avg/peak: ${telemetry.wsaMemoryAvgMb.toFixed(1)}/${telemetry.wsaMemoryPeakMb.toFixed(1)} MB${telemetry.wsaVmDetected ? `; VM RAM avg/peak: ${telemetry.wsaVmMemoryAvgMb?.toFixed(1) ?? "?"}/${telemetry.wsaVmMemoryPeakMb?.toFixed(1) ?? "?"} MB` : " (VM unavailable)"}`
