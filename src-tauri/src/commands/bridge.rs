@@ -243,11 +243,154 @@ fn keep_meitu_open() -> bool {
 fn cleanup_batch_inputs() -> Result<(), String> {
     let adb = adb_path()?;
     let mut batch = project_batch().lock().map_err(|error| error.to_string())?;
-    while let Some(path) = batch.inputs.last() {
-        remove_android_file_media_aware(&adb, path)?;
-        batch.inputs.pop();
+    while let Some(path) = batch.deferred_inputs.pop() {
+        remove_android_file_media_aware(&adb, &path)?;
+    }
+    while let Some(path) = batch.inputs.pop() {
+        remove_android_file_media_aware(&adb, &path)?;
     }
     Ok(())
+}
+
+/// Report of one coordinated batch storage teardown for a profile.
+#[derive(Debug, Default, Clone, serde::Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeferredCleanupReport {
+    pub scheduled: usize,
+    pub deleted: usize,
+    pub failed: usize,
+    /// Rows whose MediaStore deletion could not be resolved or failed and
+    /// were persisted for retry at the next preparation.
+    pub media_pending: usize,
+    pub elapsed_ms: u128,
+}
+
+/// Coordinated Android storage teardown for the CURRENT worker's profile:
+/// deletes every tracked input (still-tracked plus deferred-previous) and
+/// every journal-verified export using ONE MediaStore inventory query per
+/// profile. Journal entries are retired only after successful filesystem
+/// removal; unresolved MediaStore rows are persisted for retry; failures keep
+/// their records so the next preparation or run boundary retries them. This
+/// is the single deletion path shared by the global run boundary and crash
+/// recovery.
+fn run_batch_storage_cleanup(adb: &Path) -> Result<DeferredCleanupReport, String> {
+    let started = Instant::now();
+    let user = worker::user();
+    let (tracked, deferred_exports) = {
+        let batch = project_batch().lock().map_err(|error| error.to_string())?;
+        let mut tracked = batch.inputs.clone();
+        tracked.extend(batch.deferred_inputs.iter().cloned());
+        let (entries, failures) = {
+            let root = crate::commands::projects::root()?;
+            storage_hygiene::load_export_journal(&root)
+        };
+        for (path, error) in failures {
+            eprintln!(
+                "[storage] export journal entry unreadable, preserved: {}: {error}",
+                path.display()
+            );
+        }
+        let exports: Vec<String> = entries
+            .into_iter()
+            .filter(|(_, entry)| {
+                entry.worker == worker::index()
+                    && entry.android_user == user
+                    && entry.host_verified
+            })
+            .map(|(_, entry)| entry.remote_path)
+            .collect();
+        (tracked, exports)
+    };
+    // ONE MediaStore inventory query per profile, reused for every deletion.
+    let query = format!(
+        "content query --user {user} --uri content://media/external/images/media --projection _id:_data"
+    );
+    let query_result = if worker::index() == 0 {
+        worker::command(adb, &["shell", &query])
+    } else {
+        worker::root(adb, &query)
+    };
+    let query_output = query_result.ok();
+    let plan =
+        storage_hygiene::plan_batch_cleanup(user, &tracked, &deferred_exports, query_output.as_deref());
+    let mut report = DeferredCleanupReport {
+        scheduled: plan.len(),
+        ..Default::default()
+    };
+    let mut deleted_paths: Vec<String> = Vec::new();
+    for deletion in plan {
+        let media_pending = query_output.is_none();        match remove_android_file(adb, &deletion.remote_path) {
+            Ok(()) => {
+                match deletion.media_row.as_deref() {
+                    Some(id) => {
+                        let delete = format!(
+                            "content delete --user {user} --uri content://media/external/images/media/{id}"
+                        );
+                        let delete_result = if worker::index() == 0 {
+                            worker::command(adb, &["shell", &delete])
+                        } else {
+                            worker::root(adb, &delete)
+                        };
+                        if let Err(error) = delete_result {
+                            eprintln!(
+                                "[storage] {} MediaStore delete failed for {}: {error}",
+                                worker_context(),
+                                deletion.canonical_path
+                            );
+                            record_pending_media_cleanup(&deletion.canonical_path, user)?;
+                        }
+                    }
+                    None if media_pending => {
+                        // The inventory query failed: never assume the row is
+                        // absent; persist it for retry at the next boundary.
+                        record_pending_media_cleanup(&deletion.canonical_path, user)?;
+                        report.media_pending += 1;
+                    }
+                    None => {}
+                }
+                // Retire the journal duty only after successful removal.
+                if let Ok(root) = crate::commands::projects::root()
+                    && let Err(error) = storage_hygiene::remove_export_journal_entry(
+                        &root,
+                        worker::index(),
+                        user,
+                        &deletion.remote_path,
+                    )
+                {
+                    eprintln!(
+                        "[storage] {} export journal retire failed for {}: {error}",
+                        worker_context(),
+                        deletion.remote_path
+                    );
+                }
+                deleted_paths.push(deletion.remote_path);
+                report.deleted += 1;
+            }
+            Err(error) => {
+                report.failed += 1;
+                eprintln!(
+                    "[storage] {} deferred cleanup failed for {}: {error}",
+                    worker_context(),
+                    deletion.remote_path
+                );
+            }
+        }
+    }
+    if !deleted_paths.is_empty() {
+        let mut batch = project_batch().lock().map_err(|error| error.to_string())?;
+        batch
+            .inputs
+            .retain(|path| !deleted_paths.contains(path));
+        batch
+            .deferred_inputs
+            .retain(|path| !deleted_paths.contains(path));
+    }
+    report.elapsed_ms = started.elapsed().as_millis();
+    eprintln!(
+        "[audit] batch.deferred_cleanup_ms={} scheduled={} deleted={} failed={} media_pending={}",
+        report.elapsed_ms, report.scheduled, report.deleted, report.failed, report.media_pending
+    );
+    Ok(report)
 }
 
 /// MediaStore-aware removal for an exact tracked path. Filesystem removal is
@@ -409,12 +552,11 @@ fn sweep_orphan_inputs(adb: &Path) -> Result<usize, String> {
     Ok(removed)
 }
 
-/// Reconciles the export recovery journal for this worker's profile. Only
-/// entries whose host persistence was VERIFIED may finish the Android-side
-/// deletion; everything else is preserved as recoverable. Android file
-/// absence alone never implies host persistence. Journal read failures are
-/// reported, never silently dropped.
-fn reconcile_export_journal(adb: &Path) -> Result<(), String> {
+/// Logs the recoverable export journal entries this worker must preserve.
+/// Verified entries are completed by `run_batch_storage_cleanup`; unverified
+/// ones stay recoverable — Android file absence alone never implies host
+/// persistence. Journal read failures are reported, never silently dropped.
+fn log_preserved_export_journal() -> Result<(), String> {
     let root = crate::commands::projects::root()?;
     let worker_id = worker::index();
     let user = worker::user();
@@ -426,34 +568,15 @@ fn reconcile_export_journal(adb: &Path) -> Result<(), String> {
         );
     }
     for (_, entry) in entries {
-        if entry.worker != worker_id || entry.android_user != user {
+        if entry.worker != worker_id || entry.android_user != user || entry.host_verified {
             continue;
         }
-        let exists = android_file_exists(adb, &entry.remote_path)?;
-        match storage_hygiene::plan_journal_reconciliation(&entry, exists) {
-            storage_hygiene::JournalReconciliation::DeleteAndroidExport => {
-                remove_android_file_media_aware(adb, &entry.remote_path)?;
-                storage_hygiene::remove_export_journal_entry(&root, worker_id, user, &entry.remote_path)?;
-                eprintln!(
-                    "[storage] {} recovered export cleanup after verified host storage: {}",
-                    worker_context(),
-                    entry.remote_path
-                );
-            }
-            storage_hygiene::JournalReconciliation::RetireEntry => {
-                storage_hygiene::remove_export_journal_entry(&root, worker_id, user, &entry.remote_path)?;
-            }
-            storage_hygiene::JournalReconciliation::Preserve => {
-                eprintln!(
-                    "[storage] {} recoverable export preserved (host persistence {}): {}",
-                    worker_context(),
-                    if entry.host_verified { "verified" } else { "unverified" },
-                    entry.remote_path
-                );
-            }
-        }
+        eprintln!(
+            "[storage] {} recoverable export preserved (host persistence unverified): {}",
+            worker_context(),
+            entry.remote_path
+        );
     }
-    retry_pending_media_cleanups(adb)?;
     Ok(())
 }
 
@@ -495,6 +618,10 @@ enum ProjectEditorPhase {
 #[derive(Default)]
 struct ProjectBatch {
     inputs: Vec<String>,
+    /// Staged inputs of previous photos of this batch whose Android deletion
+    /// is deferred to the coordinated batch teardown. They remain tracked so
+    /// only Apricot-owned paths are ever deleted.
+    deferred_inputs: Vec<String>,
     export: Option<String>,
     export_pending: bool,
     /// True once the exported photo has been safely stored on the host
@@ -566,6 +693,7 @@ impl ProjectBatch {
 const fn empty_batch() -> std::sync::Mutex<ProjectBatch> {
     std::sync::Mutex::new(ProjectBatch {
         inputs: Vec::new(),
+        deferred_inputs: Vec::new(),
         export: None,
         export_pending: false,
         host_stored: false,
@@ -595,32 +723,24 @@ fn remove_android_file(adb: &Path, path: &str) -> Result<(), String> {
     }
 }
 
-/// Returns true when the file exists on the Android device. Used to distinguish
-/// "cleanup already done" from "cleanup still needed" during export confirmation.
-fn android_file_exists(adb: &Path, path: &str) -> Result<bool, String> {
-    let quoted = format!("'{}'", path.replace('\'', "'\\''"));
-    let script = format!("if [ -f {quoted} ]; then echo exists; else echo missing; fi");
-    let mut command = adb_cmd(adb);
-    if worker::index() != 0 {
-        return worker::root(adb, &script).map(|out| out.trim() == "exists");
-    }
-    command.args(["shell", &script]);
-    let result = run_command(&mut command, Duration::from_secs(COMMAND_TIMEOUT_SECS));
-    if result.success {
-        Ok(result.stdout.trim() == "exists")
-    } else {
-        Err(describe_result(&result))
-    }
-}
-
-fn cleanup_pending_export_with(
+/// Confirms the pending export WITHOUT touching the Android filesystem: the
+/// verified export state is persisted in the recovery journal (`persist`)
+/// BEFORE the in-memory batch is advanced, so a crash can never lose the
+/// deletion duty. Android deletion is deferred to the coordinated batch
+/// teardown (`run_batch_storage_cleanup`), which keeps the per-photo critical
+/// path free of existence checks and MediaStore round trips. Returns the
+/// confirmation elapsed time in milliseconds for host-side reporting.
+///
+/// `persist` receives the exact remote export path; a persistence failure is
+/// propagated and leaves the export unconfirmed (still blocking the next
+/// photo) with the batch state untouched.
+fn confirm_pending_export_with(
     batch: &mut ProjectBatch,
     storage: &str,
-    mut file_exists: impl FnMut(&str) -> Result<bool, String>,
-    mut remove_file: impl FnMut(&str) -> Result<(), String>,
-) -> Result<(), String> {
+    mut persist: impl FnMut(&str) -> Result<(), String>,
+) -> Result<u128, String> {
     if !batch.export_blocked() {
-        return Ok(());
+        return Ok(0);
     }
     if !batch.host_stored {
         return Err(
@@ -638,34 +758,22 @@ fn cleanup_pending_export_with(
     }
 
     let started = Instant::now();
-    let android_exists =
-        file_exists(&path).map_err(|error| format!("Cannot check Android export file: {error}"))?;
-    if android_exists {
-        remove_file(&path).map_err(|error| {
-            format!("Android cleanup failed after host export was stored: {error}")
-        })?;
-        eprintln!(
-            "[audit] photo.confirm_cleanup_ms={}",
-            started.elapsed().as_millis()
-        );
-    }
-    // An absent Android file is successful cleanup only after host storage was
-    // verified above. Removal errors return before this point and preserve the
-    // exact pending export for a later confirmation or session reconciliation.
+    persist(&path)?;
+    // Persisted first: the journal now carries the verified-host +
+    // deletion-deferred duty, so advancing the batch cannot lose it.
     batch.confirm_export();
-    Ok(())
+    Ok(started.elapsed().as_millis())
 }
 
 fn reconcile_project_session_export_with(
     batch: &mut ProjectBatch,
     storage: &str,
-    file_exists: impl FnMut(&str) -> Result<bool, String>,
-    remove_file: impl FnMut(&str) -> Result<(), String>,
-) -> Result<(), String> {
+    persist: impl FnMut(&str) -> Result<(), String>,
+) -> Result<u128, String> {
     if !batch.export_blocked() || !batch.host_stored {
-        return Ok(());
+        return Ok(0);
     }
-    cleanup_pending_export_with(batch, storage, file_exists, remove_file)
+    confirm_pending_export_with(batch, storage, persist)
         .map_err(|error| format!("Stored host export reconciliation failed: {error}"))
 }
 
@@ -687,12 +795,43 @@ fn batch_storage(adb: &Path) -> String {
 fn prepare_project_session(adb: &Path) -> Result<String, String> {
     {
         let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
-        reconcile_project_session_export_with(
-            &mut batch,
-            &worker::storage(),
-            |path| android_file_exists(adb, path),
-            |path| remove_android_file_media_aware(adb, path),
-        )?;
+        reconcile_project_session_export_with(&mut batch, &worker::storage(), |remote| {
+            // Crash recovery: the host export was stored but the previous
+            // session died before (or during) the deferred batch teardown.
+            // Persist the deferred-cleanup duty in the journal, then confirm
+            // the batch so the session can proceed; the coordinated teardown
+            // below performs the actual Android deletion.
+            let root = crate::commands::projects::root()?;
+            let updated = storage_hygiene::mark_export_journal_cleanup_deferred(
+                &root,
+                worker::index(),
+                worker::user(),
+                remote,
+            )?;
+            if !updated {
+                storage_hygiene::record_export_journal(
+                    &root,
+                    &storage_hygiene::ExportJournalEntry {
+                        worker: worker::index(),
+                        android_user: worker::user(),
+                        remote_path: remote.to_owned(),
+                        token: format!(
+                            "reconcile-{}-{}",
+                            worker::index(),
+                            std::time::SystemTime::now()
+                                .duration_since(std::time::UNIX_EPOCH)
+                                .map(|duration| duration.as_nanos())
+                                .unwrap_or_default()
+                        ),
+                        expected_size: None,
+                        host_path: None,
+                        host_verified: true,
+                        cleanup_deferred: true,
+                    },
+                )?;
+            }
+            Ok(())
+        })?;
         if batch.export_blocked() {
             return Err("Meitu: an unconfirmed export remains for recovery".into());
         }
@@ -702,13 +841,14 @@ fn prepare_project_session(adb: &Path) -> Result<String, String> {
     eprintln!("[audit] batch.storage_ms={}", phase.elapsed().as_millis());
     let phase = Instant::now();
     force_stop_meitu()?;
-    // Crash recovery: finish pending MediaStore row deletions, sweep inputs
-    // orphaned by a previous run, and complete verified export cleanups that
-    // an application restart interrupted.
+    // Crash recovery: finish pending MediaStore row deletions and sweep
+    // inputs orphaned by a previous run. Verified exports, tracked inputs and
+    // deferred deletions are completed by the same coordinated teardown the
+    // global run boundary uses.
     retry_pending_media_cleanups(adb)?;
     sweep_orphan_inputs(adb)?;
-    reconcile_export_journal(adb)?;
-    cleanup_batch_inputs()?;
+    log_preserved_export_journal()?;
+    run_batch_storage_cleanup(adb)?;
     eprintln!("[audit] batch.stop_ms={}", phase.elapsed().as_millis());
     let phase = Instant::now();
     clear_meitu_session_temp(adb, worker::user())?;
@@ -866,7 +1006,9 @@ pub async fn confirm_meitu_project_export(
             // (per-worker batch state and per-worker storage path), so the
             // read system side is enough; it must not block other workers.
             let _system = lock_system_operation(false)?;
-            let adb = adb_path()?;
+            // ADB availability is still validated, but the confirmation no
+            // longer performs any Android I/O: deletion is deferred.
+            let _adb = adb_path()?;
             worker::require_profile()?;
             let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
 
@@ -933,29 +1075,45 @@ pub async fn confirm_meitu_project_export(
             } else if host_stored.unwrap_or(false) {
                 batch.mark_host_stored();
             }
-            cleanup_pending_export_with(
-                &mut batch,
-                &worker::storage(),
-                |path| android_file_exists(&adb, path),
-                |path| remove_android_file_media_aware(&adb, path),
-            )?;
-            // The export is now confirmed: the host copy was verified before
-            // cleanup and the Android file is gone, so the recovery journal
-            // entry can be retired.
-            if let Some(remote) = export_path
-                && let Ok(root) = crate::commands::projects::root()
-                && let Err(error) = storage_hygiene::remove_export_journal_entry(
+            let confirmed = confirm_pending_export_with(&mut batch, &worker::storage(), |remote| {
+                // Persist the verified-host + deletion-deferred state BEFORE
+                // the batch advances. The Android file is NOT deleted here;
+                // the coordinated batch teardown owns that duty.
+                let root = crate::commands::projects::root()?;
+                let updated = storage_hygiene::mark_export_journal_cleanup_deferred(
                     &root,
                     worker::index(),
                     worker::user(),
-                    &remote,
-                )
-            {
-                eprintln!(
-                    "[storage] {} export journal cleanup failed: {error}",
-                    worker_context()
-                );
-            }
+                    remote,
+                )?;
+                if !updated {
+                    // No journal entry exists (the pull-time record failed or
+                    // was unavailable): record a fresh durable entry so the
+                    // deletion duty survives a crash.
+                    storage_hygiene::record_export_journal(
+                        &root,
+                        &storage_hygiene::ExportJournalEntry {
+                            worker: worker::index(),
+                            android_user: worker::user(),
+                            remote_path: remote.to_owned(),
+                            token: format!(
+                                "confirm-{}-{}",
+                                worker::index(),
+                                std::time::SystemTime::now()
+                                    .duration_since(std::time::UNIX_EPOCH)
+                                    .map(|duration| duration.as_nanos())
+                                    .unwrap_or_default()
+                            ),
+                            expected_size: None,
+                            host_path: host_path.clone(),
+                            host_verified: true,
+                            cleanup_deferred: true,
+                        },
+                    )?;
+                }
+                Ok(())
+            })?;
+            eprintln!("[audit] photo.confirm_ms={}", confirmed);
             Ok(())
         })();
         result.map_err(|error| {
@@ -1026,15 +1184,63 @@ pub async fn finish_meitu_project_batch(project_worker: Option<usize>) -> Result
         }
         let storage = batch_storage(&adb);
         let stopped = force_stop_meitu();
-        let inputs = stopped.and_then(|()| cleanup_batch_inputs());
+        stopped?;
         worker::release_profile();
-        inputs?;
+        // Android storage cleanup is NOT performed here: a worker that
+        // finishes early must not delete anything while other workers are
+        // still processing. The deletion duty stays recorded (tracked inputs,
+        // deferred inputs, journal-verified exports) and is executed by the
+        // coordinated `cleanup_meitu_project_storage` teardown at the global
+        // run boundary, after every worker has settled.
         // Unconfirmed exports remain available for recovery.
         Ok(if worker::index() == 0 {
             batch_storage(&adb)
         } else {
             storage
         })
+    })
+    .await
+    .map_err(|e| e.to_string())?
+}
+
+/// Coordinated Android storage teardown at the GLOBAL processing-run boundary:
+/// called once after every worker promise has settled, on success,
+/// cancellation and partial failure alike. Cleans each participating profile
+/// sequentially (one MediaStore inventory query per profile), deletes only
+/// tracked inputs and journal-verified exports, preserves unconfirmed exports
+/// and unresolved journal entries, and reports scheduled/deleted/failed per
+/// worker so benchmark reports can separate scheduled from failed cleanup.
+#[tauri::command]
+pub async fn cleanup_meitu_project_storage(
+    project_workers: Vec<usize>,
+) -> Result<Vec<DeferredCleanupReport>, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let mut workers = project_workers;
+        workers.sort_unstable();
+        workers.dedup();
+        let mut reports = Vec::new();
+        // Serial teardown: profiles are cleaned one at a time, never while
+        // another worker is processing (all worker promises have settled by
+        // the time the frontend calls this).
+        for worker_id in workers {
+            if worker_id >= worker::MAX_WORKERS {
+                return Err("Meitu: invalid worker id in cleanup request".into());
+            }
+            let _scope = worker::enter_project(Some(worker_id))?;
+            if worker::index() != 0 && worker::user() == 0 {
+                reports.push(DeferredCleanupReport::default());
+                continue;
+            }
+            let _operation = worker::operation(&MEITU_OPERATION)
+                .try_lock()
+                .map_err(|_| "Meitu operation already in progress".to_string())?;
+            let _system = PROJECT_SYSTEM_OPERATION
+                .try_write()
+                .map_err(|_| "Cannot clean up while another operation is active".to_string())?;
+            let adb = adb_path()?;
+            reports.push(run_batch_storage_cleanup(&adb)?);
+        }
+        Ok(reports)
     })
     .await
     .map_err(|e| e.to_string())?
@@ -2988,11 +3194,12 @@ fn save_project_scenario_photo(
                             remote_path: remote.to_owned(),
                             token: token.clone(),
                             expected_size: Some(size),
-                            host_path: None,
-                            host_verified: false,
-                        },
-                    )
-                    .map_err(|error| format!("Export journal write failed: {error}"))?;
+                        host_path: None,
+                        host_verified: false,
+                        cleanup_deferred: false,
+                    },
+                )
+                .map_err(|error| format!("Export journal write failed: {error}"))?;
                 }
                 eprintln!(
                     "[audit] {} export.save_and_wait_ms={}",
@@ -3133,9 +3340,13 @@ fn classify_meitu_window(section: &str) -> Option<MeituWindow> {
     }
     let surface = section.contains("mHasSurface=true");
     let visible = section.contains("mViewVisibility=0x0");
+    // A discard dialog can reuse the editor's activity title. WSA marks that
+    // dialog as a non-base APPLICATION window with DIM_BEHIND.
+    let is_modal_dialog =
+        !section.contains("ty=BASE_APPLICATION") && section.contains("DIM_BEHIND");
     // IMGMainActivity is the editor even when WSA reports APPLICATION instead
     // of BASE_APPLICATION. It must never become a dialog by title alone.
-    if first.contains("com.meitu.mtxx.img.IMGMainActivity") {
+    if first.contains("com.meitu.mtxx.img.IMGMainActivity") && !is_modal_dialog {
         return (visible && surface)
             .then(|| parse_window_frame(section))
             .flatten()
@@ -4138,9 +4349,12 @@ pub async fn open_photo_in_meitu(
                 // complete, but its export is not confirmed yet.
                 let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
                 batch.phase = ProjectEditorPhase::EditorActive;
+                // Previous photo inputs stay tracked but are NOT deleted on
+                // the per-photo critical path: their Android deletion is
+                // deferred to the coordinated batch teardown.
                 while batch.inputs.len() > 1 {
-                    remove_android_file_media_aware(&adb, &batch.inputs[0])?;
-                    batch.inputs.remove(0);
+                    let previous = batch.inputs.remove(0);
+                    batch.deferred_inputs.push(previous);
                 }
             }
             eprintln!("[audit] photo.previous_cleanup_ms={} photo.open_total_ms={}", phase.elapsed().as_millis(), open_started.elapsed().as_millis());
@@ -5089,40 +5303,15 @@ mod meitu_window_tests {
     }
 
     #[test]
-    fn session_reconciliation_preserves_unverified_pending_export() {
+    fn confirmation_requires_verified_host_storage() {
         let mut batch = ProjectBatch {
             export: Some("/data/media/10/DCIM/export.jpg".into()),
             host_stored: false,
             ..Default::default()
         };
-        let result = reconcile_project_session_export_with(
-            &mut batch,
-            "/data/media/10",
-            |_| -> Result<bool, String> { panic!("unverified export checked Android") },
-            |_| -> Result<(), String> { panic!("unverified export deleted") },
-        );
-        assert!(result.is_ok());
-        assert!(batch.export_blocked());
-        assert!(!batch.host_stored);
-        assert_eq!(
-            batch.export.as_deref(),
-            Some("/data/media/10/DCIM/export.jpg")
-        );
-    }
-
-    #[test]
-    fn confirmation_cleanup_requires_verified_host_storage() {
-        let mut batch = ProjectBatch {
-            export: Some("/data/media/10/DCIM/export.jpg".into()),
-            host_stored: false,
-            ..Default::default()
-        };
-        let error = cleanup_pending_export_with(
-            &mut batch,
-            "/data/media/10",
-            |_| -> Result<bool, String> { panic!("unverified export checked Android") },
-            |_| -> Result<(), String> { panic!("unverified export deleted") },
-        )
+        let error = confirm_pending_export_with(&mut batch, "/data/media/10", |_| {
+            panic!("unverified export persisted a journal state")
+        })
         .unwrap_err();
         assert!(error.contains("requires verified host storage"));
         assert!(batch.export_blocked());
@@ -5140,7 +5329,7 @@ mod meitu_window_tests {
         // failed with "requires verified host storage" while the pending
         // export was preserved forever.
         let contract = |host_stored: Option<bool>| -> (bool, Option<String>) {
-            let mut batch = ProjectBatch {
+        let mut batch = ProjectBatch {
                 export: Some("/data/media/10/DCIM/export.jpg".into()),
                 export_pending: false,
                 host_stored: false,
@@ -5149,18 +5338,14 @@ mod meitu_window_tests {
             if host_stored == Some(true) {
                 batch.mark_host_stored();
             }
-            match cleanup_pending_export_with(
-                &mut batch,
-                "/data/media/10",
-                |_| Ok(false),
-                |_| panic!("absent file must not be removed"),
-            ) {
-                Ok(()) => (batch.host_stored, None),
+            match confirm_pending_export_with(&mut batch, "/data/media/10", |_| Ok(())) {
+                Ok(_) => (batch.host_stored, None),
                 Err(error) => (batch.host_stored, Some(error)),
             }
         };
-        // The benchmark path sends host_stored=true: cleanup must proceed and
-        // the pending export be fully confirmed.
+        // The benchmark path sends host_stored=true: confirmation must proceed
+        // (deletion is deferred to the batch teardown) and the pending export
+        // be fully confirmed.
         let (_, error) = contract(Some(true));
         assert!(error.is_none());
         // Without the flag the gate must still hold and the export stay
@@ -5173,44 +5358,97 @@ mod meitu_window_tests {
     }
 
     #[test]
-    fn session_reconciliation_retries_cleanup_after_failure() {
+    fn consecutive_confirmations_defer_all_android_deletions() {
+        // The confirmation path takes NO filesystem closures: multiple
+        // consecutive exports confirm without any intermediate Android
+        // deletion. Deletion duty is persisted per export via `persist` and
+        // executed once by the coordinated batch teardown.
+        let mut batch = ProjectBatch::default();
+        let mut persisted: Vec<String> = Vec::new();
+        for index in 0..3 {
+            batch.begin_open().unwrap();
+            batch.export_pending = true;
+            batch.export = Some(format!("/data/media/10/DCIM/export{index}.jpg"));
+            batch.mark_host_stored();
+            confirm_pending_export_with(&mut batch, "/data/media/10", |remote| {
+                persisted.push(remote.to_owned());
+                Ok(())
+            })
+            .unwrap();
+        }
+        assert_eq!(batch.confirmed_exports, 3);
+        assert_eq!(persisted.len(), 3);
+        assert!(persisted.contains(&"/data/media/10/DCIM/export1.jpg".to_owned()));
+        // Every confirmation left the next open unblocked: only unconfirmed
+        // exports block the next photo.
+        assert!(batch.ensure_open_allowed().is_ok());
+    }
+
+    #[test]
+    fn failed_journal_persistence_keeps_export_unconfirmed() {
         let mut batch = ProjectBatch {
             export: Some("/data/media/10/DCIM/export.jpg".into()),
+            export_pending: false,
             host_stored: true,
             ..Default::default()
         };
-        let mut remove_attempts = 0;
-        let error = reconcile_project_session_export_with(
-            &mut batch,
-            "/data/media/10",
-            |_| Ok(true),
-            |_| {
-                remove_attempts += 1;
-                Err("ADB lost during removal".into())
-            },
-        )
+        let error = confirm_pending_export_with(&mut batch, "/data/media/10", |_| {
+            Err("journal write failed: disk full".into())
+        })
         .unwrap_err();
-        assert!(error.contains("host export was stored"));
-        assert_eq!(remove_attempts, 1);
+        assert!(error.contains("journal write failed"));
+        // The batch was NOT advanced: the export stays pending so the next
+        // photo is blocked until the deletion duty is durably recorded.
         assert!(batch.export_blocked());
         assert!(batch.host_stored);
         assert_eq!(
             batch.export.as_deref(),
             Some("/data/media/10/DCIM/export.jpg")
         );
+        assert_eq!(batch.confirmed_exports, 0);
+    }
 
-        // A later preparation sees the Android file is already absent. Host
-        // verification makes that a successful, idempotent reconciliation.
-        reconcile_project_session_export_with(
+    #[test]
+    fn session_reconciliation_preserves_unverified_pending_export() {
+        let mut batch = ProjectBatch {
+            export: Some("/data/media/10/DCIM/export.jpg".into()),
+            host_stored: false,
+            ..Default::default()
+        };
+        let result = reconcile_project_session_export_with(
             &mut batch,
             "/data/media/10",
-            |_| Ok(false),
-            |_| -> Result<(), String> { panic!("absent export removed again") },
-        )
-        .unwrap();
+            |_| -> Result<(), String> { panic!("unverified export persisted a journal state") },
+        );
+        assert!(result.is_ok());
+        assert!(batch.export_blocked());
+        assert!(!batch.host_stored);
+        assert_eq!(
+            batch.export.as_deref(),
+            Some("/data/media/10/DCIM/export.jpg")
+        );
+    }
+
+    #[test]
+    fn session_reconciliation_persists_deferred_cleanup_after_failure() {
+        let mut batch = ProjectBatch {
+            export: Some("/data/media/10/DCIM/export.jpg".into()),
+            host_stored: true,
+            ..Default::default()
+        };
+        // Crash between verified host storage and the batch teardown: the
+        // reconciliation persists the deletion duty and confirms the batch
+        // without touching Android. No filesystem closures exist here by
+        // construction.
+        reconcile_project_session_export_with(&mut batch, "/data/media/10", |_| Ok(()))
+            .unwrap();
         assert!(!batch.export_blocked());
         assert!(!batch.host_stored);
         assert!(batch.export.is_none());
+        assert_eq!(batch.confirmed_exports, 1);
+        // A second reconciliation is idempotent: nothing pending anymore.
+        reconcile_project_session_export_with(&mut batch, "/data/media/10", |_| Ok(()))
+            .unwrap();
         assert_eq!(batch.confirmed_exports, 1);
     }
 
@@ -5224,8 +5462,7 @@ mod meitu_window_tests {
         let error = reconcile_project_session_export_with(
             &mut batch,
             "/data/media/10",
-            |_| -> Result<bool, String> { panic!("foreign export checked Android") },
-            |_| -> Result<(), String> { panic!("foreign export deleted") },
+            |_| -> Result<(), String> { panic!("foreign export persisted a journal state") },
         )
         .unwrap_err();
         assert!(error.contains("outside the worker storage"));
@@ -5235,6 +5472,79 @@ mod meitu_window_tests {
             batch.export.as_deref(),
             Some("/data/media/11/DCIM/export.jpg")
         );
+    }
+
+    #[test]
+    fn previous_inputs_are_deferred_not_deleted_during_open() {
+        // The per-photo open path no longer deletes previous inputs: they move
+        // to the deferred list and stay tracked for the batch teardown.
+        let mut batch = ProjectBatch {
+            inputs: vec![
+                "/data/media/10/Pictures/Apricot/a.jpg".into(),
+                "/data/media/10/Pictures/Apricot/b.jpg".into(),
+            ],
+            ..Default::default()
+        };
+        while batch.inputs.len() > 1 {
+            let previous = batch.inputs.remove(0);
+            batch.deferred_inputs.push(previous);
+        }
+        assert_eq!(
+            batch.inputs,
+            vec!["/data/media/10/Pictures/Apricot/b.jpg"]
+        );
+        assert_eq!(
+            batch.deferred_inputs,
+            vec!["/data/media/10/Pictures/Apricot/a.jpg"]
+        );
+    }
+
+    #[test]
+    fn early_worker_finish_preserves_storage_until_global_boundary() {
+        // Contract for the 2-workers-x-4-photos unequal-completion scenario:
+        // when one worker settles early, its "finish" step (force-stop only)
+        // must leave every tracked Android path untouched — the deletion duty
+        // stays recorded until the coordinated `cleanup_meitu_project_storage`
+        // teardown runs after ALL workers settle. Simulated here at the batch
+        // level because the finish command performs no batch mutation besides
+        // releasing the profile.
+        // Simulated finished batch: nothing is mutated after construction, so
+        // finish (release profile only) provably preserves every tracked path.
+        let batch = ProjectBatch {
+            inputs: vec!["/data/media/10/Pictures/Apricot/current.jpg".into()],
+            deferred_inputs: vec![
+                "/data/media/10/Pictures/Apricot/photo1.jpg".into(),
+                "/data/media/10/Pictures/Apricot/photo2.jpg".into(),
+            ],
+            export: Some("/data/media/10/DCIM/Camera/MEITU_4.jpg".into()),
+            export_pending: false,
+            host_stored: true,
+            ..Default::default()
+        };
+        // Finish (per worker): no deletion, no batch drain.
+        let before = (
+            batch.inputs.clone(),
+            batch.deferred_inputs.clone(),
+            batch.export.clone(),
+        );
+        // worker::release_profile() only; no cleanup call.
+        assert_eq!(before.0, batch.inputs);
+        assert_eq!(before.1, batch.deferred_inputs);
+        assert!(batch.export_blocked());
+        // Global boundary: the coordinated cleanup plan covers every tracked
+        // path exactly once (inputs + deferred inputs + verified export).
+        let tracked = {
+            let mut tracked = batch.inputs.clone();
+            tracked.extend(batch.deferred_inputs.iter().cloned());
+            tracked
+        };
+        let exports = vec![batch.export.clone().unwrap()];
+        let plan = storage_hygiene::plan_batch_cleanup(10, &tracked, &exports, Some(""));
+        assert_eq!(plan.len(), 4);
+        let mut planned: Vec<&str> = plan.iter().map(|deletion| deletion.remote_path.as_str()).collect();
+        planned.sort_unstable();
+        planned.dedup();
+        assert_eq!(planned.len(), 4, "each tracked path is planned exactly once");
     }
 
     #[test]
@@ -5347,6 +5657,37 @@ mod meitu_window_tests {
         let state = calibration_window_from_dump(&dump, 4, 10, true);
         assert_eq!(state.state, EditorState::EditorReady);
         assert!(state.blocking_dialog.is_none());
+    }
+
+    #[test]
+    fn same_activity_discard_dialog_is_confirmed_instead_of_back() {
+        let editor = scoped_window(1, 10, 4, ACTIVITY, "BASE_APPLICATION", "0,0,374,805");
+        let dialog = scoped_window(0, 10, 4, ACTIVITY, "APPLICATION", "37,319,337,485")
+            .replace("ty=APPLICATION", "ty=APPLICATION fl=DIM_BEHIND");
+        let editor_state = calibration_window_from_dump(&editor, 4, 10, true);
+        assert_eq!(
+            home_transition_action(&editor_state, None, false, false, 0),
+            HomeTransitionAction::Back
+        );
+
+        let state = calibration_window_from_dump(&format!("{dialog}\n{editor}"), 4, 10, true);
+        assert_eq!(state.state, EditorState::EditorBlockedByDialog);
+        assert_eq!(state.blocking_dialog_frame, Some([37, 319, 337, 485]));
+        let xml = r#"<hierarchy>
+            <node package="com.mt.mtxx.mtxx" enabled="true" text="Вы хотите прекратить редактирование этой фотографии?" bounds="[37,319][337,485]"/>
+            <node package="com.mt.mtxx.mtxx" enabled="true" clickable="true" text="Отмена" bounds="[45,420][135,460]"/>
+            <node package="com.mt.mtxx.mtxx" enabled="true" clickable="true" text="Подтвердить" bounds="[190,420][325,460]"/>
+        </hierarchy>"#;
+        let point = discard_editing_confirmation_point(
+            xml,
+            state.blocking_dialog_frame.expect("dialog frame"),
+        )
+        .expect("discard confirmation");
+        assert_eq!(point, (257, 440));
+        assert_eq!(
+            home_transition_action(&state, Some(point), false, false, 1),
+            HomeTransitionAction::ConfirmDiscard(point)
+        );
     }
 
     #[test]

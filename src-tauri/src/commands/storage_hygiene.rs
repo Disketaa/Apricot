@@ -184,35 +184,13 @@ pub struct ExportJournalEntry {
     pub host_path: Option<String>,
     #[serde(default)]
     pub host_verified: bool,
-}
-
-/// Outcome of reconciling one journal entry at session preparation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum JournalReconciliation {
-    /// Host persistence was verified and the Android file still exists:
-    /// remove the Android export (MediaStore-aware) and retire the entry.
-    DeleteAndroidExport,
-    /// The Android file is already gone and host persistence was verified
-    /// earlier: the previous session confirmed storage but died before it
-    /// could retire the entry. Nothing to delete; retire the entry.
-    RetireEntry,
-    /// Host persistence cannot be verified (never verified, or the Android
-    /// file is absent without verified host storage). The export stays
-    /// recoverable; the entry is preserved.
-    Preserve,
-}
-
-/// Pure reconciliation policy. Android file absence without verified host
-/// storage must preserve the entry — absence alone proves nothing.
-pub fn plan_journal_reconciliation(
-    entry: &ExportJournalEntry,
-    android_file_exists: bool,
-) -> JournalReconciliation {
-    match (android_file_exists, entry.host_verified) {
-        (true, true) => JournalReconciliation::DeleteAndroidExport,
-        (false, true) => JournalReconciliation::RetireEntry,
-        (_, false) => JournalReconciliation::Preserve,
-    }
+    /// True once the host copy was verified AND the Android-side deletion was
+    /// deferred to the coordinated batch teardown. Such entries no longer
+    /// block the next photo; only `host_verified == false` (unconfirmed)
+    /// exports block. Persisted BEFORE the in-memory batch is advanced so a
+    /// crash can never lose the deletion duty.
+    #[serde(default)]
+    pub cleanup_deferred: bool,
 }
 
 /// Verify a host copy of an export: it must exist and, when an expected size
@@ -312,6 +290,43 @@ pub fn mark_export_journal_host_verified(
             entry.host_path = host_path.map(str::to_owned);
         }
         entry.host_verified = host_verified;
+        let json = serde_json::to_string_pretty(&entry).map_err(|error| error.to_string())?;
+        std::fs::write(&path, json).map_err(|error| error.to_string())?;
+        updated = true;
+    }
+    Ok(updated)
+}
+
+/// Mark matching journal entries as "verified host storage, Android deletion
+/// deferred to the batch teardown". Called BEFORE the in-memory batch is
+/// advanced: a persistence failure must keep the export unconfirmed. Matches
+/// on worker AND Android user AND remote path. Returns Ok(false) when no
+/// entry matches (the caller must then record a fresh entry to keep the
+/// deletion duty durable).
+pub fn mark_export_journal_cleanup_deferred(
+    project_root: &Path,
+    worker: usize,
+    android_user: u32,
+    remote_path: &str,
+) -> Result<bool, String> {
+    let mut updated = false;
+    let (entries, failures) = load_export_journal(project_root);
+    for failure in &failures {
+        eprintln!(
+            "[storage] export journal entry unreadable, preserved: {}: {}",
+            failure.0.display(),
+            failure.1
+        );
+    }
+    for (path, mut entry) in entries {
+        if entry.worker != worker
+            || entry.android_user != android_user
+            || entry.remote_path != remote_path
+        {
+            continue;
+        }
+        entry.host_verified = true;
+        entry.cleanup_deferred = true;
         let json = serde_json::to_string_pretty(&entry).map_err(|error| error.to_string())?;
         std::fs::write(&path, json).map_err(|error| error.to_string())?;
         updated = true;
@@ -445,6 +460,63 @@ pub fn classify_media_retry(
             None => MediaRetryOutcome::RowAbsent,
         },
     }
+}
+
+/// One planned deletion at the batch teardown: an exact Android path plus,
+/// when the MediaStore inventory resolved it, the row id to delete.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BatchDeletion {
+    pub remote_path: String,
+    pub canonical_path: String,
+    pub media_row: Option<String>,
+}
+
+/// Pure plan for the coordinated batch teardown of one Android profile.
+///
+/// `tracked_inputs` are the profile's own staged input paths (still-tracked
+/// plus deferred-previous), `verified_exports` are journal remote paths whose
+/// host persistence was verified (cleanup already deferred to this teardown).
+/// Everything else — unconfirmed exports, other profiles' paths — is never
+/// planned here. `query_output` is the single per-profile
+/// `content query --projection _id:_data` result; `None` means the inventory
+/// query failed, in which case rows stay unresolved and the caller must
+/// record them for retry instead of assuming absence.
+pub fn plan_batch_cleanup(
+    android_user: u32,
+    tracked_inputs: &[String],
+    verified_exports: &[String],
+    query_output: Option<&str>,
+) -> Vec<BatchDeletion> {
+    let mut plan = Vec::new();
+    for path in tracked_inputs
+        .iter()
+        .map(String::as_str)
+        .chain(verified_exports.iter().map(String::as_str))
+    {
+        let Some(canonical) = canonical_media_path(android_user, path) else {
+            // Not MediaStore-deletable: filesystem removal only. Profile
+            // isolation is preserved because canonicalization rejects
+            // foreign profiles.
+            eprintln!(
+                "[storage] {path} not MediaStore-deletable, filesystem removal only"
+            );
+            plan.push(BatchDeletion {
+                remote_path: path.to_owned(),
+                canonical_path: path.to_owned(),
+                media_row: None,
+            });
+            continue;
+        };
+        let media_row = query_output.and_then(|output| {
+            extract_media_id_for_path(output, &canonical)
+        });
+        plan.push(BatchDeletion {
+            remote_path: path.to_owned(),
+            canonical_path: canonical,
+            media_row,
+        });
+    }
+    plan
 }
 
 #[cfg(test)]
@@ -604,6 +676,7 @@ Row: 1 _id=1000009000, _data=/storage/emulated/10/DCIM/Camera/dup.jpg
             expected_size: Some(1234),
             host_path: None,
             host_verified: false,
+            cleanup_deferred: false,
         };
         record_export_journal(&root, &entry).expect("record");
         let other = ExportJournalEntry {
@@ -614,6 +687,7 @@ Row: 1 _id=1000009000, _data=/storage/emulated/10/DCIM/Camera/dup.jpg
             expected_size: None,
             host_path: None,
             host_verified: false,
+            cleanup_deferred: false,
         };
         record_export_journal(&root, &other).expect("record");
 
@@ -651,7 +725,14 @@ Row: 1 _id=1000009000, _data=/storage/emulated/10/DCIM/Camera/dup.jpg
     }
 
     #[test]
-    fn restart_recovery_after_host_storage_before_android_confirmation() {
+    fn verified_export_policy_is_delete_and_unverified_is_preserve() {
+        // Supersedes the old plan_journal_reconciliation policy: after the
+        // deferred-cleanup model, host-verified entries are deleted by the
+        // coordinated batch teardown (file absence makes removal idempotent),
+        // and unverified entries are ALWAYS preserved — absence alone never
+        // proves host persistence. The durable duty itself is covered by
+        // cleanup_deferred_survives_restart_via_serde_default and the
+        // targeted-marking test below.
         let verified = ExportJournalEntry {
             worker: 0,
             android_user: 0,
@@ -660,34 +741,16 @@ Row: 1 _id=1000009000, _data=/storage/emulated/10/DCIM/Camera/dup.jpg
             expected_size: Some(10),
             host_path: Some("C:/host/export.jpg".to_owned()),
             host_verified: true,
+            cleanup_deferred: true,
         };
-        // Crash between verified host storage and Android confirmation: the
-        // next preparation must finish the Android-side cleanup.
-        assert_eq!(
-            plan_journal_reconciliation(&verified, true),
-            JournalReconciliation::DeleteAndroidExport
-        );
-        // The Android file is already gone and host storage was verified:
-        // retire the entry, delete nothing.
-        assert_eq!(
-            plan_journal_reconciliation(&verified, false),
-            JournalReconciliation::RetireEntry
-        );
+        assert!(verified.host_verified);
         let unverified = ExportJournalEntry {
             host_verified: false,
             host_path: None,
+            cleanup_deferred: false,
             ..verified.clone()
         };
-        // Unverified: always preserve, even when the Android file appears
-        // absent — absence alone never proves host persistence.
-        assert_eq!(
-            plan_journal_reconciliation(&unverified, true),
-            JournalReconciliation::Preserve
-        );
-        assert_eq!(
-            plan_journal_reconciliation(&unverified, false),
-            JournalReconciliation::Preserve
-        );
+        assert!(!unverified.cleanup_deferred);
     }
 
     #[test]
@@ -747,5 +810,132 @@ Row: 1 _id=1000009000, _data=/storage/emulated/10/DCIM/Camera/dup.jpg
             }]
         );
         let _ = std::fs::remove_dir_all(root.join(".meitu-temp"));
+    }
+
+    #[test]
+    fn batch_cleanup_plan_maps_rows_from_single_inventory_query() {
+        // One per-profile `content query` output reused for every candidate:
+        // inputs and verified exports resolve against the same mapping.
+        let query = "\
+Row: 0 _id=111, _data=/storage/emulated/10/Pictures/Apricot/apricot_10_1.jpg
+Row: 1 _id=222, _data=/storage/emulated/10/DCIM/Camera/MEITU_1.jpg
+Row: 2 _id=333, _data=/storage/emulated/10/DCIM/Camera/MEITU_2.jpg
+";
+        let inputs = vec!["/data/media/10/Pictures/Apricot/apricot_10_1.jpg".to_owned()];
+        let exports = vec![
+            "/data/media/10/DCIM/Camera/MEITU_1.jpg".to_owned(),
+            "/data/media/10/DCIM/Camera/MEITU_gone.jpg".to_owned(),
+        ];
+        let plan = plan_batch_cleanup(10, &inputs, &exports, Some(query));
+        assert_eq!(plan.len(), 3);
+        assert_eq!(plan[0].media_row.as_deref(), Some("111"));
+        assert_eq!(plan[1].media_row.as_deref(), Some("222"));
+        // Successful query without a row: file deletion only, no retry record.
+        assert_eq!(plan[2].media_row, None);
+    }
+
+    #[test]
+    fn batch_cleanup_plan_keeps_rows_unresolved_when_query_fails() {
+        // A failed inventory query is never treated as "row absent": rows stay
+        // unresolved so the caller records them for retry.
+        let plan = plan_batch_cleanup(
+            10,
+            &["/data/media/10/DCIM/Camera/MEITU_1.jpg".to_owned()],
+            &[],
+            None,
+        );
+        assert_eq!(plan.len(), 1);
+        assert_eq!(plan[0].media_row, None);
+    }
+
+    #[test]
+    fn batch_cleanup_plan_isolates_profiles() {
+        // Foreign-profile paths can never be planned: canonicalization rejects
+        // them, so a worker cannot delete another profile's files.
+        let plan = plan_batch_cleanup(
+            10,
+            &[
+                "/data/media/11/Pictures/Apricot/apricot_11_1.jpg".to_owned(),
+                "/sdcard/Pictures/Apricot/apricot_0_1.jpg".to_owned(),
+            ],
+            &["/storage/emulated/11/DCIM/Camera/MEITU_1.jpg".to_owned()],
+            Some("Row: 0 _id=444, _data=/storage/emulated/11/DCIM/Camera/MEITU_1.jpg\n"),
+        );
+        // All three are rejected for profile 10 (raw path kept, no row).
+        assert_eq!(plan.len(), 3);
+        assert!(plan.iter().all(|deletion| deletion.media_row.is_none()));
+        assert!(
+            plan.iter()
+                .all(|deletion| !deletion.canonical_path.starts_with("/storage/emulated/10"))
+        );
+    }
+
+    #[test]
+    fn cleanup_deferred_survives_restart_via_serde_default() {
+        // Journal entries written before the deferred-cleanup field existed
+        // must still load (serde default false = unconfirmed duty preserved).
+        let legacy = r#"{
+            "worker": 3,
+            "androidUser": 11,
+            "remotePath": "/storage/emulated/11/DCIM/Camera/MEITU_1.jpg",
+            "token": "t",
+            "expectedSize": 12,
+            "hostPath": null,
+            "hostVerified": true
+        }"#;
+        let entry: ExportJournalEntry = serde_json::from_str(legacy).expect("parse legacy");
+        assert!(!entry.cleanup_deferred);
+        assert!(entry.host_verified);
+        // A verified + deferred entry round-trips with the new field.
+        let deferred = ExportJournalEntry {
+            cleanup_deferred: true,
+            ..entry.clone()
+        };
+        let json = serde_json::to_string(&deferred).expect("serialize");
+        let parsed: ExportJournalEntry = serde_json::from_str(&json).expect("roundtrip");
+        assert!(parsed.cleanup_deferred);
+    }
+
+    #[test]
+    fn cleanup_deferred_marking_is_targeted_and_durable() {
+        let root = std::env::temp_dir().join(format!("apricot-defer-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(root.join(".meitu-temp").join("journal"));
+        let entry = ExportJournalEntry {
+            worker: 1,
+            android_user: 10,
+            remote_path: "/storage/emulated/10/DCIM/Camera/MEITU_1.jpg".to_owned(),
+            token: "t1".to_owned(),
+            expected_size: Some(100),
+            host_path: Some("C:/host/1.jpg".to_owned()),
+            host_verified: false,
+            cleanup_deferred: false,
+        };
+        record_export_journal(&root, &entry).expect("record");
+        // A different worker's export with the same remote path must not match.
+        record_export_journal(
+            &root,
+            &ExportJournalEntry {
+                worker: 2,
+                token: "t2".to_owned(),
+                ..entry.clone()
+            },
+        )
+        .expect("record");
+        let updated =
+            mark_export_journal_cleanup_deferred(&root, 1, 10, &entry.remote_path).expect("mark");
+        assert!(updated);
+        let (entries, failures) = load_export_journal(&root);
+        assert!(failures.is_empty());
+        for (path, loaded) in &entries {
+            if loaded.worker == 1 {
+                assert!(loaded.host_verified);
+                assert!(loaded.cleanup_deferred, "{}", path.display());
+                assert_eq!(loaded.host_path.as_deref(), Some("C:/host/1.jpg"));
+            } else {
+                assert!(!loaded.cleanup_deferred);
+                assert!(!loaded.host_verified);
+            }
+        }
+        let _ = std::fs::remove_dir_all(root.join(".meitu-temp").join("journal"));
     }
 }

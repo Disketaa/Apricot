@@ -88,6 +88,19 @@ export const recoverMeituProjectOpen = (projectWorker: number) =>
 export const finishMeituProjectBatch = (projectWorker: number) =>
   loggedInvoke<string>("finish_meitu_project_batch", { projectWorker });
 
+export interface DeferredCleanupReport {
+  scheduled: number;
+  deleted: number;
+  failed: number;
+  mediaPending: number;
+  elapsedMs: number;
+}
+
+export const cleanupMeituProjectStorage = (projectWorkers: number[]) =>
+  loggedInvoke<DeferredCleanupReport[]>("cleanup_meitu_project_storage", {
+    projectWorkers,
+  });
+
 export const openProjectPhotoInMeitu = (path: string, projectWorker: number) =>
   loggedInvoke<MeituProcessResult>("open_photo_in_meitu", {
     path,

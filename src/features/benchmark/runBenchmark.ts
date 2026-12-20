@@ -7,7 +7,9 @@ import { createWorkerQueue, runQueuedWorker } from "@features/project-macros/wor
 import {
   type BenchmarkTelemetry,
   cancelMeituReplay,
+  cleanupMeituProjectStorage,
   confirmMeituProjectExport,
+  type DeferredCleanupReport,
   finishMeituProjectBatch,
   MAX_MEITU_WORKERS,
   type MeituMacroStep,
@@ -125,6 +127,9 @@ export async function runBenchmark(
     timings.set(worker, values);
   };
   const startedWorkers: number[] = [];
+  // Hoisted for the global run boundary in the finally block.
+  let preparedWorkers: number[] = [];
+  const globalWorkerIds = Array.from({ length: workerLimit }, (_, worker) => worker);
   const finishedWorkers = new Set<number>();
   const failures: string[] = [];
   const resultPaths: string[] = [];
@@ -141,6 +146,7 @@ export async function runBenchmark(
   let successfulWarmExports = 0;
   const distinctInputs = new Set<string>();
   const pendingCleanups: { worker: number; job: number; error: string }[] = [];
+  let deferredCleanups: DeferredCleanupReport[] = [];
   const recoveryOutcomes: { worker: number; reason: string; succeeded: boolean }[] = [];
 
   // Per-worker state keyed by run ID + worker ID. Every patch merges into the
@@ -205,7 +211,7 @@ export async function runBenchmark(
       addLog(`Телеметрия замера недоступна: ${errorMessage(telemetryError)}`);
     }
     setStage("Подготовка воркеров…", 2);
-    const workerIds = Array.from({ length: workerLimit }, (_, worker) => worker);
+    const workerIds = globalWorkerIds;
     if (signal.aborted) {
       workerIds.forEach(markCancelled);
       return {
@@ -220,7 +226,6 @@ export async function runBenchmark(
     workerIds.forEach((worker) =>
       setWorkerState(worker, { stage: "preparing", startedAt: Date.now() })
     );
-    let preparedWorkers: number[] = [];
     const preparationStarted = performance.now();
     startedWorkers.push(...workerIds);
     try {
@@ -459,6 +464,29 @@ export async function runBenchmark(
     for (const worker of startedWorkers.reverse()) {
       await finishWorker(worker);
     }
+    // Global processing-run boundary: every worker promise has settled (all
+    // above finish calls are sequential). Only now may Android storage be
+    // cleaned — workers that finished early must not delete anything while
+    // others were still processing. Runs on success, cancellation and
+    // partial failure; unconfirmed exports and unresolved journal entries
+    // are preserved by the backend.
+    const deferredCleanupStarted = performance.now();
+    try {
+      const participants = preparedWorkers.length ? preparedWorkers : globalWorkerIds;
+      deferredCleanups = await cleanupMeituProjectStorage(participants);
+      for (const report of deferredCleanups) {
+        addLog(
+          `Отложенная очистка Android (профиль worker ${deferredCleanups.indexOf(report) + 1}): ` +
+            `запланировано ${report.scheduled}, удалено ${report.deleted}, ` +
+            `не удалено ${report.failed}, MediaStore ожидает ${report.mediaPending} ` +
+            `(${Math.round(report.elapsedMs)} мс)`
+        );
+      }
+    } catch (error) {
+      warnings.push(`Отложенная очистка Android не выполнена: ${errorMessage(error)}`);
+      addLog(`Отложенная очистка Android не выполнена: ${errorMessage(error)}`);
+    }
+    const deferredCleanupElapsedMs = performance.now() - deferredCleanupStarted;
     setProcessing(false);
     // Stop sampling after final cleanup, including cancellation and failures.
     try {
@@ -509,6 +537,22 @@ export async function runBenchmark(
           .join("; ") +
         `)`
       : "Android cleanup: all confirmed";
+    // Deferred storage cleanup at the global run boundary: scheduled vs
+    // failed are reported separately, and its time is part of the total
+    // elapsed above (it runs before the elapsed snapshot).
+    const deferredScheduled = deferredCleanups.reduce((sum, report) => sum + report.scheduled, 0);
+    const deferredDeleted = deferredCleanups.reduce((sum, report) => sum + report.deleted, 0);
+    const deferredFailed = deferredCleanups.reduce((sum, report) => sum + report.failed, 0);
+    const deferredMediaPending = deferredCleanups.reduce(
+      (sum, report) => sum + report.mediaPending,
+      0
+    );
+    const deferredCleanupLine =
+      `Deferred Android storage cleanup: scheduled=${deferredScheduled}, ` +
+      `deleted=${deferredDeleted}, failed=${deferredFailed}` +
+      (deferredMediaPending ? `, MediaStore retry pending=${deferredMediaPending}` : "") +
+      ` (${Math.round(deferredCleanupElapsedMs)} ms)` +
+      (deferredFailed > 0 ? " — FAILED cleanups are preserved in the recovery journal" : "");
     const lines = [
       `Apricot benchmark ${runId}`,
       `Build base commit: ${import.meta.env.VITE_APRICOT_COMMIT} (working tree may contain changes)`,
@@ -516,6 +560,7 @@ export async function runBenchmark(
       warmExportsLine,
       ...(jobInputNames.size ? ["Input assignment (job → source):", ...inputAssignmentLines] : []),
       cleanupLine,
+      deferredCleanupLine,
       `Elapsed: ${elapsed.toFixed(2)} s; throughput: ${(elapsed ? (completed * 60) / elapsed : 0).toFixed(2)} photos/min; photos: ${completed} successful, ${failedPhotos} failed, ${signal.aborted ? totalPhotos - completed - failedPhotos : 0} cancelled, ${signal.aborted ? 0 : totalPhotos - completed - failedPhotos} unprocessed; export failures: ${failedExports}`,
       telemetry
         ? `CPU avg/peak: system ${telemetry.totalCpuAvg.toFixed(1)}/${telemetry.totalCpuPeak.toFixed(1)}%, WSA ${telemetry.wsaCpuAvg.toFixed(1)}/${telemetry.wsaCpuPeak.toFixed(1)}%, Apricot ${telemetry.apricotCpuAvg.toFixed(1)}/${telemetry.apricotCpuPeak.toFixed(1)}%; WSA RAM avg/peak: ${telemetry.wsaMemoryAvgMb.toFixed(1)}/${telemetry.wsaMemoryPeakMb.toFixed(1)} MB${telemetry.wsaVmDetected ? `; VM RAM avg/peak: ${telemetry.wsaVmMemoryAvgMb?.toFixed(1) ?? "?"}/${telemetry.wsaVmMemoryPeakMb?.toFixed(1) ?? "?"} MB` : " (VM unavailable)"}`

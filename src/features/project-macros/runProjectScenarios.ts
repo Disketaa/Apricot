@@ -1,5 +1,6 @@
 import { enabledSteps, loadMacros } from "@features/meitu/macroModel";
 import {
+  cleanupMeituProjectStorage,
   confirmMeituProjectExport,
   finishMeituProjectBatch,
   MAX_MEITU_WORKERS,
@@ -106,6 +107,9 @@ export async function runProjectScenarios(
   let runtimeFailed = false;
   let commit = Promise.resolve();
   const startedWorkers: number[] = [];
+  // Hoisted for the global run boundary in the finally block.
+  let preparedWorkers: number[] = [];
+  const globalWorkerIds = Array.from({ length: workerLimit }, (_, worker) => worker);
   const finishedWorkers = new Set<number>();
   const workerContexts = new Map<number, string>();
   const workerOpenCounts = new Map<number, number>();
@@ -258,7 +262,7 @@ export async function runProjectScenarios(
   };
 
   try {
-    const workerIds = Array.from({ length: workerLimit }, (_, worker) => worker);
+    const workerIds = globalWorkerIds;
     setProcessing(
       true,
       { stage: "Запуск Meitu…", percent: 2, etaSeconds: 0 },
@@ -268,7 +272,6 @@ export async function runProjectScenarios(
       [...activePhotos.values()]
     );
     startedWorkers.push(...workerIds);
-    let preparedWorkers: number[] = [];
     if (!signal.aborted) {
       try {
         const preparation = await prepareMeituProjectBatch(workerIds);
@@ -307,6 +310,32 @@ export async function runProjectScenarios(
   } finally {
     for (const worker of startedWorkers.reverse()) {
       await finishWorker(worker);
+    }
+    // Global processing-run boundary (after every worker promise has
+    // settled): coordinated Android storage teardown, sequentially per
+    // participating profile with one MediaStore query per profile. Runs on
+    // success, cancellation and partial failure; unconfirmed exports and
+    // unresolved journal entries are preserved by the backend.
+    const deferredCleanupStarted = performance.now();
+    try {
+      const participants = preparedWorkers.length ? preparedWorkers : globalWorkerIds;
+      const reports = await cleanupMeituProjectStorage(participants);
+      const scheduled = reports.reduce((sum, report) => sum + report.scheduled, 0);
+      const deleted = reports.reduce((sum, report) => sum + report.deleted, 0);
+      const failed = reports.reduce((sum, report) => sum + report.failed, 0);
+      const mediaPending = reports.reduce((sum, report) => sum + report.mediaPending, 0);
+      addLog(
+        `Отложенная очистка Android: запланировано ${scheduled}, удалено ${deleted}, ` +
+          `не удалено ${failed}` +
+          (mediaPending ? `, MediaStore ожидает ${mediaPending}` : "") +
+          ` (${Math.round(performance.now() - deferredCleanupStarted)} мс)`
+      );
+      if (failed > 0)
+        addLog(
+          "Отложенная очистка Android: есть неудачные удаления — они сохранены в журнале восстановления"
+        );
+    } catch (error) {
+      addLog(`Отложенная очистка Android не выполнена: ${errorMessage(error)}`);
     }
     addLog(`Время обработки: ${Math.round((performance.now() - startedAt) / 1000)} сек`);
     setProcessing(false);
