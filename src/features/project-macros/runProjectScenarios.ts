@@ -219,7 +219,7 @@ export async function runProjectScenarios(
       await savedResult;
       hostStored = true;
       stage = "export confirmation";
-      await confirmMeituProjectExport(worker, true);
+      await confirmMeituProjectExport(worker, true, exportedPath);
       return true;
     } catch (error) {
       activePhotos.delete(worker);

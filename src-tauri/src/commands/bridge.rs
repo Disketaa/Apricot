@@ -236,13 +236,84 @@ fn cleanup_batch_inputs() -> Result<(), String> {
     Ok(())
 }
 
-/// Best-effort MediaStore row deletion for an exact canonical path, then a
-/// mandatory filesystem removal. A missing or undeletable MediaStore row is
-/// logged but never blocks file deletion; a failed `rm` is an error so the
-/// caller can retry later (retry-safe cleanup).
+/// MediaStore-aware removal for an exact tracked path. Filesystem removal is
+/// mandatory and its failure is propagated (retry-safe). MediaStore cleanup
+/// that cannot be completed (failed query, failed delete) is recorded in a
+/// persistent pending list and retried at the next session preparation, so a
+/// successful filesystem removal never silently loses row cleanup tracking.
 fn remove_android_file_media_aware(adb: &Path, path: &str) -> Result<(), String> {
     let user = worker::user();
-    if let Some(canonical) = storage_hygiene::canonical_media_path(user, path) {
+    let Some(canonical) = storage_hygiene::canonical_media_path(user, path) else {
+        eprintln!(
+            "[storage] {} not MediaStore-deletable, filesystem removal only: {path}",
+            worker_context()
+        );
+        return remove_android_file(adb, path);
+    };
+    let query = format!(
+        "content query --user {user} --uri content://media/external/images/media --projection _id:_data"
+    );
+    let run = |script: String| -> Result<String, String> {
+        if user == 0 {
+            worker::command(adb, &["shell", &script])
+        } else {
+            worker::root(adb, &script)
+        }
+    };
+    let query_output = run(query);
+    let row = match &query_output {
+        Err(error) => {
+            eprintln!(
+                "[storage] {} MediaStore query failed for {canonical}: {error}",
+                worker_context()
+            );
+            None
+        }
+        Ok(output) => storage_hygiene::extract_media_id_for_path(output, &canonical),
+    };
+    match (query_output, row) {
+        (Ok(_), Some(id)) => {
+            let delete = format!(
+                "content delete --user {user} --uri content://media/external/images/media/{id}"
+            );
+            if let Err(error) = run(delete) {
+                eprintln!(
+                    "[storage] {} MediaStore delete failed for {canonical}: {error}",
+                    worker_context()
+                );
+                if let Err(journal_error) = record_pending_media_cleanup(&canonical, user) {
+                    eprintln!("[storage] {} {journal_error}", worker_context());
+                }
+            }
+        }
+        (Ok(_), None) => {}
+        (Err(_), _) => {
+            if let Err(journal_error) = record_pending_media_cleanup(&canonical, user) {
+                eprintln!("[storage] {} {journal_error}", worker_context());
+            }
+        }
+    }
+    remove_android_file(adb, path)
+}
+
+fn record_pending_media_cleanup(canonical: &str, user: u32) -> Result<(), String> {
+    let root = crate::commands::projects::root().map_err(|error| error.to_string())?;
+    storage_hygiene::record_pending_media_cleanup(&root, user, canonical)
+        .map_err(|error| format!("pending MediaStore cleanup journal write failed: {error}"))
+}
+
+/// Retries pending MediaStore row deletions for this worker's profile. A
+/// failed query is never treated as a missing row: only a successful query
+/// without a match retires the pending entry.
+fn retry_pending_media_cleanups(adb: &Path) -> Result<(), String> {
+    let root = crate::commands::projects::root().map_err(|error| error.to_string())?;
+    let user = worker::user();
+    let pending = storage_hygiene::load_pending_media_cleanup(&root)
+        .map_err(|error| format!("pending MediaStore cleanup journal unreadable: {error}"))?;
+    for entry in pending {
+        if entry.android_user != user {
+            continue;
+        }
         let query = format!(
             "content query --user {user} --uri content://media/external/images/media --projection _id:_data"
         );
@@ -251,31 +322,43 @@ fn remove_android_file_media_aware(adb: &Path, path: &str) -> Result<(), String>
         } else {
             worker::root(adb, &query)
         };
-        if let Ok(output) = query_result
-            && let Some(id) = storage_hygiene::extract_media_id_for_path(&output, &canonical)
-        {
-            let delete = format!(
-                "content delete --user {user} --uri content://media/external/images/media/{id}"
-            );
-            let delete_result = if user == 0 {
-                worker::command(adb, &["shell", &delete])
-            } else {
-                worker::root(adb, &delete)
-            };
-            if let Err(error) = delete_result {
+        let query_output = query_result.as_deref().ok();
+        match storage_hygiene::classify_media_retry(query_output, &entry.canonical_path) {
+            storage_hygiene::MediaRetryOutcome::DeleteRow(id) => {
+                let delete = format!(
+                    "content delete --user {user} --uri content://media/external/images/media/{id}"
+                );
+                let delete_result = if user == 0 {
+                    worker::command(adb, &["shell", &delete])
+                } else {
+                    worker::root(adb, &delete)
+                };
+                match delete_result {
+                    Ok(_) => storage_hygiene::remove_pending_media_cleanup(
+                        &root,
+                        user,
+                        &entry.canonical_path,
+                    )?,
+                    Err(error) => eprintln!(
+                        "[storage] {} MediaStore retry delete failed for {}: {error}",
+                        worker_context(),
+                        entry.canonical_path
+                    ),
+                }
+            }
+            storage_hygiene::MediaRetryOutcome::RowAbsent => {
+                storage_hygiene::remove_pending_media_cleanup(&root, user, &entry.canonical_path)?
+            }
+            storage_hygiene::MediaRetryOutcome::QueryFailed => {
                 eprintln!(
-                    "[storage] {} MediaStore delete failed for {canonical}: {error}",
-                    worker_context()
+                    "[storage] {} MediaStore retry query failed for {}",
+                    worker_context(),
+                    entry.canonical_path
                 );
             }
         }
-    } else {
-        eprintln!(
-            "[storage] {} not MediaStore-deletable, filesystem removal only: {path}",
-            worker_context()
-        );
     }
-    remove_android_file(adb, path)
+    Ok(())
 }
 
 /// Removes orphaned Apricot input files (current and legacy names) that a
@@ -312,26 +395,51 @@ fn sweep_orphan_inputs(adb: &Path) -> Result<usize, String> {
     Ok(removed)
 }
 
-/// Prunes export journal entries whose Android file no longer exists (the
-/// host already stored the export before a crash prevented confirmation).
-/// Entries whose Android file still exists are preserved as recoverable.
+/// Reconciles the export recovery journal for this worker's profile. Only
+/// entries whose host persistence was VERIFIED may finish the Android-side
+/// deletion; everything else is preserved as recoverable. Android file
+/// absence alone never implies host persistence. Journal read failures are
+/// reported, never silently dropped.
 fn reconcile_export_journal(adb: &Path) -> Result<(), String> {
     let root = crate::commands::projects::root()?;
     let worker_id = worker::index();
-    for (path, entry) in storage_hygiene::load_export_journal(&root) {
-        if entry.worker != worker_id {
+    let user = worker::user();
+    let (entries, failures) = storage_hygiene::load_export_journal(&root);
+    for (path, error) in failures {
+        eprintln!(
+            "[storage] export journal entry unreadable, preserved: {}: {error}",
+            path.display()
+        );
+    }
+    for (_, entry) in entries {
+        if entry.worker != worker_id || entry.android_user != user {
             continue;
         }
-        if !android_file_exists(adb, &entry.remote_path)? {
-            std::fs::remove_file(&path).map_err(|error| error.to_string())?;
-        } else {
-            eprintln!(
-                "[storage] {} recoverable export preserved: {}",
-                worker_context(),
-                entry.remote_path
-            );
+        let exists = android_file_exists(adb, &entry.remote_path)?;
+        match storage_hygiene::plan_journal_reconciliation(&entry, exists) {
+            storage_hygiene::JournalReconciliation::DeleteAndroidExport => {
+                remove_android_file_media_aware(adb, &entry.remote_path)?;
+                storage_hygiene::remove_export_journal_entry(&root, worker_id, user, &entry.remote_path)?;
+                eprintln!(
+                    "[storage] {} recovered export cleanup after verified host storage: {}",
+                    worker_context(),
+                    entry.remote_path
+                );
+            }
+            storage_hygiene::JournalReconciliation::RetireEntry => {
+                storage_hygiene::remove_export_journal_entry(&root, worker_id, user, &entry.remote_path)?;
+            }
+            storage_hygiene::JournalReconciliation::Preserve => {
+                eprintln!(
+                    "[storage] {} recoverable export preserved (host persistence {}): {}",
+                    worker_context(),
+                    if entry.host_verified { "verified" } else { "unverified" },
+                    entry.remote_path
+                );
+            }
         }
     }
+    retry_pending_media_cleanups(adb)?;
     Ok(())
 }
 
@@ -737,6 +845,7 @@ pub async fn prepare_meitu_project_batch(
 pub async fn confirm_meitu_project_export(
     project_worker: Option<usize>,
     host_stored: Option<bool>,
+    host_path: Option<String>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _scope = worker::enter_project(project_worker)?;
@@ -759,11 +868,60 @@ pub async fn confirm_meitu_project_export(
             }
             let export_path = batch.export.clone();
 
-            // The frontend may report that the host export has already been
-            // safely stored (benchmark cache or project save). Remember this
-            // so a retry after ADB loss can treat an absent Android file as
-            // successful cleanup.
-            if host_stored.unwrap_or(false) {
+            // The frontend reports the host destination for the stored
+            // export. When a host path is supplied, host persistence is
+            // verified here (existence + exact journaled size) and recorded
+            // in the recovery journal, so a later restart can finish the
+            // Android-side cleanup. Without a host path, the legacy
+            // host_stored flag keeps its existing semantics.
+            if let Some(remote) = export_path.as_deref()
+                && let Ok(root) = crate::commands::projects::root()
+            {
+                let host_verified = match host_path.as_deref() {
+                    Some(host) => {
+                        let (entries, failures) = storage_hygiene::load_export_journal(&root);
+                        for (path, error) in &failures {
+                            eprintln!(
+                                "[storage] export journal entry unreadable, preserved: {}: {error}",
+                                path.display()
+                            );
+                        }
+                        let expected_size = entries
+                            .iter()
+                            .find(|(_, entry)| {
+                                entry.worker == worker::index()
+                                    && entry.android_user == worker::user()
+                                    && entry.remote_path == remote
+                            })
+                            .and_then(|(_, entry)| entry.expected_size);
+                        let verified = storage_hygiene::verify_host_copy(host, expected_size);
+                        if !verified {
+                            eprintln!(
+                                "[storage] {} host copy verification failed for {remote} at {host}",
+                                worker_context()
+                            );
+                        }
+                        verified
+                    }
+                    None => host_stored.unwrap_or(false),
+                };
+                if host_verified {
+                    batch.mark_host_stored();
+                }
+                if let Err(error) = storage_hygiene::mark_export_journal_host_verified(
+                    &root,
+                    worker::index(),
+                    worker::user(),
+                    remote,
+                    host_path.as_deref(),
+                    host_verified,
+                ) {
+                    eprintln!(
+                        "[storage] {} export journal host verification update failed: {error}",
+                        worker_context()
+                    );
+                }
+            } else if host_stored.unwrap_or(false) {
                 batch.mark_host_stored();
             }
 
@@ -778,8 +936,12 @@ pub async fn confirm_meitu_project_export(
             // entry can be retired.
             if let Some(remote) = export_path
                 && let Ok(root) = crate::commands::projects::root()
-                && let Err(error) =
-                    storage_hygiene::remove_export_journal_entry(&root, worker::index(), &remote)
+                && let Err(error) = storage_hygiene::remove_export_journal_entry(
+                    &root,
+                    worker::index(),
+                    worker::user(),
+                    &remote,
+                )
             {
                 eprintln!(
                     "[storage] {} export journal cleanup failed: {error}",
@@ -2756,6 +2918,9 @@ fn save_project_scenario_photo(
                             android_user: worker::user(),
                             remote_path: remote.to_owned(),
                             token: token.clone(),
+                            expected_size: Some(size),
+                            host_path: None,
+                            host_verified: false,
                         },
                     )
                     .map_err(|error| format!("Export journal write failed: {error}"))?;
@@ -3905,7 +4070,7 @@ pub async fn open_photo_in_meitu(
                 let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
                 batch.phase = ProjectEditorPhase::EditorActive;
                 while batch.inputs.len() > 1 {
-                    remove_android_file(&adb, &batch.inputs[0])?;
+                    remove_android_file_media_aware(&adb, &batch.inputs[0])?;
                     batch.inputs.remove(0);
                 }
             }

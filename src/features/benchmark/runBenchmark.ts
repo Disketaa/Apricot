@@ -396,8 +396,9 @@ export async function runBenchmark(
         activeStageStarted = performance.now();
         setWorkerState(worker, { stage: "confirming" });
         // hostStored=true lets confirmation treat an absent Android file as
-        // successful cleanup after ADB reconnection.
-        await confirmMeituProjectExport(worker, true);
+        // successful cleanup after ADB reconnection; hostPath lets the
+        // backend verify the stored copy against the recovery journal.
+        await confirmMeituProjectExport(worker, true, stored);
         record(worker, "export confirmation", performance.now() - activeStageStarted);
         setWorkerState(worker, { stage: "completed", finishedAt: Date.now(), error: null });
         return true;
