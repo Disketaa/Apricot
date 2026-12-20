@@ -47,6 +47,7 @@ import {
   loadMacros,
   type Macro,
   type NamedMacro,
+  nextWait,
   saveMacros,
 } from "./macroModel";
 import {
@@ -58,7 +59,7 @@ import {
 } from "./macroTimeline";
 import { MacroTimeline } from "./MacroTimelineView";
 import { useMeituLiveCapture } from "./useMeituLiveCapture";
-import { Area, seconds, WaitEditor, WaitKnob, waitLabel, WaitTransition } from "./WaitEditor";
+import { Area, seconds, WaitKnob, waitLabel, WaitTransition } from "./WaitEditor";
 
 // Fixed Meitu editor geometry required before a click can be recorded.
 const MEITU_EDITOR_WIDTH = 374;
@@ -141,7 +142,6 @@ export const MeituMacroPanel: React.FC = () => {
     setAppearanceDraft(null);
   };
   const macro = selected ?? emptyMacro();
-  const [waitId, setWaitId] = useState<string | null>(null);
   const [choosing, choose] = useState<string | null>(null);
   const [phase, setPhase] = useState<ReplayStepProgress | null>(null);
 
@@ -181,7 +181,7 @@ export const MeituMacroPanel: React.FC = () => {
   const startRenameStep = (stepId: string, currentName: string) => {
     choose(null);
     skipStepRenameBlur.current = false;
-    setWaitId(null);
+
     setEditingStepId(stepId);
     setEditingName(currentName);
   };
@@ -214,6 +214,7 @@ export const MeituMacroPanel: React.FC = () => {
     cancelRenameScenario();
   };
   const openScenario = (id: string) => {
+    choose(null);
     setSelectedId(id);
     setView("detail");
     cancelRenameScenario();
@@ -298,7 +299,8 @@ export const MeituMacroPanel: React.FC = () => {
         " · " +
         seconds(phase.frameWaitMs ?? 0)
       : undefined;
-  const target = macro.steps.find((s) => s.id === choosing);
+  const target =
+    !replaying && !openingMode ? macro.steps.find((s) => s.id === choosing) : undefined;
   const previous = macro.steps[macro.steps.findIndex((s) => s.id === choosing) - 1];
   const beforeFrame = previous
     ? timelineFrames.find((f) => f.actionId === previous.id)
@@ -308,16 +310,18 @@ export const MeituMacroPanel: React.FC = () => {
     <Area
       ratio={macro.width / macro.height}
       key={target.id}
+      mode={target.wait?.mode}
       initial={target.wait?.region}
       post={!started && !beforeFrame}
       finish={(region) => {
         if (region) changeWait(target.id, { ...(target.wait ?? defaultWait()), region });
-        choose(null);
+        else choose(null);
       }}
     />
   ) : phase && activeWait ? (
     <Area
       ratio={macro.width / macro.height}
+      mode={activeWait.mode}
       initial={activeWait.region}
       progress={(phase.stableMs ?? 0) / activeWait.stabilityMs}
     />
@@ -365,6 +369,7 @@ export const MeituMacroPanel: React.FC = () => {
     console.log("[Apricot][scenario] открытие Meitu", { busy, started });
     if (busy || recordingRef.current || !selectedId) return false;
     const scenarioId = selectedId;
+    choose(null);
     setOpeningMode(replay ? "preview" : "recording");
     if (!replay) setReplayCompletedIds(null);
     recordingRef.current = true;
@@ -866,7 +871,7 @@ export const MeituMacroPanel: React.FC = () => {
                 <section className="meitu-scenario-panel flex min-h-0 min-w-0 flex-col gap-3 overflow-hidden rounded-xl border p-3">
                   <div className="macro-scroll min-h-0 flex-1 overflow-y-auto pr-3">
                     <div className="flex w-full flex-col gap-3">
-                      {(!!macro.initialDelayMs || waitId === macro.steps[0]?.id) && (
+                      {!!macro.initialDelayMs && (
                         <StudioSlider
                           disabled={busy || replaying}
                           label="Перед первым действием"
@@ -877,7 +882,7 @@ export const MeituMacroPanel: React.FC = () => {
                           onChange={(initialDelayMs) => setMacro((m) => ({ ...m, initialDelayMs }))}
                         />
                       )}
-                      {macro.steps.map((step, index) => (
+                      {macro.steps.map((step) => (
                         <div
                           key={step.id}
                           ref={replayStepId === step.id ? activeReplayRow : undefined}
@@ -903,6 +908,11 @@ export const MeituMacroPanel: React.FC = () => {
                             )
                               return;
                             setFocusedStepId(step.id);
+                            choose(
+                              step.wait?.mode === "change" || step.wait?.mode === "result"
+                                ? step.id
+                                : null
+                            );
                           }}
                         >
                           <div className="flex flex-col items-center tabular-nums">
@@ -965,20 +975,42 @@ export const MeituMacroPanel: React.FC = () => {
                                 selected={false}
                                 disabled={busy}
                                 flush
-                                onSelect={() => setFocusedStepId(step.id)}
+                                onSelect={() => {
+                                  setFocusedStepId(step.id);
+                                  choose(
+                                    step.wait?.mode === "change" || step.wait?.mode === "result"
+                                      ? step.id
+                                      : null
+                                  );
+                                }}
                                 trailing={
                                   <>
-                                    <div className="shrink-0">
+                                    <div key={step.wait?.mode} className="wait-enter shrink-0">
                                       <StudioButton
                                         label={waitLabel(step.wait)}
-                                        description="Ожидание после действия"
+                                        description="Переключить ожидание после действия"
                                         variant="secondary"
-                                        active={waitId === step.id}
-                                        pressed={waitId === step.id}
+                                        accent={
+                                          step.wait?.mode === "change"
+                                            ? "sky"
+                                            : step.wait?.mode === "result"
+                                              ? "mint"
+                                              : undefined
+                                        }
+                                        active={choosing === step.id}
                                         disabled={busy || replaying}
                                         onClick={() => {
-                                          choose(null);
-                                          setWaitId(waitId === step.id ? null : step.id);
+                                          const wait = nextWait(
+                                            step.wait ?? defaultWait(),
+                                            macro.width / macro.height
+                                          );
+                                          changeWait(step.id, wait);
+                                          setFocusedStepId(step.id);
+                                          choose(
+                                            wait.mode === "change" || wait.mode === "result"
+                                              ? step.id
+                                              : null
+                                          );
                                         }}
                                       />
                                     </div>
@@ -1029,29 +1061,6 @@ export const MeituMacroPanel: React.FC = () => {
                                 )}`
                               )}
                             </p>
-                            <WaitTransition>
-                              {waitId === step.id && !busy && !replaying && (
-                                <WaitEditor
-                                  wait={step.wait ?? defaultWait()}
-                                  available={
-                                    started ||
-                                    (!index && !!initialFrame) ||
-                                    timelineFrames.some(
-                                      (f) =>
-                                        f.actionId === step.id ||
-                                        (index
-                                          ? f.actionId === macro.steps[index - 1].id
-                                          : f.kind === "initial")
-                                    )
-                                  }
-                                  change={(w) => {
-                                    choose(null);
-                                    changeWait(step.id, w);
-                                  }}
-                                  select={() => choose(step.id)}
-                                />
-                              )}
-                            </WaitTransition>
                           </div>
                           {replayStepId === step.id &&
                             (step.wait?.mode === "fixed" || step.type === "swipe") && (
@@ -1172,7 +1181,7 @@ export const MeituMacroPanel: React.FC = () => {
                           onPoint={click}
                           beginGesture={beginGesture}
                         />
-                        <WaitTransition overlay>{overlay}</WaitTransition>
+                        <WaitTransition>{overlay}</WaitTransition>
                         {openingMode && startupProgress && (
                           <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
                             <div className="flex w-3/5 min-w-40 flex-col gap-2 rounded-[12px] border border-white/[0.10] bg-[#1C1C1E]/85 p-3 backdrop-blur-xl">
@@ -1208,7 +1217,7 @@ export const MeituMacroPanel: React.FC = () => {
                         }))}
                         highlightedId={hoveredStepId ?? timelineStepId}
                       >
-                        <WaitTransition overlay>{overlay}</WaitTransition>
+                        <WaitTransition>{overlay}</WaitTransition>
                       </MacroHistoryPreview>
                     ) : (
                       <div className="meitu-preview-box relative flex items-center justify-center rounded-lg bg-black/30 text-center text-xs text-white/40">

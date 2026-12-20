@@ -1,4 +1,9 @@
-import { limitWait, migrateWait, enabledSteps } from "../src/features/meitu/macroModel.ts";
+import {
+  nextWait,
+  limitWait,
+  migrateWait,
+  enabledSteps,
+} from "../src/features/meitu/macroModel.ts";
 import assert from "node:assert/strict";
 
 import { projectMacroTimeline } from "../src/features/meitu/macroTimelineProjection.ts";
@@ -75,3 +80,16 @@ assert.equal(
     .timeoutMs,
   4000
 );
+
+for (const ms of [0, 2000]) {
+  const original = { ...migrated.steps[0].wait, mode: ms ? "fixed" : "immediate", fixedMs: ms };
+  const change = nextWait(original, 0.5);
+  assert.equal(change.mode, "change");
+  assert.equal(change.region.width * 0.5, change.region.height);
+  const result = nextWait(change, 0.5);
+  assert.equal(result.mode, "result");
+  assert.deepEqual(result.region, change.region);
+  const restored = nextWait(result, 0.5);
+  assert.equal(restored.mode, original.mode);
+  assert.equal(restored.fixedMs, ms);
+}

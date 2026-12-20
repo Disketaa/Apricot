@@ -2,13 +2,8 @@ import "./wait.css";
 
 import type { ActionWait, WaitRegion } from "@shared/lib/tauri";
 import { DESIGN_TOKENS } from "@shared/tokens/designTokens";
-import {
-  StudioButton,
-  StudioKnob,
-  StudioSection,
-  StudioSegmentedControl,
-  StudioSlider,
-} from "@shared/ui";
+import { STUDIO_ACCENTS } from "@shared/tokens/studioAccent";
+import { StudioKnob } from "@shared/ui";
 import { useEffect, useRef, useState } from "react";
 
 import { minTimeout } from "./macroModel";
@@ -42,93 +37,32 @@ export function WaitKnob({ wait, change }: { wait: ActionWait; change: (w: Actio
     />
   );
 }
-export function WaitEditor({
-  wait,
-  change,
-  select,
-  available,
-}: {
-  wait: ActionWait;
-  change: (w: ActionWait) => void;
-  select: () => void;
-  available: boolean;
-}) {
-  return (
-    <StudioSection title="Ожидание после действия">
-      <div className="overflow-x-auto">
-        <StudioSegmentedControl
-          options={modes}
-          value={wait.mode}
-          onChange={(mode) =>
-            change({
-              ...wait,
-              mode,
-              fixedMs: mode === "fixed" && !wait.fixedMs ? 1000 : wait.fixedMs,
-            })
-          }
-        />
-      </div>
-      <div key={wait.mode} className="wait-enter grid gap-2 text-xs">
-        {(wait.mode === "change" || wait.mode === "result") && (
-          <>
-            <p>
-              {wait.mode === "change"
-                ? "Продолжить, когда выбранная область изменится."
-                : "Продолжить, когда выбранная область изменится и перестанет обновляться."}
-            </p>
-            <StudioButton label="Выбрать область" disabled={!available} onClick={select} />
-            {!available ? (
-              <p>Для выбора нужен снимок действия или живое превью.</p>
-            ) : (
-              !wait.region && <p>Перед запуском выберите область.</p>
-            )}
-            {wait.mode === "result" && (
-              <StudioSlider
-                label="Без изменений"
-                min={300}
-                max={3000}
-                step={100}
-                defaultValue={1500}
-                unit=" мс"
-                value={wait.stabilityMs}
-                onChange={(stabilityMs) => change({ ...wait, stabilityMs })}
-              />
-            )}
-            <p className="tabular-nums">
-              Регулятор слева задаёт предел ожидания · {seconds(wait.timeoutMs)}
-            </p>
-          </>
-        )}
-      </div>
-    </StudioSection>
-  );
-}
 const clamp = (n: number, max = 1) => Math.min(max, Math.max(0, n));
 export function Area({
   ratio,
+  mode,
   initial,
   finish,
   post,
   progress,
 }: {
   ratio: number;
+  mode?: ActionWait["mode"];
   initial?: WaitRegion;
   finish?: (r?: WaitRegion) => void;
   post?: boolean;
   progress?: number;
 }) {
-  const [box, set] = useState<WaitRegion | undefined>(() => {
-    if (initial || !finish) return initial;
-    const width = 0.5 * Math.min(1, 1 / ratio);
-    const height = width * ratio;
-    return { x: (1 - width) / 2, y: (1 - height) / 2, width, height };
-  });
+  const [box, set] = useState(initial);
+  const original = useRef(initial);
+  const outside = useRef(false);
   const drag = useRef<((x: number, y: number) => void) | null>(null);
   useEffect(() => {
     if (!finish) return;
     const key = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         e.stopPropagation();
+        if (original.current) finish(original.current);
         finish();
       }
     };
@@ -152,13 +86,14 @@ export function Area({
         style={{
           width: "min(100cqw," + 100 * ratio + "cqh)",
           aspectRatio: ratio,
-          color: colors.accent,
+          color: mode === "result" ? STUDIO_ACCENTS.mint : STUDIO_ACCENTS.sky,
         }}
         className="relative touch-none overflow-hidden cursor-crosshair"
         onPointerDown={(e) => {
           const [a, b] = point(e);
           e.currentTarget.setPointerCapture(e.pointerId);
           const handle = (e.target as HTMLElement).dataset.handle;
+          outside.current = !handle;
           if (handle === "move" && box) {
             drag.current = (x, y) =>
               set({
@@ -166,6 +101,18 @@ export function Area({
                 x: clamp(box.x + x - a, 1 - box.width),
                 y: clamp(box.y + y - b, 1 - box.height),
               });
+            return;
+          }
+          if (box && handle && handle.length === 1) {
+            drag.current = (x, y) => {
+              if (handle === "n" || handle === "s") {
+                const edge = handle === "n" ? box.y + box.height : box.y;
+                set({ ...box, y: Math.min(edge, y), height: Math.abs(edge - y) });
+              } else {
+                const edge = handle === "w" ? box.x + box.width : box.x;
+                set({ ...box, x: Math.min(edge, x), width: Math.abs(edge - x) });
+              }
+            };
             return;
           }
           const left = handle && box ? box.x + (handle.includes("w") ? box.width : 0) : a;
@@ -179,6 +126,18 @@ export function Area({
             });
         }}
         onPointerMove={(e) => drag.current?.(...point(e))}
+        onPointerUp={() => {
+          if (!drag.current) return;
+          if (outside.current && box === initial) {
+            finish?.();
+            drag.current = null;
+            return;
+          }
+          if (box && box.width >= 0.01 && box.height >= 0.01) finish?.(box);
+          else set(initial);
+          drag.current = null;
+        }}
+        onPointerCancel={() => set(initial)}
         onLostPointerCapture={() => {
           drag.current = null;
         }}
@@ -186,28 +145,38 @@ export function Area({
         {box && (
           <div
             data-handle="move"
-            className={
-              "wait-enter absolute cursor-move border-2 " +
-              (!finish && !progress ? "wait-observing" : "")
-            }
+            className="wait-region absolute cursor-move"
             style={{
               left: box.x * 100 + "%",
               top: box.y * 100 + "%",
               width: box.width * 100 + "%",
               height: box.height * 100 + "%",
-              boxShadow: finish ? "0 0 0 100vmax " + colors.canvas + "99" : undefined,
+              boxShadow: finish ? "0 0 0 100vmax " + colors.canvas + "55" : undefined,
             }}
           >
+            <svg
+              className="absolute inset-0 pointer-events-none size-full overflow-visible"
+              aria-hidden="true"
+            >
+              <rect
+                width="100%"
+                height="100%"
+                fill="none"
+                stroke="currentColor"
+                strokeWidth="2"
+                strokeDasharray="8 4"
+              />
+            </svg>
             {finish ? (
-              ["nw", "ne", "sw", "se"].map((h) => (
+              ["nw", "n", "ne", "e", "se", "s", "sw", "w"].map((h) => (
                 <span
                   key={h}
                   data-handle={h}
                   className="absolute size-3 rounded-full bg-current"
                   style={{
                     cursor: h + "-resize",
-                    left: h.includes("w") ? 0 : "100%",
-                    top: h.includes("n") ? 0 : "100%",
+                    left: h.includes("w") ? 0 : h.includes("e") ? "100%" : "50%",
+                    top: h.includes("n") ? 0 : h.includes("s") ? "100%" : "50%",
                     transform: "translate(-50%,-50%)",
                   }}
                 />
@@ -221,36 +190,19 @@ export function Area({
           </div>
         )}
       </div>
-      {finish && (
-        <>
-          <span
-            className="pointer-events-none absolute top-2 rounded p-2 text-xs"
-            style={{ background: colors.panel }}
-          >
-            Выделите область, изменения которой нужно отслеживать
-            {post && " · Снимок после действия"}
-          </span>
-          <div className="absolute bottom-2 flex gap-2">
-            <StudioButton label="Отмена" onClick={() => finish()} />
-            <StudioButton
-              label="Применить"
-              disabled={!box || box.width * 1000 < 1 || box.height * 1000 < 1}
-              onClick={() => finish(box)}
-            />
-          </div>
-        </>
+      {finish && post && (
+        <span
+          className="absolute top-2 pointer-events-none rounded p-1 text-xs"
+          style={{ background: colors.panel }}
+        >
+          Снимок после действия
+        </span>
       )}
     </div>
   );
 }
 
-export function WaitTransition({
-  children,
-  overlay = false,
-}: {
-  children: React.ReactNode;
-  overlay?: boolean;
-}) {
+export function WaitTransition({ children }: { children: React.ReactNode }) {
   const [leaving, setLeaving] = useState<React.ReactNode>(null);
   useEffect(() => {
     if (children) setLeaving(children);
@@ -259,7 +211,7 @@ export function WaitTransition({
   if (!children && !leaving) return null;
   return (
     <div
-      className={overlay ? "wait-overlay absolute inset-0 z-30 pointer-events-none" : "wait-fold"}
+      className="wait-overlay absolute inset-0 z-30 pointer-events-none"
       data-open={!!children}
       inert={!children}
       onTransitionEnd={(e) => {
@@ -267,7 +219,7 @@ export function WaitTransition({
           setLeaving(null);
       }}
     >
-      <div className={overlay ? "contents" : "min-h-0 overflow-hidden"}>{children || leaving}</div>
+      {children || leaving}
     </div>
   );
 }

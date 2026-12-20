@@ -10,42 +10,49 @@
   }
 }
 
+.wait-region::before {
+  content: "";
+  position: absolute;
+  inset: 0;
+  background: currentColor;
+  opacity: 0.13;
+  pointer-events: none;
+}
 @media (prefers-reduced-motion: no-preference) {
-  .wait-observing {
-    animation: wait-breathe 1.8s ease-in-out infinite alternate;
+  .wait-region {
+    transition:
+      color 200ms ease,
+      box-shadow 180ms ease;
+  }
+  .wait-region::before {
+    animation: wait-breathe 2s ease-in-out infinite alternate;
+  }
+  .wait-region rect {
+    animation: wait-dashes 1s linear infinite;
   }
   @keyframes wait-breathe {
     from {
-      opacity: 0.55;
+      opacity: 0.07;
     }
     to {
-      opacity: 1;
+      opacity: 0.21;
     }
   }
-}
-
-.wait-fold {
-  display: grid;
-  grid-template-rows: 1fr;
-}
-@media (prefers-reduced-motion: no-preference) {
-  .wait-fold,
+  @keyframes wait-dashes {
+    to {
+      stroke-dashoffset: -12;
+    }
+  }
   .wait-overlay {
-    transition:
-      opacity 160ms ease,
-      grid-template-rows 180ms ease;
+    transition: opacity 160ms ease;
     opacity: 1;
   }
-  .wait-fold[data-open="false"],
   .wait-overlay[data-open="false"] {
     opacity: 0;
-    grid-template-rows: 0fr;
   }
   @starting-style {
-    .wait-fold[data-open="true"],
     .wait-overlay[data-open="true"] {
       opacity: 0;
-      grid-template-rows: 0fr;
     }
   }
 }

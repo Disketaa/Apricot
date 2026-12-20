@@ -199,3 +199,14 @@ export const enabledSteps = (macro: Macro): MeituMacroStep[] => {
       ...(step.type === "swipe" ? { x2: step.x2, y2: step.y2, durationMs: step.durationMs } : {}),
     }));
 };
+
+export function nextWait(wait: ActionWait, ratio: number): ActionWait {
+  if (wait.mode === "result") return { ...wait, mode: wait.fixedMs ? "fixed" : "immediate" };
+  const width = 0.5 * Math.min(1, 1 / ratio);
+  const height = width * ratio;
+  return limitWait({
+    ...wait,
+    mode: wait.mode === "change" ? "result" : "change",
+    region: wait.region ?? { x: (1 - width) / 2, y: (1 - height) / 2, width, height },
+  });
+}
