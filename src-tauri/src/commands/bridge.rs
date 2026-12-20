@@ -97,8 +97,10 @@ fn android_runtime_lost(error: &str) -> bool {
         "device offline",
         "device '127.0.0.1:58526' not found",
         "no devices/emulators found",
-        "broken pipe",
-        "deadobjectexception",
+        "service activity: broken pipe",
+        "service window: broken pipe",
+        "service activity: deadobjectexception",
+        "service window: deadobjectexception",
         "service activity: not found",
         "service window: not found",
     ]
@@ -289,10 +291,16 @@ fn run_batch_storage_cleanup(adb: &Path) -> Result<DeferredCleanupReport, String
                 path.display()
             );
         }
+        // An unknown output might have overwritten a previously verified
+        // path. Keep those journal entries until the ambiguity is resolved.
+        let unknown_output = batch.export_pending && batch.export.is_none();
         let exports: Vec<String> = entries
             .into_iter()
             .filter(|(_, entry)| {
-                entry.worker == worker::index() && entry.android_user == user && entry.host_verified
+                !unknown_output
+                    && entry.worker == worker::index()
+                    && entry.android_user == user
+                    && entry.host_verified
             })
             .map(|(_, entry)| entry.remote_path)
             .collect();
@@ -381,6 +389,15 @@ fn run_batch_storage_cleanup(adb: &Path) -> Result<DeferredCleanupReport, String
     if !deleted_paths.is_empty() {
         let mut batch = project_batch().lock().map_err(|error| error.to_string())?;
         batch.inputs.retain(|path| !deleted_paths.contains(path));
+        if let Some((user, before)) = &mut batch.save_attempt
+            && *user == worker::user()
+        {
+            before.retain(|row| {
+                !deleted_paths
+                    .iter()
+                    .any(|path| row.splitn(3, '|').nth(2) == Some(path.as_str()))
+            });
+        }
         batch
             .deferred_inputs
             .retain(|path| !deleted_paths.contains(path));
@@ -642,6 +659,9 @@ struct ProjectBatch {
     /// only Apricot-owned paths are ever deleted.
     deferred_inputs: Vec<String>,
     export: Option<String>,
+    // User and complete pre-Save snapshot. Only an unchanged attempt can
+    // be released. Any observed output or uncertainty latches export_pending.
+    save_attempt: Option<(u32, Vec<String>)>,
     export_pending: bool,
     /// True once the exported photo has been safely stored on the host
     /// (benchmark cache or project save). The Android-side file may still
@@ -655,7 +675,28 @@ struct ProjectBatch {
 
 impl ProjectBatch {
     fn export_blocked(&self) -> bool {
-        self.export_pending || self.export.is_some()
+        self.save_attempt.is_some() || self.export_pending || self.export.is_some()
+    }
+
+    fn check_stopped_save(
+        &mut self,
+        user: u32,
+        current: Result<Vec<String>, String>,
+        preparing: bool,
+    ) -> Result<(), String> {
+        let Some((owner, before)) = self.save_attempt.take() else {
+            return Err("Meitu: no clean Save attempt to reconcile".into());
+        };
+        self.export_pending = true;
+        if user != owner || current? != before {
+            return Err("Meitu: uncertain export after Save, preserved for recovery".into());
+        }
+        self.export_pending = false;
+        if !preparing {
+            // Recheck at next preparation for files published after teardown.
+            self.save_attempt = Some((owner, before));
+        }
+        Ok(())
     }
 
     fn ensure_open_allowed(&self) -> Result<(), String> {
@@ -683,6 +724,7 @@ impl ProjectBatch {
     }
 
     fn confirm_export(&mut self) {
+        self.save_attempt = None;
         self.export = None;
         self.export_pending = false;
         self.host_stored = false;
@@ -726,6 +768,7 @@ const fn empty_batch() -> std::sync::Mutex<ProjectBatch> {
         inputs: Vec::new(),
         deferred_inputs: Vec::new(),
         export: None,
+        save_attempt: None,
         export_pending: false,
         host_stored: false,
         phase: ProjectEditorPhase::Home,
@@ -823,6 +866,17 @@ fn batch_storage(adb: &Path) -> String {
     format!("Временные папки Android (КиБ): {samples}")
 }
 
+fn reconcile_stopped_save(adb: &Path, preparing: bool) -> Result<(), String> {
+    let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
+    if batch.save_attempt.is_some() {
+        if keep_meitu_open() {
+            return Err("Meitu: cannot reconcile Save while editor is running".into());
+        }
+        batch.check_stopped_save(worker::user(), recent_meitu_exports(adb), preparing)?;
+    }
+    Ok(())
+}
+
 fn prepare_project_session(adb: &Path) -> Result<String, String> {
     {
         let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
@@ -863,7 +917,7 @@ fn prepare_project_session(adb: &Path) -> Result<String, String> {
             }
             Ok(())
         })?;
-        if batch.export_blocked() {
+        if batch.export_pending || batch.export.is_some() {
             return Err("Meitu: an unconfirmed export remains for recovery".into());
         }
     }
@@ -872,6 +926,7 @@ fn prepare_project_session(adb: &Path) -> Result<String, String> {
     eprintln!("[audit] batch.storage_ms={}", phase.elapsed().as_millis());
     let phase = Instant::now();
     force_stop_meitu()?;
+    reconcile_stopped_save(adb, true)?;
     // Crash recovery: finish pending MediaStore row deletions and sweep
     // inputs orphaned by a previous run. Verified exports, tracked inputs and
     // deferred deletions are completed by the same coordinated teardown the
@@ -954,11 +1009,33 @@ pub async fn start_meitu_project_batch(project_worker: Option<usize>) -> Result<
     .map_err(|e| e.to_string())?
 }
 
+fn prepare_worker_phase(
+    workers: &mut Vec<usize>,
+    messages: &mut Vec<String>,
+    allow_partial: bool,
+    mut prepare: impl FnMut(usize) -> Result<String, String>,
+) -> Result<(), String> {
+    for id in std::mem::take(workers) {
+        match prepare(id) {
+            Ok(message) => {
+                workers.push(id);
+                messages.push(message);
+            }
+            Err(error) if allow_partial && !error.contains("Meitu Android runtime lost:") => {
+                messages.push(format!("worker_failed={id} {error}"));
+            }
+            Err(error) => return Err(error),
+        }
+    }
+    Ok(())
+}
+
 /// Prepares all project workers in phase order. No worker can enter the next
 /// phase while another worker is still performing system operations.
 #[tauri::command]
 pub async fn prepare_meitu_project_batch(
     project_workers: Vec<usize>,
+    allow_partial: Option<bool>,
 ) -> Result<Vec<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let mut workers = project_workers;
@@ -978,34 +1055,38 @@ pub async fn prepare_meitu_project_batch(
 
         // ADB readiness is shared by all project workers.
         ensure_adb_connected(&adb).map_err(|error| project_preparation_error("ADB", error))?;
-        for worker_id in &workers {
-            messages.push(project_worker_phase(*worker_id, "profile", || {
+        *PROJECT_RUNTIME_ERROR.lock().map_err(|e| e.to_string())? = None;
+        let partial = allow_partial.unwrap_or(false);
+        prepare_worker_phase(&mut workers, &mut messages, partial, |id| {
+            project_worker_phase(id, "profile", || {
                 worker::ensure_profile(&adb)?;
                 Ok(format!(
                     "worker_id={} user_id={} profile=ready",
                     worker::index(),
                     worker::user()
                 ))
-            })?);
-        }
+            })
+        })?;
 
-        for worker_id in &workers {
-            messages.push(project_worker_phase(*worker_id, "session cleanup", || {
+        prepare_worker_phase(&mut workers, &mut messages, partial, |id| {
+            project_worker_phase(id, "session cleanup", || {
                 let before = prepare_project_session(&adb)?;
                 Ok(format!(
                     "worker_id={} user_id={} {before}",
                     worker::index(),
                     worker::user()
                 ))
-            })?);
+            })
+        })?;
+        if workers.is_empty() {
+            return Ok(messages);
         }
 
         // These overrides apply to the package across all Android users.
         // Apply them once, with Meitu stopped and before encoders start.
         ensure_meitu_resizable(&adb).map_err(|error| project_preparation_error("compat", error))?;
-        *PROJECT_RUNTIME_ERROR.lock().map_err(|e| e.to_string())? = None;
-        for worker_id in &workers {
-            messages.push(project_worker_phase(*worker_id, "display", || {
+        prepare_worker_phase(&mut workers, &mut messages, partial, |id| {
+            project_worker_phase(id, "display", || {
                 let (display, created) = prepare_project_display(&adb)?;
                 check_project_runtime()?;
                 Ok(format!(
@@ -1013,8 +1094,8 @@ pub async fn prepare_meitu_project_batch(
                     worker::index(),
                     worker::user()
                 ))
-            })?);
-        }
+            })
+        })?;
         Ok(messages)
     })
     .await
@@ -1045,8 +1126,11 @@ pub async fn confirm_meitu_project_export(
 
             // Idempotent: if there is no export to confirm (already confirmed
             // or never started), return success rather than failing.
-            if batch.export.is_none() && !batch.export_pending {
+            if !batch.export_blocked() {
                 return Ok(());
+            }
+            if batch.save_attempt.is_some() {
+                return Err("Meitu: no verified export to confirm".into());
             }
             let export_path = batch.export.clone();
 
@@ -1230,9 +1314,10 @@ pub async fn finish_meitu_project_batch(project_worker: Option<usize>) -> Result
             return Ok(String::new());
         }
         let storage = batch_storage(&adb);
-        let stopped = force_stop_meitu();
-        stopped?;
+        force_stop_meitu()?;
+        let reconciliation = reconcile_stopped_save(&adb, false);
         worker::release_profile();
+        reconciliation?;
         // Android storage cleanup is NOT performed here: a worker that
         // finishes early must not delete anything while other workers are
         // still processing. The deletion duty stays recorded (tracked inputs,
@@ -3076,17 +3161,46 @@ fn start_project_export(
 fn recent_meitu_exports(adb: &Path) -> Result<Vec<String>, String> {
     let storage = worker::storage();
     let script = format!(
-        "find {storage}/DCIM {storage}/Pictures {storage}/MTXX -maxdepth 3 -type f \
+        "set --; test -r {storage} && test -x {storage} || exit 1; \
+         for dir in {storage}/DCIM {storage}/Pictures {storage}/MTXX; do \
+         if test -e \"$dir\"; then test -d \"$dir\" || exit 1; set -- \"$@\" \"$dir\"; fi; done; \
+         test \"$#\" -gt 0 || exit 1; \
+         find \"$@\" -maxdepth 3 -type f \
          \\( -iname '*.jpg' -o -iname '*.jpeg' -o -iname '*.png' -o -iname '*.webp' \\) \
-         ! -name '.*' ! -path '*/Apricot/*' -exec stat -c '%Y|%s|%n' {{}} + 2>/dev/null"
+         ! -name '.*' ! -path '*/Apricot/*' -exec stat -c '%Y|%s|%n' {{}} + 2>&1 \
+         && echo APRICOT_INVENTORY_COMPLETE"
     );
-    let script = format!("{script} || true");
     let output = if worker::index() == 0 {
         worker::command(adb, &["shell", &script])?
     } else {
         worker::root(adb, &script)?
     };
-    Ok(output.lines().map(str::to_owned).collect())
+    parse_export_inventory(&output, &storage)
+}
+
+fn parse_export_inventory(output: &str, storage: &str) -> Result<Vec<String>, String> {
+    let mut lines = output.lines();
+    if lines.next_back() != Some("APRICOT_INVENTORY_COMPLETE") {
+        return Err("Incomplete Meitu export inventory".into());
+    }
+    let mut paths = std::collections::HashSet::new();
+    let mut inventory = Vec::new();
+    for row in lines {
+        let mut fields = row.splitn(3, '|');
+        let time = fields.next().and_then(|s| s.parse::<i64>().ok());
+        let size = fields.next().and_then(|s| s.parse::<u64>().ok());
+        let path = fields.next().unwrap_or_default();
+        if time.is_none()
+            || size.is_none()
+            || !export_path_in_storage(path, storage)
+            || !paths.insert(path)
+        {
+            return Err("Invalid Meitu export inventory".into());
+        }
+        inventory.push(row.to_owned());
+    }
+    inventory.sort_unstable();
+    Ok(inventory)
 }
 
 fn export_path_in_storage(path: &str, storage: &str) -> bool {
@@ -3128,6 +3242,29 @@ fn new_export_candidate(
     }
 }
 
+fn project_export_candidate(
+    before: &[String],
+    current: Vec<String>,
+    storage: &str,
+    previous: Option<&str>,
+) -> Result<Option<String>, String> {
+    // Parsed inventories are sorted. A Save may only add one path, and
+    // that same path may grow while Meitu finishes writing it.
+    if before.iter().any(|row| current.binary_search(row).is_err()) {
+        return Err("Meitu: existing export inventory changed during Save".into());
+    }
+    let candidate = new_export_candidate(before, current, storage)?;
+    if let Some(old) = previous
+        && old.splitn(3, '|').nth(2)
+            != candidate
+                .as_deref()
+                .and_then(|row| row.splitn(3, '|').nth(2))
+    {
+        return Err("Meitu: export candidate changed during Save".into());
+    }
+    Ok(candidate)
+}
+
 fn save_project_scenario_photo(
     adb: &Path,
     logs: &mut Vec<String>,
@@ -3156,7 +3293,7 @@ fn save_project_scenario_photo(
         project_batch()
             .lock()
             .map_err(|e| e.to_string())?
-            .export_pending = true;
+            .save_attempt = Some((worker::user(), before.clone()));
     }
     let (save, mut confirmed) = start_project_export(adb, logs, project)?;
     if project {
@@ -3171,8 +3308,17 @@ fn save_project_scenario_photo(
         if project {
             check_project_runtime()?;
         }
-        let current =
-            new_export_candidate(&before, recent_meitu_exports(adb)?, &worker::storage())?;
+        let inventory = recent_meitu_exports(adb);
+        if project && inventory.as_ref() != Ok(&before) {
+            let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
+            batch.save_attempt = None;
+            batch.export_pending = true;
+        }
+        let current = if project {
+            project_export_candidate(&before, inventory?, &worker::storage(), previous.as_deref())?
+        } else {
+            new_export_candidate(&before, inventory?, &worker::storage())?
+        };
         if let Some(file) = current.as_deref()
             && previous.as_deref() == Some(file)
         {
@@ -5230,6 +5376,8 @@ mod meitu_window_tests {
             "hierarchy unavailable or timed out",
             "IMGMainActivity not observed",
             "editor geometry is not 374x805",
+            "worker display: broken pipe",
+            "local binder DeadObjectException",
         ] {
             assert!(!android_runtime_lost(error), "{error}");
         }
@@ -5322,6 +5470,104 @@ mod meitu_window_tests {
                 ],
                 "/data/media/10"
             )
+            .is_err()
+        );
+    }
+
+    #[test]
+    fn parallel_export_delayed_candidate_must_keep_its_identity() {
+        let storage = "/sdcard";
+        let first = "1|0|/sdcard/DCIM/a.jpg";
+        let grown = "2|10|/sdcard/DCIM/a.jpg";
+        let other = "2|10|/sdcard/DCIM/b.jpg";
+        assert_eq!(
+            project_export_candidate(&[], vec![], storage, None).unwrap(),
+            None
+        );
+        assert_eq!(
+            project_export_candidate(&[], vec![grown.into()], storage, Some(first)).unwrap(),
+            Some(grown.into())
+        );
+        assert!(project_export_candidate(&[], vec![other.into()], storage, Some(first)).is_err());
+        assert!(project_export_candidate(&[], vec![], storage, Some(first)).is_err());
+        assert!(
+            project_export_candidate(&[first.into()], vec![grown.into()], storage, None).is_err()
+        );
+    }
+
+    #[test]
+    fn parallel_export_inventory_rejects_partial_and_duplicate_rows() {
+        let row = "1|10|/sdcard/DCIM/a.jpg\n";
+        let end = "APRICOT_INVENTORY_COMPLETE\n";
+        assert!(parse_export_inventory(row, "/sdcard").is_err());
+        assert!(parse_export_inventory(&format!("{row}{row}{end}"), "/sdcard").is_err());
+        assert!(parse_export_inventory(&format!("stat: denied\n{end}"), "/sdcard").is_err());
+        assert_eq!(
+            parse_export_inventory(&format!("{row}{end}"), "/sdcard")
+                .unwrap()
+                .len(),
+            1
+        );
+    }
+
+    #[test]
+    fn parallel_export_attempt_requires_clean_stopped_inventory() {
+        let original = vec!["1|10|/sdcard/DCIM/old.jpg".to_owned()];
+        let attempt = || ProjectBatch {
+            save_attempt: Some((0, original.clone())),
+            ..Default::default()
+        };
+        let mut batch = attempt();
+        assert!(batch.begin_photo_cold_recovery(false).is_err());
+        batch
+            .check_stopped_save(0, Ok(original.clone()), false)
+            .unwrap();
+        assert!(batch.export_blocked());
+        batch
+            .check_stopped_save(0, Ok(original.clone()), true)
+            .unwrap();
+        assert!(batch.begin_open().is_ok());
+
+        for inventory in [
+            Ok(vec!["2|20|/sdcard/DCIM/new.jpg".into()]),
+            Ok(vec!["2|20|/sdcard/DCIM/old.jpg".into()]),
+            Ok(vec![]),
+            Err("inventory unavailable".into()),
+        ] {
+            let mut batch = attempt();
+            batch
+                .check_stopped_save(0, Ok(original.clone()), false)
+                .unwrap();
+            assert!(batch.check_stopped_save(0, inventory, true).is_err());
+            assert!(batch.export_blocked());
+            assert!(
+                batch
+                    .check_stopped_save(0, Ok(original.clone()), true)
+                    .is_err()
+            );
+        }
+        let mut batch = attempt();
+        assert!(batch.check_stopped_save(10, Ok(original), true).is_err());
+        assert!(batch.export_blocked());
+    }
+
+    #[test]
+    fn parallel_export_preparation_isolates_local_failures() {
+        let mut ids = vec![0, 1, 2];
+        let mut messages = vec![];
+        prepare_worker_phase(&mut ids, &mut messages, true, |id| {
+            if id == 0 {
+                Err("blocked".into())
+            } else {
+                Ok(id.to_string())
+            }
+        })
+        .unwrap();
+        assert_eq!(ids, [1, 2]);
+        assert!(
+            prepare_worker_phase(&mut ids, &mut messages, true, |_| {
+                Err("Meitu Android runtime lost: offline".into())
+            })
             .is_err()
         );
     }

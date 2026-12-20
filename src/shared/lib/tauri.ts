@@ -71,8 +71,8 @@ export async function openPhotoInMeitu(
 
 export const startMeituProjectBatch = (projectWorker: number) =>
   loggedInvoke<string>("start_meitu_project_batch", { projectWorker });
-export const prepareMeituProjectBatch = (projectWorkers: number[]) =>
-  loggedInvoke<string[]>("prepare_meitu_project_batch", { projectWorkers });
+export const prepareMeituProjectBatch = (projectWorkers: number[], allowPartial = false) =>
+  loggedInvoke<string[]>("prepare_meitu_project_batch", { projectWorkers, allowPartial });
 export const confirmMeituProjectExport = (
   projectWorker: number,
   hostStored?: boolean,

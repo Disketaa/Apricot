@@ -1,3 +1,13 @@
+// Only the final display phase admits a worker. Diagnostics also contain IDs.
+export function preparedProjectWorkers(requested: number[], messages: string[]) {
+  const ready = new Set<number>();
+  for (const message of messages) {
+    const match = /^worker_id=(\d+) user_id=\d+ display_id=\d+ created=(?:true|false)$/.exec(message);
+    if (match) ready.add(Number(match[1]));
+  }
+  return requested.filter((worker) => ready.has(worker));
+}
+
 export function createWorkerQueue(total: number, shouldStop: () => boolean) {
   let next = 0;
   return async (worker: number, process: (worker: number, job: number) => Promise<boolean>) => {

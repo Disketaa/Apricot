@@ -1,6 +1,7 @@
 ﻿import assert from "node:assert/strict";
 import {
   createWorkerQueue,
+  preparedProjectWorkers,
   openWithRecovery,
   runQueuedWorker,
   runWithWorkerRecovery,
@@ -9,6 +10,39 @@ import { timingSummary } from "../src/features/benchmark/benchmarkStats.ts";
 import { isProjectRuntimeLoss } from "../src/features/project-macros/projectExportRecovery.ts";
 
 const jobs = [];
+{
+  const ready = preparedProjectWorkers([0, 1, 2], [
+    "worker_id=0 user_id=0 display_id=42 preparation stage=session cleanup: blocked",
+    "worker_id=1 user_id=10 display_id=44 created=true",
+    "worker_id=2 user_id=11 display_id=45 created=false",
+  ]);
+  assert.deepEqual(ready, [1, 2]);
+  const assigned = [];
+  const partialQueue = createWorkerQueue(6, () => false);
+  await Promise.all(ready.map((worker) => partialQueue(worker, async (id, index) => {
+    assigned.push([id, index]);
+    return true;
+  })));
+  assert.equal(assigned.length, 6);
+  assert.deepEqual([...new Set(assigned.map(([id]) => id))], [1, 2]);
+}
+
+{
+  let aborted = false;
+  const persisted = [];
+  const result = await runWithWorkerRecovery(
+    async () => {
+      aborted = true;
+      persisted.push("in-flight export");
+      return true;
+    },
+    async () => assert.fail("export must not retry"),
+    () => false,
+    () => aborted
+  );
+  assert.equal(result.status, "cancelled");
+  assert.equal(persisted.length, 1);
+}
 const queue = createWorkerQueue(9, () => false);
 await Promise.all(
   [0, 1, 2].map((worker) =>

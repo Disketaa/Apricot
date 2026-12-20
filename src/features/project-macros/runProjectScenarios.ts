@@ -28,7 +28,12 @@ import {
   canApplyProjectMacroChain,
   instantiateMacro,
 } from "./projectMacroModel";
-import { createWorkerQueue, runQueuedWorker, runWithWorkerRecovery } from "./workerQueue";
+import {
+  createWorkerQueue,
+  preparedProjectWorkers,
+  runQueuedWorker,
+  runWithWorkerRecovery,
+} from "./workerQueue";
 
 interface ProjectRunResult {
   total: number;
@@ -112,7 +117,7 @@ export async function runProjectScenarios(
   const plannedMs = scenarios.reduce((sum, scenario) => sum + scenario.plannedMs, 0);
   // Opening Meitu and exporting each result also take time outside the macro.
   const requestedWorkers = Number.isFinite(workerCount) ? Math.floor(workerCount) : 1;
-  const workerLimit = Math.min(Math.max(1, requestedWorkers), MAX_MEITU_WORKERS, total);
+  const workerLimit = Math.min(Math.max(1, requestedWorkers), MAX_MEITU_WORKERS, 3, total);
   const estimatedEndAt = Date.now() + Math.ceil(total / workerLimit) * (plannedMs + 23_000);
   const targetIds = targets.map((photo) => photo.id);
   const pendingIds = new Set(targetIds);
@@ -220,6 +225,7 @@ export async function runProjectScenarios(
     context.stage = "project save";
     const savedResult = commit.then(async () => {
       const updatedProject = await saveProjectResult(project.id, photo.id, exportedPath, signature);
+      context.hostStored = true;
       context.persistedPath = findPersistedProjectExportPath(updatedProject, photo.id);
       syncProjectPhotos(updatedProject, false, [photo.id]);
       saved++;
@@ -231,7 +237,6 @@ export async function runProjectScenarios(
     await savedResult;
     // Once the project save commits, confirmation failures must never trigger
     // a photo retry: the persisted photo and its export recovery duty remain.
-    context.hostStored = true;
     context.stage = "export confirmation";
     if (!context.persistedPath) throw new Error("Проект не вернул путь сохранённого фото.");
     await confirmMeituProjectExport(worker, true, context.persistedPath);
@@ -375,7 +380,7 @@ export async function runProjectScenarios(
     startedWorkers.push(...workerIds);
     if (!signal.aborted) {
       try {
-        const preparation = await prepareMeituProjectBatch(workerIds);
+        const preparation = await prepareMeituProjectBatch(workerIds, true);
         preparation.forEach(addLog);
         for (const message of preparation) {
           const match = /worker_id=(\d+) user_id=(\d+) display_id=(\d+)/.exec(message);
@@ -385,7 +390,15 @@ export async function runProjectScenarios(
               `worker_id=${match[1]} user_id=${match[2]} display_id=${match[3]}`
             );
         }
-        preparedWorkers = workerIds;
+        preparedWorkers = preparedProjectWorkers(workerIds, preparation);
+        for (const worker of workerIds) {
+          if (!preparedWorkers.includes(worker)) {
+            recordFailure(
+              preparation.find((line) => line.startsWith(`worker_failed=${worker} `)) ??
+                `Не запустился обработчик ${worker + 1}`
+            );
+          }
+        }
       } catch (error) {
         recordFailure(`Не запустился обработчик: ${errorMessage(error)}`);
       }
