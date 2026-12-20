@@ -2,8 +2,8 @@ use std::{
     cell::Cell,
     path::Path,
     sync::{
-        Mutex,
         atomic::{AtomicU32, Ordering},
+        Mutex,
     },
     time::Duration,
 };
@@ -15,7 +15,7 @@ thread_local! {
     static PROJECT_MODE: Cell<bool> = const { Cell::new(false) };
 }
 pub(super) const MAX_WORKERS: usize = 8;
-static PROFILES: [AtomicU32; MAX_WORKERS] = [const { AtomicU32::new(0) }; MAX_WORKERS];
+pub(super) static PROFILES: [AtomicU32; MAX_WORKERS] = [const { AtomicU32::new(0) }; MAX_WORKERS];
 static SECONDARY_OPERATIONS: [Mutex<()>; MAX_WORKERS - 1] =
     [const { Mutex::new(()) }; MAX_WORKERS - 1];
 
@@ -392,20 +392,16 @@ mod tests {
     #[test]
     fn rejects_ambiguous_or_unowned_profiles() {
         assert!(discover_profile(&users(&(managed(10) + &managed(11))), "ApricotBatch").is_err());
-        assert!(
-            discover_profile(
-                &users(&managed(10).replace("parentId=0", "parentId=5")),
-                "ApricotBatch"
-            )
-            .is_err()
-        );
-        assert!(
-            discover_profile(
-                &users(&managed(10).replace("profile.MANAGED", "full.SECONDARY")),
-                "ApricotBatch"
-            )
-            .is_err()
-        );
+        assert!(discover_profile(
+            &users(&managed(10).replace("parentId=0", "parentId=5")),
+            "ApricotBatch"
+        )
+        .is_err());
+        assert!(discover_profile(
+            &users(&managed(10).replace("profile.MANAGED", "full.SECONDARY")),
+            "ApricotBatch"
+        )
+        .is_err());
         assert!(discover_profile("unexpected output", "ApricotBatch").is_err());
     }
 

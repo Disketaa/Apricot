@@ -165,6 +165,7 @@ use super::meitu_live_capture::{
     stop_display,
 };
 use super::meitu_visual_trace;
+use super::storage_hygiene;
 use super::meitu_worker as worker;
 
 fn worker_context() -> String {
@@ -229,8 +230,107 @@ fn cleanup_batch_inputs() -> Result<(), String> {
     let adb = adb_path()?;
     let mut batch = project_batch().lock().map_err(|error| error.to_string())?;
     while let Some(path) = batch.inputs.last() {
-        remove_android_file(&adb, path)?;
+        remove_android_file_media_aware(&adb, path)?;
         batch.inputs.pop();
+    }
+    Ok(())
+}
+
+/// Best-effort MediaStore row deletion for an exact canonical path, then a
+/// mandatory filesystem removal. A missing or undeletable MediaStore row is
+/// logged but never blocks file deletion; a failed `rm` is an error so the
+/// caller can retry later (retry-safe cleanup).
+fn remove_android_file_media_aware(adb: &Path, path: &str) -> Result<(), String> {
+    let user = worker::user();
+    if let Some(canonical) = storage_hygiene::canonical_media_path(user, path) {
+        let query = format!(
+            "content query --user {user} --uri content://media/external/images/media --projection _id:_data"
+        );
+        let query_result = if user == 0 {
+            worker::command(adb, &["shell", &query])
+        } else {
+            worker::root(adb, &query)
+        };
+        if let Ok(output) = query_result
+            && let Some(id) = storage_hygiene::extract_media_id_for_path(&output, &canonical)
+        {
+            let delete = format!(
+                "content delete --user {user} --uri content://media/external/images/media/{id}"
+            );
+            let delete_result = if user == 0 {
+                worker::command(adb, &["shell", &delete])
+            } else {
+                worker::root(adb, &delete)
+            };
+            if let Err(error) = delete_result {
+                eprintln!(
+                    "[storage] {} MediaStore delete failed for {canonical}: {error}",
+                    worker_context()
+                );
+            }
+        }
+    } else {
+        eprintln!(
+            "[storage] {} not MediaStore-deletable, filesystem removal only: {path}",
+            worker_context()
+        );
+    }
+    remove_android_file(adb, path)
+}
+
+/// Removes orphaned Apricot input files (current and legacy names) that a
+/// previous run left in this worker's Pictures/Apricot directory, e.g. after
+/// a crash. Files still tracked by the live batch are skipped. Any removal
+/// failure aborts the sweep so the next preparation retries it.
+fn sweep_orphan_inputs(adb: &Path) -> Result<usize, String> {
+    let user = worker::user();
+    let directory = format!("/storage/emulated/{user}/Pictures/Apricot");
+    let script = format!("find {directory} -maxdepth 1 -type f -name 'apricot_*' 2>/dev/null");
+    let output = if worker::index() == 0 {
+        worker::command(adb, &["shell", &script])?
+    } else {
+        worker::root(adb, &script)?
+    };
+    let listing: Vec<String> = output.lines().map(str::to_owned).collect();
+    let tracked = project_batch()
+        .lock()
+        .map_err(|error| error.to_string())?
+        .inputs
+        .clone();
+    let (candidates, _skipped) = storage_hygiene::plan_orphan_sweep(&listing, user, &tracked);
+    let mut removed = 0;
+    for path in &candidates {
+        remove_android_file_media_aware(adb, path)?;
+        removed += 1;
+    }
+    if removed > 0 {
+        eprintln!(
+            "[storage] {} orphan input sweep removed={removed}",
+            worker_context()
+        );
+    }
+    Ok(removed)
+}
+
+/// Prunes export journal entries whose Android file no longer exists (the
+/// host already stored the export before a crash prevented confirmation).
+/// Entries whose Android file still exists are preserved as recoverable.
+fn reconcile_export_journal(adb: &Path) -> Result<(), String> {
+    let root = crate::commands::projects::root()?;
+    let worker_id = worker::index();
+    for (path, entry) in storage_hygiene::load_export_journal(&root) {
+        if entry.worker != worker_id {
+            continue;
+        }
+        if !android_file_exists(adb, &entry.remote_path)? {
+            std::fs::remove_file(&path).map_err(|error| error.to_string())?;
+        } else {
+            eprintln!(
+                "[storage] {} recoverable export preserved: {}",
+                worker_context(),
+                entry.remote_path
+            );
+        }
     }
     Ok(())
 }
@@ -448,10 +548,16 @@ fn reconcile_project_session_export_with(
 
 fn batch_storage(adb: &Path) -> String {
     if worker::index() != 0 {
-        return format!("Профиль Android: {}", worker::user());
+        let user = worker::user();
+        let result = worker::root(adb, &storage_hygiene::storage_du_script(user));
+        let samples = match result {
+            Ok(output) => output.trim().replace('\n', "; "),
+            Err(error) => error,
+        };
+        return format!("Временные папки Android (профиль {user}, КиБ): {samples}");
     }
     let mut command = adb_cmd(adb);
-    command.args(["shell", r#"for dir in /sdcard/Pictures/Apricot /sdcard/Android/data/com.mt.mtxx.mtxx/files/pic_temp /sdcard/Android/data/com.mt.mtxx.mtxx/files/tool /sdcard/Android/data/com.mt.mtxx.mtxx/files/video_edit; do if [ -d "$dir" ]; then du -sk "$dir"; else echo "0 $dir (absent)"; fi; done"#]);
+    command.args(["shell", &storage_hygiene::storage_du_script(0)]);
     let result = run_command(&mut command, Duration::from_secs(COMMAND_TIMEOUT_SECS));
     let samples = if result.success {
         result.stdout.trim().replace('\n', "; ")
@@ -468,7 +574,7 @@ fn prepare_project_session(adb: &Path) -> Result<String, String> {
             &mut batch,
             &worker::storage(),
             |path| android_file_exists(adb, path),
-            |path| remove_android_file(adb, path),
+            |path| remove_android_file_media_aware(adb, path),
         )?;
         if batch.export_blocked() {
             return Err("Meitu: an unconfirmed export remains for recovery".into());
@@ -480,6 +586,8 @@ fn prepare_project_session(adb: &Path) -> Result<String, String> {
     let phase = Instant::now();
     force_stop_meitu()?;
     cleanup_batch_inputs()?;
+    sweep_orphan_inputs(adb)?;
+    reconcile_export_journal(adb)?;
     eprintln!("[audit] batch.stop_ms={}", phase.elapsed().as_millis());
     let phase = Instant::now();
     clear_meitu_session_temp(adb, worker::user())?;
@@ -489,7 +597,11 @@ fn prepare_project_session(adb: &Path) -> Result<String, String> {
         batch.confirmed_exports = 0;
         batch.recovery_used = false;
     }
-    eprintln!("[audit] batch.clear_ms={}", phase.elapsed().as_millis());
+    let after = batch_storage(adb);
+    eprintln!(
+        "[audit] batch.clear_ms={} storage.before=\"{before}\" storage.after=\"{after}\"",
+        phase.elapsed().as_millis()
+    );
     Ok(before)
 }
 
@@ -645,6 +757,7 @@ pub async fn confirm_meitu_project_export(
             if batch.export.is_none() && !batch.export_pending {
                 return Ok(());
             }
+            let export_path = batch.export.clone();
 
             // The frontend may report that the host export has already been
             // safely stored (benchmark cache or project save). Remember this
@@ -658,8 +771,22 @@ pub async fn confirm_meitu_project_export(
                 &mut batch,
                 &worker::storage(),
                 |path| android_file_exists(&adb, path),
-                |path| remove_android_file(&adb, path),
-            )
+                |path| remove_android_file_media_aware(&adb, path),
+            )?;
+            // The export is now confirmed: the host copy was verified before
+            // cleanup and the Android file is gone, so the recovery journal
+            // entry can be retired.
+            if let Some(remote) = export_path
+                && let Ok(root) = crate::commands::projects::root()
+                && let Err(error) =
+                    storage_hygiene::remove_export_journal_entry(&root, worker::index(), &remote)
+            {
+                eprintln!(
+                    "[storage] {} export journal cleanup failed: {error}",
+                    worker_context()
+                );
+            }
+            Ok(())
         })();
         result.map_err(|error| {
             let message = format!("{} export confirmation failed: {error}", worker_context());
@@ -814,44 +941,95 @@ fn clear_meitu_session_temp(adb: &Path, android_user: u32) -> Result<(), String>
     }
 }
 
-pub(crate) fn stop_meitu_on_exit() {
-    let _ = cancel_meitu_replay(None, None);
-    let Ok(_system) = PROJECT_SYSTEM_OPERATION.try_write() else {
-        diag("Meitu exit cleanup skipped: another operation is active");
-        return;
+/// Shared shutdown budget (seconds) for all workers to reach a safe boundary.
+/// Override with `APRICOT_SHUTDOWN_BUDGET_SECS` in tests.
+fn shutdown_budget_secs() -> u64 {
+    std::env::var("APRICOT_SHUTDOWN_BUDGET_SECS")
+        .ok()
+        .and_then(|v| v.parse::<u64>().ok())
+        .unwrap_or(5)
+}
+
+/// Waits for the current worker's operation to reach a safe boundary within
+/// the shared shutdown budget. Uses `try_lock` only: never blocks, never
+/// deadlocks.
+fn wait_for_operation_idle(deadline: Instant) -> bool {
+    loop {
+        if worker::ensure_operation_idle(&MEITU_OPERATION, worker::index()).is_ok() {
+            return true;
+        }
+        if Instant::now() >= deadline {
+            return false;
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+}
+
+/// Cleans up one worker's Meitu session during exit shutdown.
+///
+/// Lock ordering: `MEITU_OPERATION` -> `PROJECT_SYSTEM_OPERATION`, both
+/// acquired with `try_lock` (never blocking). Returns `true` when the worker
+/// was cleaned up or had nothing to clean up; `false` when it could not be
+/// reached within the shutdown budget.
+fn cleanup_worker_on_exit(worker_id: usize, deadline: Instant) -> bool {
+    if !wait_for_operation_idle(deadline) {
+        return false;
+    }
+    // Secondary workers require an active Android profile; worker 0 is the
+    // primary user and is always eligible for cleanup.
+    if worker_id != 0 && worker::user() == 0 {
+        return true;
+    }
+    // Consistent lock ordering: MEITU_OPERATION -> PROJECT_SYSTEM_OPERATION.
+    let Ok(_operation) = worker::operation(&MEITU_OPERATION).try_lock() else {
+        return false;
     };
+    let Ok(_system) = PROJECT_SYSTEM_OPERATION.try_write() else {
+        return false;
+    };
+    let ok = force_stop_meitu()
+        .and_then(|_| cleanup_batch_inputs())
+        .is_ok();
+    meitu_live_capture::stop_project_display();
+    ok
+}
+
+pub(crate) fn stop_meitu_on_exit() -> Vec<usize> {
+    // Request cancellation for all workers before waiting for quiescence.
+    let _ = cancel_meitu_replay(None, None);
+
+    let shutdown_deadline = Instant::now() + Duration::from_secs(shutdown_budget_secs());
+    let mut incomplete_workers: Vec<usize> = Vec::new();
+
+    // Secondary workers: each is independent; one failure does not abandon the rest.
     for worker_id in 1..worker::MAX_WORKERS {
         let Ok(_scope) = worker::enter(Some(worker_id)) else {
+            incomplete_workers.push(worker_id);
             continue;
         };
         let _ = cancel_meitu_replay(None, None);
-        if let Ok(_operation) = worker::operation(&MEITU_OPERATION).try_lock()
-            && worker::user() != 0
-        {
-            if ensure_other_workers_idle().is_err() {
-                diag("Meitu exit profile cleanup skipped: another worker is active");
-                return;
-            }
-            if force_stop_meitu()
-                .and_then(|_| cleanup_batch_inputs())
-                .is_ok()
-            {
-                worker::release_profile();
-            }
-            meitu_live_capture::stop_project_display();
+        if !cleanup_worker_on_exit(worker_id, shutdown_deadline) {
+            incomplete_workers.push(worker_id);
         }
     }
-    let Ok(_operation) = MEITU_OPERATION.try_lock() else {
-        return;
-    };
-    if ensure_other_workers_idle().is_err() || !meitu_live_capture::has_display() {
-        return;
+
+    // Worker 0: primary user, same coordinated shutdown.
+    {
+        let _scope = worker::enter(Some(0));
+        let _ = cancel_meitu_replay(None, None);
+        if !cleanup_worker_on_exit(0, shutdown_deadline) {
+            incomplete_workers.push(0);
+        }
+        meitu_live_capture::stop_all_displays();
     }
-    match force_stop_meitu().and_then(|_| cleanup_batch_inputs()) {
-        Ok(()) => diag("Meitu stopped on Apricot exit"),
-        Err(error) => diag(&format!("Meitu stop on exit failed: {error}")),
+
+    if !incomplete_workers.is_empty() {
+        diag(&format!(
+            "Meitu exit cleanup incomplete for workers: {:?}",
+            incomplete_workers
+        ));
     }
-    meitu_live_capture::stop_all_displays();
+    incomplete_workers
 }
 
 fn ensure_meitu_running(adb: &Path) -> Result<bool, String> {
@@ -2566,6 +2744,22 @@ fn save_project_scenario_photo(
                     worker::index()
                 );
                 let local = directory.join(format!("scenario_{token}.{extension}"));
+                // Record the recovery journal before pulling so a crash at
+                // any later point leaves a durable record of the Android
+                // export. The entry is retired only after verified host
+                // persistence and Android-side removal.
+                if let Ok(root) = crate::commands::projects::root() {
+                    storage_hygiene::record_export_journal(
+                        &root,
+                        &storage_hygiene::ExportJournalEntry {
+                            worker: worker::index(),
+                            android_user: worker::user(),
+                            remote_path: remote.to_owned(),
+                            token: token.clone(),
+                        },
+                    )
+                    .map_err(|error| format!("Export journal write failed: {error}"))?;
+                }
                 eprintln!(
                     "[audit] {} export.save_and_wait_ms={}",
                     worker_context(),
@@ -5400,5 +5594,137 @@ mod replay_slot_tests {
                 .is_none()
         );
         assert!(ActiveReplay::start(Some("run-a".into())).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod stop_meitu_on_exit_tests {
+    use super::*;
+
+    static TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+    fn set_budget(secs: u64) {
+        unsafe { std::env::set_var("APRICOT_SHUTDOWN_BUDGET_SECS", secs.to_string()) };
+    }
+
+    fn set_keep_open() {
+        unsafe { std::env::set_var("APRICOT_KEEP_MEITU_OPEN", "1") };
+    }
+
+    fn clear_env() {
+        unsafe { std::env::remove_var("APRICOT_SHUTDOWN_BUDGET_SECS") };
+        unsafe { std::env::remove_var("APRICOT_KEEP_MEITU_OPEN") };
+    }
+
+    fn clear_profiles() {
+        for i in 0..worker::MAX_WORKERS {
+            worker::PROFILES[i].store(0, std::sync::atomic::Ordering::Release);
+        }
+    }
+
+    fn set_profile(worker_id: usize, user: u32) {
+        worker::PROFILES[worker_id].store(user, std::sync::atomic::Ordering::Release);
+    }
+
+    #[test]
+    fn stop_meitu_on_exit_reports_contended_worker_0_incomplete() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_profiles();
+        clear_env();
+        set_budget(1);
+        set_keep_open();
+
+        let _operation = MEITU_OPERATION.lock().unwrap();
+        let incomplete = stop_meitu_on_exit();
+        drop(_operation);
+        clear_env();
+
+        assert!(
+            incomplete.contains(&0),
+            "worker 0 should be incomplete when its operation is contended"
+        );
+        for w in 1..worker::MAX_WORKERS {
+            assert!(
+                !incomplete.contains(&w),
+                "worker {w} should not be abandoned when worker 0 is contended"
+            );
+        }
+    }
+
+    #[test]
+    fn stop_meitu_on_exit_partial_cleanup_secondary_worker() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_profiles();
+        clear_env();
+        set_budget(1);
+        set_keep_open();
+
+        // Worker 3 has a profile but its operation is contended.
+        set_profile(3, 10);
+        // Worker 5 has a profile and is idle.
+        set_profile(5, 10);
+
+        {
+            let _scope = worker::enter(Some(3)).unwrap();
+            let _contention = worker::operation(&MEITU_OPERATION).lock().unwrap();
+            drop(_scope);
+            let incomplete = stop_meitu_on_exit();
+
+            assert!(
+                incomplete.contains(&3),
+                "worker 3 should be incomplete when contended"
+            );
+            assert!(
+                !incomplete.contains(&5),
+                "worker 5 should be cleaned up, not abandoned, when worker 3 is contended"
+            );
+            // _contention dropped here, releasing worker 3's operation.
+        }
+        clear_env();
+    }
+
+    #[test]
+    fn stop_meitu_on_exit_respects_shutdown_deadline() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_profiles();
+        clear_env();
+        set_budget(1);
+        set_keep_open();
+
+        let _operation = MEITU_OPERATION.lock().unwrap();
+        let started = Instant::now();
+        let incomplete = stop_meitu_on_exit();
+        let elapsed = started.elapsed();
+        drop(_operation);
+        clear_env();
+
+        assert!(
+            incomplete.contains(&0),
+            "worker 0 should be incomplete when contended"
+        );
+        assert!(
+            elapsed < std::time::Duration::from_secs(2),
+            "stop_meitu_on_exit should return within the shutdown budget, took {:?}",
+            elapsed
+        );
+    }
+
+    #[test]
+    fn stop_meitu_on_exit_skips_workers_without_profile() {
+        let _guard = TEST_LOCK.lock().unwrap();
+        clear_profiles();
+        clear_env();
+        set_budget(1);
+        set_keep_open();
+
+        // All workers have user() == 0: secondary workers are skipped,
+        // worker 0 is cleaned up (no contention on MEITU_OPERATION).
+        let incomplete = stop_meitu_on_exit();
+        clear_env();
+
+        assert!(
+            incomplete.is_empty(),
+            "no workers should be incomplete when all are idle or skippable"
+        );
     }
 }

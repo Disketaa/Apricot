@@ -252,6 +252,7 @@ pub(super) fn stop_project_display() -> bool {
     stop_slot(project_display_slot(super::meitu_worker::index()))
 }
 
+#[allow(dead_code)]
 pub(super) fn has_display() -> bool {
     (0..super::meitu_worker::MAX_WORKERS).any(|worker_id| {
         live_display_slot(worker_id)
