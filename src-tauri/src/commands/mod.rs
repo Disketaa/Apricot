@@ -13,3 +13,4 @@ mod meitu_video;
 mod meitu_visual_trace;
 mod meitu_worker;
 pub mod projects;
+pub mod storage_hygiene;
