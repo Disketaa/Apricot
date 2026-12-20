@@ -6,6 +6,7 @@ import {
   summarizeInputAssignment,
 } from "../src/features/benchmark/benchmarkInputs.ts";
 import { createWorkerQueue, runQueuedWorker } from "../src/features/project-macros/workerQueue.ts";
+import { enabledSteps } from "../src/features/meitu/macroModel.ts";
 
 // --- Input resolution: distinct, reference first, order stable ---
 const a = "C:\\photos\\a.jpg";
@@ -94,4 +95,72 @@ await checkAssignments(3, 4, [a, b]);
   assert.equal(ran, 0);
 }
 
-console.log("Benchmark input assignment checks passed");
+// --- Replay payload parity: identical fresh fixtures in both modes ---
+const replayTap = (id, delayMs, enabled = true, wait) => ({
+  id,
+  type: "tap",
+  name: id,
+  enabled,
+  x: 0.125,
+  y: 0.25,
+  delayMs,
+  ...(wait ? { wait } : {}),
+});
+const adaptiveWait = {
+  mode: "change",
+  fixedMs: 0,
+  stabilityMs: 1500,
+  timeoutMs: 60000,
+  retryCount: 2,
+  retryIntervalMs: 720,
+  region: { x: 0.2, y: 0.2, width: 0.5, height: 0.5 },
+};
+const benchmarkScenario = {
+  id: "scenario",
+  name: "Scenario",
+  width: 1080,
+  height: 1920,
+  steps: [
+    replayTap("first", 250),
+    replayTap("disabled", 900, false),
+    {
+      ...replayTap("swipe", 400, true, adaptiveWait),
+      type: "swipe",
+      x2: 0.75,
+      y2: 0.8,
+      durationMs: 700,
+    },
+    replayTap("last", 1200, true, {
+      mode: "fixed",
+      fixedMs: 500,
+      stabilityMs: 1500,
+      timeoutMs: 5000,
+    }),
+  ],
+};
+// This is the same snapshot shape produced by instantiateMacro: a new instance
+// identity and sourceMacroId, with the source steps copied unchanged.
+const projectSnapshot = {
+  ...benchmarkScenario,
+  id: "project-instance",
+  sourceMacroId: benchmarkScenario.id,
+  steps: benchmarkScenario.steps.map((step) => ({ ...step })),
+};
+const replayPayload = (scenario) => ({
+  steps: enabledSteps(scenario),
+  width: scenario.width,
+  height: scenario.height,
+});
+assert.deepEqual(replayPayload(projectSnapshot), replayPayload(benchmarkScenario));
+assert.deepEqual(
+  replayPayload(JSON.parse(JSON.stringify(projectSnapshot))),
+  replayPayload(benchmarkScenario)
+);
+const [first, swipe, last] = replayPayload(benchmarkScenario).steps;
+assert.equal(first.delayMs, 250);
+assert.equal(swipe.durationMs, 700);
+assert.deepEqual(swipe.wait.region, adaptiveWait.region);
+assert.equal(last.wait.fixedMs, 500);
+assert.equal(replayPayload(benchmarkScenario).steps.length, 3);
+
+console.log("Benchmark input assignment and replay parity checks passed");
