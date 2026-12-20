@@ -1,7 +1,7 @@
 import { sourceForJob } from "@features/benchmark/benchmarkInputs";
 import { timingSummary } from "@features/benchmark/benchmarkStats";
-import { classifyExportJobFailure } from "@features/benchmark/exportOutcome";
 import { enabledSteps, type NamedMacro } from "@features/meitu/macroModel";
+import { classifyExportJobFailure } from "@features/project-macros/exportOutcome";
 import { openProjectPhotoWithRecovery } from "@features/project-macros/openProjectPhotoWithRecovery";
 import { createWorkerQueue, runQueuedWorker } from "@features/project-macros/workerQueue";
 import {
@@ -36,7 +36,9 @@ export type BenchmarkWorkerStage =
   | "ready"
   | "running"
   | "exporting"
+  | "confirming"
   | "completed"
+  | "cleanupPending"
   | "failed"
   | "cancelled";
 
@@ -372,12 +374,12 @@ export async function runBenchmark(
         if (!exported.processedPath) throw new Error("Meitu не вернула сохранённое фото.");
         // Once export produced a photo, always finish storing and confirming
         // it, even if cancellation arrives: a stored export must never be
-        // discarded or left unconfirmed on the Android side.
+        // discarded or left unconfirmed on the Android side. From the store
+        // onwards the photo counts as a success exactly once, regardless of
+        // what Android cleanup does.
         const stored = await storeBenchmarkExport(exported.processedPath, runId, worker, job + 1);
         resultPaths.push(stored);
         hostStored = true;
-        // The host output is safely stored from here on: this photo counts as
-        // a success exactly once, regardless of what Android cleanup does.
         completed++;
         if (openingKind === "warm") successfulWarmExports++;
         const count = (workerCompleted.get(worker) ?? 0) + 1;
@@ -391,16 +393,14 @@ export async function runBenchmark(
         });
         record(worker, "export", performance.now() - exportStarted);
         activeStage = "export confirmation";
-        // Android cleanup/confirmation status is tracked separately from the
-        // stored result: a confirmation failure keeps the success and blocks
-        // the worker instead of reclassifying the photo as failed.
+        activeStageStarted = performance.now();
+        setWorkerState(worker, { stage: "confirming" });
+        // hostStored=true lets confirmation treat an absent Android file as
+        // successful cleanup after ADB reconnection.
         await confirmMeituProjectExport(worker, true);
         return true;
       } catch (error) {
         record(worker, activeStage, performance.now() - activeStageStarted);
-        // The host export is safely stored in the benchmark cache; pass this
-        // so confirmation can treat an absent Android file as successful
-        // cleanup after ADB reconnection.
         const outcome = classifyExportJobFailure(activeStage, hostStored, signal.aborted);
         if (outcome.failedExport) failedExports++;
         if (outcome.countedFailed) failedPhotos++;
@@ -417,6 +417,11 @@ export async function runBenchmark(
           addLog(
             `Воркер ${worker + 1}: фото ${job + 1} учтено успешным, очистка Android отложена: ${errorMessage(error)}`
           );
+          setWorkerState(worker, {
+            stage: "cleanupPending",
+            finishedAt: Date.now(),
+            error: errorMessage(error),
+          });
         } else {
           failures.push(
             `Воркер ${worker + 1}, фото ${job + 1}, этап ${activeStage}: ${errorMessage(error)}`
@@ -442,7 +447,7 @@ export async function runBenchmark(
     if (signal.aborted) {
       for (const worker of preparedWorkers) {
         const state = workerStates.get(worker);
-        if (state && !["completed", "failed", "cancelled"].includes(state.stage))
+        if (state && !["completed", "cleanupPending", "failed", "cancelled"].includes(state.stage))
           markCancelled(worker);
       }
     }
