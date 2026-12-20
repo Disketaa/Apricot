@@ -28,7 +28,7 @@ export const GalleryTabs: React.FC = () => {
     <div
       role="tablist"
       aria-label="Папки галереи"
-      className="flex max-w-full shrink-0 items-end gap-1 self-start overflow-x-auto"
+      className="ml-2 flex max-w-full shrink-0 items-end gap-1 self-start overflow-x-auto"
     >
       {TABS.map(({ id, label, icon: Icon }) => (
         <StudioTab

@@ -28,7 +28,7 @@ interface Gallery {
 
 const GalleryContext = createContext<Gallery | null>(null);
 export const FILMSTRIP_PHOTO_SIZE = 72;
-export const FILMSTRIP_PHOTO_GAP = 12;
+export const FILMSTRIP_PHOTO_GAP = 8;
 
 export function usePhotoSelectionGallery() {
   const gallery = useContext(GalleryContext);
@@ -73,7 +73,6 @@ export function PhotoSelectionSurface({
     const gallery = scroll.getBoundingClientRect();
     const content = row.getBoundingClientRect();
     const stride = FILMSTRIP_PHOTO_SIZE + FILMSTRIP_PHOTO_GAP;
-    const columns = Math.max(1, Math.floor((scroll.clientWidth + FILMSTRIP_PHOTO_GAP) / stride));
     const clipLeft = Math.max(box.left, gallery.left - bounds.left);
     const clipRight = Math.min(box.right, gallery.left + scroll.clientWidth - bounds.left);
     const clipTop = Math.max(box.top, gallery.top - bounds.top);
@@ -81,8 +80,8 @@ export function PhotoSelectionSurface({
     if (clipLeft >= clipRight || clipTop >= clipBottom) return [];
     const { photos, galleryFolder } = useEditorStore.getState();
     return galleryPhotos(photos, galleryFolder).flatMap((photo, index) => {
-      const left = content.left - bounds.left + (index % columns) * stride;
-      const top = content.top - bounds.top + 12 + Math.floor(index / columns) * stride;
+      const left = content.left - bounds.left + index * stride;
+      const top = content.top - bounds.top;
       return left < clipRight &&
         left + FILMSTRIP_PHOTO_SIZE > clipLeft &&
         top < clipBottom &&
