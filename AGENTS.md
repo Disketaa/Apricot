@@ -85,7 +85,32 @@ Test every scenario through the regular Apricot flow. That flow prepares the ses
 - An explicit constraint from the user beats the preparation step.
 - To restart WSA, launch it only through the execution alias `%LOCALAPPDATA%\Microsoft\WindowsApps\WsaClient.exe`. Starting the package exe directly (`wsa/WsaClient/WsaClient.exe`, `Start-Process WsaClient`) bypasses package activation and dies with `STATUS_DLL_NOT_FOUND`. Full restart: stop the WSA client/service processes, wait for `vmmemWSA` to terminate, launch via the alias, `adb connect 127.0.0.1:58526`, then wait for `sys.boot_completed=1`.
 
-Verification steps:
+### WSA network isolation for Meitu
+
+WSA can lose firewall rules on restart. Before an offline scenario test, verify both IPv4 and IPv6 inside WSA. The rules reject all outgoing traffic owned by the selected Android UID, across all ports. Each Android profile has its own UID. Resolve it for the target user each time. User 0 had UID 10084 on this installation.
+
+Run these read-only checks in PowerShell from the repository root. Set `$androidUser` to the target Android user ID.
+
+```powershell
+$androidUser = 0
+$adb = '.\platform-tools\adb.exe'
+$target = '127.0.0.1:58526'
+$package = & $adb -s $target shell pm list packages -U --user $androidUser com.mt.mtxx.mtxx
+if ($LASTEXITCODE -ne 0 -or ($package -join "`n") -notmatch '^package:com\.mt\.mtxx\.mtxx uid:(\d+)\s*$') {
+    throw 'Cannot identify a unique Meitu UID'
+}
+$meituUid = $Matches[1]
+foreach ($family in 'iptables', 'ip6tables') {
+    & $adb -s $target shell "su -c '$family -C OUTPUT -m owner --uid-owner $meituUid -j REJECT'"
+    "$family UID=$meituUid exit=$LASTEXITCODE"
+}
+```
+
+Both checks should return 0. If a check fails, distinguish a missing rule from an ADB or root error. When authorized to restore isolation, insert only the missing rule by replacing `-C OUTPUT` with `-I OUTPUT 1` for that family, then verify both again. Android `dumpsys netpolicy` alone cannot confirm these rules.
+
+If calibration goes from `EditorReady` to `surface=false`, check the focused activity on the same display and user. Meitu's `TemplateSplashActivity` can stop the editor while scrcpy/H264 continues streaming. Back may leave the splash open. Check isolation before changing capture or readiness logic.
+
+### Verification steps
 1. Work on a copy of the test photo.
 2. Apply the scenario and export the result.
 3. Record the outcome and the focus conditions. Delivered ADB events alone are not a result.

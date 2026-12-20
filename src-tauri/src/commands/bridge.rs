@@ -1964,6 +1964,15 @@ fn blocking_dialog_info(
             if Some(index) == editor_index {
                 return None;
             }
+            // Meitu's full-screen ad stops IMGMainActivity. Unlike a dialog it
+            // owns a BASE_APPLICATION window, but needs the same Back action.
+            if section.lines().next().is_some_and(|title| {
+                title.contains("com.mt.mtxx.mtxx/com.meitu.business.ads.core.activity.TemplateSplashActivity}")
+            }) && section.contains("mViewVisibility=0x0")
+                && section.contains("mHasSurface=true")
+            {
+                return Some((section.lines().next()?.trim().to_owned(), parse_window_frame(section)));
+            }
             match classify_meitu_window(section) {
                 Some(MeituWindow::Dialog { title, frame }) => Some((title, frame)),
                 _ => None,
@@ -1984,6 +1993,9 @@ fn editor_state_from_window(
     let Some(editor) = editor else {
         return EditorState::EditorMissing;
     };
+    if has_blocking_dialog {
+        return EditorState::EditorBlockedByDialog;
+    }
     if !editor.visible || !editor.surface || editor.frame.is_none() {
         return EditorState::EditorInitializing;
     }
@@ -1992,9 +2004,6 @@ fn editor_state_from_window(
         .is_some_and(|frame| !editor_geometry_matches(frame, project_scenario))
     {
         return EditorState::EditorGeometryMismatch;
-    }
-    if has_blocking_dialog {
-        return EditorState::EditorBlockedByDialog;
     }
     EditorState::EditorReady
 }
@@ -5685,6 +5694,25 @@ mod meitu_window_tests {
         assert!(!selected.contains("other-display"));
         assert!(!selected.contains("unknown"));
         assert_eq!(window_user_id("0 Window{x u10 title}:"), Some(10));
+    }
+
+    #[test]
+    fn calibration_splash_blocks_stopped_editor_until_dismissed() {
+        let editor = scoped_window(1, 0, 21, ACTIVITY, "BASE_APPLICATION", "0,0,374,805");
+        let stopped = editor.replace("mHasSurface=true", "mHasSurface=false");
+        let splash = scoped_window(
+            0, 0, 21,
+            "com.mt.mtxx.mtxx/com.meitu.business.ads.core.activity.TemplateSplashActivity",
+            "BASE_APPLICATION", "0,0,374,805",
+        );
+        let inspect = |dump: &str| calibration_window_from_dump(dump, 21, 0, true);
+        let blocked = inspect(&format!("{splash}\n{stopped}"));
+        assert!(!blocked.editor_surface);
+        assert_eq!(blocked.state, EditorState::EditorBlockedByDialog);
+        assert!(blocked.blocking_dialog.unwrap().contains("TemplateSplashActivity"));
+        let hidden = splash.replace("mHasSurface=true", "mHasSurface=false");
+        assert_eq!(inspect(&format!("{hidden}\n{stopped}")).state, EditorState::EditorInitializing);
+        assert_eq!(inspect(&format!("{hidden}\n{editor}")).state, EditorState::EditorReady);
     }
 
     #[test]
