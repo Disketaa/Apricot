@@ -208,6 +208,7 @@ export const sendMeituPreviewTouch = (
   y: number
 ) => invoke<number | null>("meitu_preview_touch", { id, action, x, y });
 export interface ReplayStepProgress {
+  inputAttempt: number | null;
   retryCount: number;
   retryMs: number;
   stableMs: number | null;

@@ -59,6 +59,7 @@ import {
   waitForMacroFrameQueue,
 } from "./macroTimeline";
 import { MacroTimeline } from "./MacroTimelineView";
+import { emptyPreview, updatePreview } from "./playbackPreview";
 import { useMeituLiveCapture } from "./useMeituLiveCapture";
 import {
   Area,
@@ -153,6 +154,7 @@ export const MeituMacroPanel: React.FC = () => {
   const macro = selected ?? emptyMacro();
   const [choosing, choose] = useState<string | null>(null);
   const [phase, setPhase] = useState<ReplayStepProgress | null>(null);
+  const [preview, setPreview] = useState(emptyPreview);
 
   const setMacro = (update: (previous: Macro) => Macro) => {
     if (!selectedId) return;
@@ -249,10 +251,13 @@ export const MeituMacroPanel: React.FC = () => {
   const [replayCompletedIds, setReplayCompletedIds] = useState<string[] | null>(null);
   const activeReplayRow = useRef<HTMLDivElement>(null);
   const [focusedStepId, setFocusedStepId] = useState<string | null>(null);
+  const [timelineStepId, setTimelineStepId] = useState<string | null>(null);
   useEffect(() => {
     if (replayStepId)
       activeReplayRow.current?.scrollIntoView({ block: "nearest", behavior: "smooth" });
-  }, [replayStepId]);
+    else if (timelineStepId)
+      activeReplayRow.current?.scrollIntoView({ block: "nearest", behavior: "instant" });
+  }, [replayStepId, timelineStepId]);
   useEffect(() => {
     setReplayCompletedIds(null);
     setFocusedStepId(null);
@@ -338,13 +343,6 @@ export const MeituMacroPanel: React.FC = () => {
         else choose(null);
       }}
     />
-  ) : phase && activeWait ? (
-    <Area
-      ratio={macro.width / macro.height}
-      mode={activeWait.mode}
-      initial={activeWait.region}
-      progress={(phase.stableMs ?? 0) / activeWait.stabilityMs}
-    />
   ) : null;
   const timelineEvents = useRef(new EventTarget());
   useEffect(() => {
@@ -380,19 +378,16 @@ export const MeituMacroPanel: React.FC = () => {
   const [editingStepId, setEditingStepId] = useState<string | null>(null);
   const [editingName, setEditingName] = useState("");
   const [hoveredStepId, setHoveredStepId] = useState<string | null>(null);
-  const [timelineStepId, setTimelineStepId] = useState<string | null>(null);
-  const highlightedStep = replayStepId ?? hoveredStepId ?? timelineStepId;
+  const highlightedStep = replayStepId ?? hoveredStepId ?? timelineStepId ?? focusedStepId;
+  const enabledIndices = macro.steps.flatMap((step, index) => (step.enabled ? [index] : []));
   const waitRegions =
     !target &&
+    !replaying &&
+    sessionMode !== "preview" &&
     !openingMode &&
     macro.steps.map((step) => {
       const wait = step.wait;
-      if (
-        !wait?.region ||
-        (wait.mode !== "change" && wait.mode !== "result") ||
-        (phase && replayStepId === step.id)
-      )
-        return null;
+      if (!wait?.region || (wait.mode !== "change" && wait.mode !== "result")) return null;
       return (
         <div
           key={step.id}
@@ -656,6 +651,9 @@ export const MeituMacroPanel: React.FC = () => {
               { ...action, delayMs: 0 },
             ],
           }));
+          setHoveredStepId(null);
+          setTimelineStepId(null);
+          setFocusedStepId(action.id);
           saveActionFrame(scenarioId, action.id, before, generation, action);
         } catch (e) {
           setError(String(e));
@@ -715,11 +713,15 @@ export const MeituMacroPanel: React.FC = () => {
     }
     const actionIds = macro.steps.filter((step) => step.enabled).map((step) => step.id);
     setReplayCompletedIds([]);
+    setPreview(emptyPreview);
+    setHoveredStepId(null);
+    setTimelineStepId(null);
     setFocusedStepId(null);
     cancelReplay.current = false;
     recordingRef.current = true;
     setBusy(true);
     setError("");
+    let listening = true;
     try {
       console.log("[Apricot][scenario] запуск сценария:", steps.length, "шагов");
       await waitPreviewSettled(liveCapture.canvas.current);
@@ -730,22 +732,27 @@ export const MeituMacroPanel: React.FC = () => {
       await replayMeituMacro(steps, macro.width, macro.height, {
         captureSessionId: liveCapture.sessionId.current,
         onStep: (progress) => {
+          if (!listening) return;
           const { index, completed } = progress;
-          setPhase(!completed && progress.frameWaitMs !== null ? progress : null);
           if (cancelReplay.current) {
             if (index === 0 && !completed) void cancelMeituReplay().catch(() => undefined);
             return;
           }
           const id = actionIds[index];
           if (!id) return;
+          setPreview((current) => updatePreview(current, progress));
+          if (progress.inputAttempt !== null) return;
+          setPhase(!completed && progress.frameWaitMs !== null ? progress : null);
           if (completed) setReplayCompletedIds((ids) => [...(ids ?? []), id]);
           else setReplayStepId(id);
         },
       });
     } catch (e) {
+      setPreview(emptyPreview);
       console.error("[Apricot][scenario] сценарий не выполнился:", e);
       setError(String(e));
     } finally {
+      listening = false;
       setPhase(null);
       setReplayStepId(null);
       try {
@@ -758,6 +765,7 @@ export const MeituMacroPanel: React.FC = () => {
         );
       }
       setReplayCompletedIds(null);
+      setPreview(emptyPreview);
       setReplaying(false);
       recordingRef.current = false;
       setBusy(false);
@@ -988,7 +996,11 @@ export const MeituMacroPanel: React.FC = () => {
                       {macro.steps.map((step) => (
                         <div
                           key={step.id}
-                          ref={replayStepId === step.id ? activeReplayRow : undefined}
+                          ref={
+                            (replayStepId ?? timelineStepId) === step.id
+                              ? activeReplayRow
+                              : undefined
+                          }
                           data-playback-state={playbackState(step.id)}
                           data-timeline-current={
                             (timelineStepId === step.id && !hoveredStepId) || undefined
@@ -1195,6 +1207,7 @@ export const MeituMacroPanel: React.FC = () => {
                   <MacroTimeline
                     onCurrentAction={(id) => {
                       choose(null);
+                      setHoveredStepId(null);
                       setTimelineStepId(id);
                       setFocusedStepId(null);
                     }}
@@ -1208,10 +1221,12 @@ export const MeituMacroPanel: React.FC = () => {
                     imageHeight={macro.height}
                     focusActionId={replayStepId ?? focusedStepId}
                     playbackStepId={replayStepId}
-                    highlightedActionId={hoveredStepId ?? timelineStepId}
+                    highlightedActionId={highlightedStep}
                     completedStepIds={replayCompletedIds}
-                    onFrame={(id) =>
-                      timelineEvents.current.dispatchEvent(new CustomEvent("frame", { detail: id }))
+                    onFrame={(id, hover) =>
+                      timelineEvents.current.dispatchEvent(
+                        new CustomEvent("frame", { detail: { id, hover } })
+                      )
                     }
                   />
                 </section>
@@ -1249,6 +1264,8 @@ export const MeituMacroPanel: React.FC = () => {
                         onClick={() => {
                           if (replaying) {
                             cancelReplay.current = true;
+                            setPreview(emptyPreview);
+                            setPhase(null);
                             void cancelMeituReplay().catch((cancelError: unknown) =>
                               setError(String(cancelError))
                             );
@@ -1273,13 +1290,18 @@ export const MeituMacroPanel: React.FC = () => {
                             disabled: !step.enabled,
                             playbackState: playbackState(step.id),
                             delayMs: 0,
-                            ...(step.type === "swipe"
-                              ? { durationMs: Math.min(step.durationMs, 500) }
-                              : {}),
+                            ...(step.type === "swipe" ? { durationMs: step.durationMs } : {}),
                           }))}
-                          highlightedId={
-                            replayStepId ??
-                            (replayCompletedIds ? null : (hoveredStepId ?? timelineStepId))
+                          highlightedId={highlightedStep}
+                          inputs={preview.inputs.map((input) => ({
+                            ...input,
+                            index: enabledIndices[input.index],
+                          }))}
+                          onInputEnd={(key) =>
+                            setPreview((current) => ({
+                              ...current,
+                              inputs: current.inputs.filter((input) => input.key !== key),
+                            }))
                           }
                           playing={sessionMode === "preview"}
                           preserveBrightnessWhenDisabled
@@ -1296,6 +1318,39 @@ export const MeituMacroPanel: React.FC = () => {
                         />
                         {waitRegions}
                         <WaitTransition>{overlay}</WaitTransition>
+                        {preview.regions.map(({ index, retry, stableMs, completed }) => {
+                          const step = macro.steps[enabledIndices[index]];
+                          const wait = step?.wait;
+                          if (!wait?.region) return null;
+                          return (
+                            <div
+                              key={step.id}
+                              className="pointer-events-none absolute inset-0 z-30"
+                              data-wait-complete={completed || undefined}
+                              onAnimationEnd={(event) => {
+                                if (completed && event.target === event.currentTarget)
+                                  setPreview((current) => ({
+                                    ...current,
+                                    regions: current.regions.filter(
+                                      (region) => region.index !== index
+                                    ),
+                                  }));
+                              }}
+                            >
+                              <Area
+                                ratio={macro.width / macro.height}
+                                mode={wait.mode}
+                                initial={wait.region}
+                                retry={retry}
+                                confirmed={stableMs !== null || completed}
+                                completed={completed}
+                                progress={
+                                  completed ? 1 : Math.min(1, (stableMs ?? 0) / wait.stabilityMs)
+                                }
+                              />
+                            </div>
+                          );
+                        })}
                         {openingMode && startupProgress && (
                           <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
                             <div className="flex w-3/5 min-w-40 flex-col gap-2 rounded-[12px] border border-white/[0.10] bg-[#1C1C1E]/85 p-3 backdrop-blur-xl">
@@ -1324,12 +1379,14 @@ export const MeituMacroPanel: React.FC = () => {
                         events={timelineEvents.current}
                         points={macro.steps.map((step) => ({
                           id: step.id,
+                          pressed:
+                            step.type === "tap" && timelineStepId === step.id && !hoveredStepId,
                           x: step.x,
                           y: step.y,
                           ...(step.type === "swipe" ? { x2: step.x2, y2: step.y2 } : {}),
                           disabled: !step.enabled,
                         }))}
-                        highlightedId={hoveredStepId ?? timelineStepId}
+                        highlightedId={highlightedStep}
                       >
                         {waitRegions}
                         <WaitTransition>{overlay}</WaitTransition>

@@ -156,6 +156,7 @@ export const defaultWait = (ms = 0): ActionWait => ({
   stabilityMs: 1500,
   timeoutMs: 5000,
 });
+export const MAX_ADAPTIVE_TIMEOUT_MS = 60_000;
 export const minTimeout = (wait: ActionWait) =>
   wait.mode === "result" ? (Math.floor(wait.stabilityMs / 1000) + 1) * 1000 : 1000;
 export function limitWait(wait: ActionWait): ActionWait {
@@ -171,7 +172,10 @@ export function limitWait(wait: ActionWait): ActionWait {
   };
   return {
     ...bounded,
-    timeoutMs: Math.max(minTimeout(bounded), Math.min(15000, Math.round(wait.timeoutMs))),
+    timeoutMs: Math.max(
+      minTimeout(bounded),
+      Math.min(MAX_ADAPTIVE_TIMEOUT_MS, Math.round(wait.timeoutMs))
+    ),
   };
 }
 export function migrateWait<T extends Macro>(macro: T): T {

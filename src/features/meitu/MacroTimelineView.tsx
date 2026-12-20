@@ -1,3 +1,4 @@
+import { STUDIO_ACCENTS } from "@shared/tokens/studioAccent";
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { SquareDashed } from "lucide-react";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
@@ -5,6 +6,13 @@ import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "re
 import type { MacroAction } from "./macroModel";
 import { frameAtTime, type MacroFrameMetadata } from "./macroTimeline";
 import { projectMacroTimeline } from "./macroTimelineProjection";
+
+function waitColor(action: MacroAction) {
+  if (!action.enabled) return undefined;
+  if (action.wait?.mode === "change") return STUDIO_ACCENTS.sky;
+  if (action.wait?.mode === "result") return STUDIO_ACCENTS.mint;
+  return undefined;
+}
 
 interface Props {
   initialDelayMs?: number;
@@ -19,7 +27,7 @@ interface Props {
   playbackStepId?: string | null;
   highlightedActionId?: string | null;
   completedStepIds?: string[] | null;
-  onFrame: (id: string | null) => void;
+  onFrame: (id: string | null, hover?: MacroFrameMetadata[]) => void;
   onCurrentAction: (id: string | null) => void;
 }
 
@@ -61,7 +69,7 @@ export const MacroTimeline: React.FC<Props> = ({
   const pendingTime = useRef(0);
   const activePointer = useRef<number | null>(null);
   const animation = useRef<number | null>(null);
-  const lastFrame = useRef<string | null>(null);
+  const lastFrame = useRef<string | null | undefined>(null);
   const zoomAnchor = useRef<{ seconds: number; x: number } | null>(null);
   const manuallyZoomed = useRef(false);
   const [time, setTime] = useState(0);
@@ -69,16 +77,12 @@ export const MacroTimeline: React.FC<Props> = ({
   const [scale, setScale] = useState(48);
   const [viewportWidth, setViewportWidth] = useState(0);
   const duration = projection.duration;
-  // Layout must cover every rendered mark, including disabled actions and
-  // manual frames that sit beyond the computed execution duration.
+  // Only deliberately positioned manual frames can extend the ruler.
   const extent = Math.max(
     duration,
-    ...projection.frames.map((f) => f.timelineMs),
-    ...projection.actions.map(
-      (a) => (a.timelineMs ?? 0) + (a.type === "swipe" ? Math.min(a.durationMs, 500) : 0)
-    )
+    ...projection.frames.filter((frame) => frame.kind === "manual").map((frame) => frame.timelineMs)
   );
-  const width = Math.max(viewportWidth, SEGMENT_WIDTH, (extent / 1000) * scale + 48);
+  const width = Math.max(viewportWidth, (extent / 1000) * scale + 48);
   const virtual = useVirtualizer({
     count: Math.ceil(width / SEGMENT_WIDTH),
     getScrollElement: () => scroller.current,
@@ -163,22 +167,26 @@ export const MacroTimeline: React.FC<Props> = ({
       });
     setTime(next);
     if (playhead.current) playhead.current.style.left = `${(next / 1000) * scale}px`;
-    const id = frameAtTime(projection.frames, next)?.id ?? null;
-    if (id !== lastFrame.current) {
-      lastFrame.current = id;
-      onFrameRef.current(id);
+    if (!disabled) {
+      const target =
+        projection.frames.find(
+          (frame) => frame.kind === "afterAction" && frame.actionId === action.id
+        ) ?? frameAtTime(projection.frames, next);
+      // The first scrub must interrupt even a hover headed for the same frame.
+      lastFrame.current = undefined;
+      onFrameRef.current(target?.id ?? null, projection.frames);
     }
-  }, [focusActionId, projection, displayedActions, scale]);
+  }, [focusActionId, projection, displayedActions, scale, disabled]);
 
   const move = (clientX: number) => {
     const element = scroller.current;
     if (!element) return;
     const bounds = element.getBoundingClientRect();
     const visibleX = Math.max(bounds.left, Math.min(bounds.left + element.clientWidth, clientX));
-    pendingTime.current =
-      (Math.max(0, Math.min(Math.max(0, width - 2), visibleX - bounds.left + element.scrollLeft)) /
-        scale) *
-      1000;
+    pendingTime.current = Math.min(
+      extent,
+      (Math.max(0, visibleX - bounds.left + element.scrollLeft) / scale) * 1000
+    );
     if (animation.current !== null) return;
     animation.current = requestAnimationFrame(() => {
       animation.current = null;
@@ -261,7 +269,11 @@ export const MacroTimeline: React.FC<Props> = ({
                 data-highlighted={
                   action.id === (playbackStepId ?? highlightedActionId) || undefined
                 }
-                style={{ left: (start / 1000) * scale, width: ((end - start) / 1000) * scale }}
+                style={{
+                  left: (start / 1000) * scale,
+                  width: ((end - start) / 1000) * scale,
+                  backgroundColor: waitColor(action),
+                }}
               />
             );
           })}
@@ -270,7 +282,11 @@ export const MacroTimeline: React.FC<Props> = ({
             const end = Math.min(start + SEGMENT_WIDTH, width);
             const firstTick = Math.ceil(start / scale / tickStep) * tickStep;
             const ticks = [];
-            for (let n = Math.round(firstTick / tickStep); n * tickStep * scale < end; n++)
+            for (
+              let n = Math.round(firstTick / tickStep);
+              n * tickStep * scale < end && n * tickStep <= extent / 1000;
+              n++
+            )
               ticks.push(Number((n * tickStep).toPrecision(8)));
             return (
               <div
@@ -294,13 +310,18 @@ export const MacroTimeline: React.FC<Props> = ({
                   );
                   const showCount =
                     sameTime.length > 1 && sameTime[sameTime.length - 1]?.id === action.id;
+                  const color =
+                    waitColor(action) ??
+                    (showCount ? sameTime.map(waitColor).find(Boolean) : undefined);
                   const groupHighlighted = sameTime.some(
                     (item) => item.id === (playbackStepId ?? highlightedActionId)
                   );
                   const highlighted = action.id === (playbackStepId ?? highlightedActionId);
                   const delayWidth = (action.enabled ? action.delayMs / 1000 : 0) * scale;
                   const swipeWidth =
-                    action.type === "swipe" ? (Math.min(action.durationMs, 500) / 1000) * scale : 0;
+                    action.enabled && action.type === "swipe"
+                      ? (Math.min(action.durationMs, 500) / 1000) * scale
+                      : 0;
                   const coordinates =
                     action.type === "swipe"
                       ? `: (${Math.round(action.x * imageWidth)}, ${Math.round(action.y * imageHeight)}) → (${Math.round(action.x2 * imageWidth)}, ${Math.round(action.y2 * imageHeight)})`
@@ -319,7 +340,8 @@ export const MacroTimeline: React.FC<Props> = ({
                               ? "pending"
                               : undefined
                       }
-                      style={{ left: x - start, width: delayWidth + swipeWidth }}
+                      data-adaptive={color ? true : undefined}
+                      style={{ left: x - start, width: delayWidth + swipeWidth, color }}
                       title={`${index + 1}. ${action.name}${coordinates}`}
                     >
                       {swipeWidth > 0 && (
@@ -358,7 +380,7 @@ export const MacroTimeline: React.FC<Props> = ({
           <div
             ref={playhead}
             className="macro-timeline__playhead"
-            style={{ left: (time / 1000) * scale }}
+            style={{ left: (Math.min(time, extent) / 1000) * scale }}
           />
         </div>
       </div>

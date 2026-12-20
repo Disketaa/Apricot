@@ -7,7 +7,7 @@ import { StudioInfoPopover, StudioKnob } from "@shared/ui";
 import { Repeat2, Timer } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
-import { minTimeout } from "./macroModel";
+import { MAX_ADAPTIVE_TIMEOUT_MS, minTimeout } from "./macroModel";
 const modes = [
   { value: "immediate", label: "Сразу" },
   { value: "fixed", label: "Задержка" },
@@ -126,7 +126,7 @@ export function WaitKnob({ wait, change }: { wait: ActionWait; change: (w: Actio
       accent={wait.mode === "change" ? "sky" : wait.mode === "result" ? "mint" : "apricot"}
       value={adaptive ? wait.timeoutMs : wait.mode === "fixed" ? wait.fixedMs : 0}
       min={adaptive ? minTimeout(wait) : 0}
-      max={adaptive ? 15000 : 30000}
+      max={adaptive ? MAX_ADAPTIVE_TIMEOUT_MS : 30000}
       step={adaptive ? 1000 : 250}
       onChange={(value) =>
         change(
@@ -146,6 +146,9 @@ export function Area({
   finish,
   post,
   progress,
+  retry,
+  confirmed,
+  completed,
   quiet,
 }: {
   ratio: number;
@@ -154,10 +157,14 @@ export function Area({
   finish?: (r?: WaitRegion) => void;
   post?: boolean;
   progress?: number;
+  retry?: number;
+  confirmed?: boolean;
+  completed?: boolean;
   quiet?: boolean;
 }) {
   const [draft, set] = useState(initial);
   const box = finish ? draft : initial;
+  const label = completed ? "Готово" : confirmed ? "Стабилизация" : "Жду";
   const original = useRef(initial);
   const outside = useRef(false);
   const drag = useRef<((x: number, y: number) => void) | null>(null);
@@ -250,6 +257,7 @@ export function Area({
           <div
             data-handle="move"
             data-quiet={quiet || undefined}
+            data-confirmed={confirmed || undefined}
             className="wait-region absolute cursor-move"
             style={{
               left: box.x * 100 + "%",
@@ -259,6 +267,9 @@ export function Area({
               boxShadow: finish ? "0 0 0 100vmax " + colors.canvas + "55" : undefined,
             }}
           >
+            {!!retry && (
+              <span key={retry} className="wait-retry pointer-events-none absolute inset-0" />
+            )}
             <svg
               className="absolute inset-0 pointer-events-none size-full overflow-visible"
               aria-hidden="true"
@@ -277,15 +288,15 @@ export function Area({
                 <span
                   className="wait-badge"
                   role="status"
-                  aria-label="Жду"
+                  aria-label={label}
                   style={{ backgroundColor: colors.canvas + "A6" }}
                 >
                   <span
                     style={{ color: `color-mix(in srgb, currentColor 60%, ${colors.textPrimary})` }}
                   >
-                    Жду
+                    {label}
                   </span>
-                  <span aria-hidden="true">•••</span>
+                  <span aria-hidden="true">{confirmed ? "✓" : "•••"}</span>
                 </span>
               </div>
             )}
@@ -305,8 +316,8 @@ export function Area({
               ))
             ) : (
               <div
-                className="h-1 bg-current motion-safe:transition-all"
-                style={{ width: 100 * (progress ?? 0) + "%" }}
+                className="h-1 origin-left bg-current motion-safe:transition-transform motion-safe:duration-200 ease-linear"
+                style={{ transform: "scaleX(" + (progress ?? 0) + ")" }}
               />
             )}
           </div>

@@ -4772,6 +4772,7 @@ impl ProjectReplayProgress {
 #[derive(Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ReplayStepProgress {
+    input_attempt: Option<u64>,
     index: usize,
     completed: bool,
     project_worker: Option<usize>,
@@ -4958,8 +4959,9 @@ pub async fn replay_meitu_macro(
             {
                 return Err("Некорректный шаг макроса".into());
             }
-            if project_progress.is_none() {
+            let report_input = |input_attempt| {
                 let _ = step_progress.send(ReplayStepProgress {
+                    input_attempt,
                     index,
                     completed: false,
                     project_worker,
@@ -4968,6 +4970,9 @@ pub async fn replay_meitu_macro(
                     delay_ms: None,
                     frame_wait_ms: None, stable_ms: None, retry_count: 0, retry_ms: 0,
                 });
+            };
+            if project_progress.is_none() {
+                report_input(None);
             }
             let delay = Duration::from_millis(step.delay_ms);
             let started = Instant::now();
@@ -5026,6 +5031,13 @@ pub async fn replay_meitu_macro(
             let clock = Instant::now();
             if replay.cancelled() { return Ok(()) }
             let (mut retry_count, mut retry_ms) = (0, 0);
+            let mut attempt = 0;
+            let mut dispatch = || {
+                if project_worker.is_none() && project_progress.is_none() {
+                    attempt += 1;
+                    report_input(Some(attempt));
+                }
+            };
             let result = run_step(
                 adaptive,
                 |region| meitu_live_capture::observe_region(frame, region, &mut sequence),
@@ -5033,6 +5045,7 @@ pub async fn replay_meitu_macro(
                     let input_started = Instant::now();
                     let input_result = match step.step_type.as_deref() {
                         None | Some("tap") => {
+                            dispatch();
                             adb_tap_rel(&adb, frame, step.x, step.y).map(|(abs_x, abs_y)| {
                                 diag(&format!(
                                     "replay tap: frame={frame:?} rel=({:.3}, {:.3}) abs=({abs_x}, {abs_y})",
@@ -5050,6 +5063,7 @@ pub async fn replay_meitu_macro(
                             if !valid_coord(x2) || !valid_coord(y2) || !(50..=5000).contains(&duration_ms) {
                                 return Err("Некорректный шаг макроса".into());
                             }
+                            dispatch();
                             adb_swipe_rel(&adb, frame, step.x, step.y, x2, y2, duration_ms).map(|()| {
                                 diag(&format!(
                                     "replay swipe: frame={frame:?} rel=({:.3}, {:.3})->({x2:.3}, {y2:.3}) abs={:?}->{:?} duration_ms={duration_ms}",
@@ -5089,6 +5103,7 @@ pub async fn replay_meitu_macro(
                     retry_ms = duration;
                     if project_progress.is_none() {
                         let _ = step_progress.send(ReplayStepProgress {
+                            input_attempt: None,
                             index, completed: false, project_worker, run_id: run_id.clone(),
                             input_ms: None, delay_ms: None, frame_wait_ms: Some(elapsed), stable_ms, retry_count, retry_ms,
                         });
@@ -5115,6 +5130,7 @@ pub async fn replay_meitu_macro(
             eprintln!("[macro.perf] worker={project_worker:?} step={} geometry_ms={geometry_ms} wake_ms=0 input_ms={input_ms} frame_wait_ms={adaptive_ms} retries={retry_count} retry_ms={retry_ms} delay_ms={delay_ms} total_ms={}", index+1, step_started.elapsed().as_millis());
             if project_progress.is_none() {
                 let _ = step_progress.send(ReplayStepProgress {
+                    input_attempt: None,
                     index,
                     completed: true,
                     project_worker,

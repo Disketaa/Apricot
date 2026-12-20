@@ -530,6 +530,61 @@
   border-radius: 8px;
   box-shadow: 0 0 0 1px #fb9f3a90;
 }
+.studio-input {
+  animation: studio-input-out 180ms ease-out var(--travel) forwards;
+}
+@keyframes studio-input-out {
+  to {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .studio-input[data-swipe] .studio-gesture-line {
+    animation: studio-trail var(--travel) linear;
+  }
+  .studio-input[data-swipe] .studio-gesture-point {
+    animation: studio-swipe var(--travel) linear forwards;
+  }
+  .studio-gesture-point[data-pressed="true"]:not([data-neighbor]) {
+    animation: studio-press 360ms ease-out;
+  }
+  .studio-gesture-point[data-pressed="true"]::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    border-radius: inherit;
+    border: 2px solid var(--studio-accent);
+    animation: studio-ripple 280ms ease-out 80ms both;
+  }
+  @keyframes studio-trail {
+    from {
+      transform: scale(0);
+    }
+  }
+  @keyframes studio-swipe {
+    to {
+      left: var(--end-x);
+      top: var(--end-y);
+    }
+  }
+  @keyframes studio-press {
+    26% {
+      scale: 0.76;
+    }
+    70% {
+      scale: 1.12;
+    }
+  }
+  @keyframes studio-ripple {
+    from {
+      opacity: 0.65;
+    }
+    to {
+      scale: 1.9;
+      opacity: 0;
+    }
+  }
+}
 .studio-action-connector {
   stroke-dasharray: 4px 4px;
   animation: studio-action-flow 600ms linear infinite;
@@ -596,6 +651,10 @@
 .macro-timeline__action[data-playback-state="active"] .macro-timeline__diamond,
 .macro-timeline__action[data-playback-state="active"] .macro-timeline__swipe-line {
   background: #ffba68;
+}
+.macro-timeline__action[data-adaptive="true"]
+  :is(.macro-timeline__diamond, .macro-timeline__swipe-line) {
+  background: currentColor;
 }
 .macro-timeline__action[data-highlighted="true"] .macro-timeline__swipe-line {
   transform-origin: center;

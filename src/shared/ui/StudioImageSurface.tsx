@@ -1,8 +1,10 @@
 import React, { useEffect, useRef, useState } from "react";
 
+import { DESIGN_TOKENS } from "../tokens/designTokens";
 import { StudioLoadingGradient } from "./StudioLoadingGradient";
 
 export interface StudioImagePoint {
+  pressed?: boolean;
   id?: string;
   x: number;
   y: number;
@@ -16,6 +18,9 @@ export interface StudioImagePoint {
 
 // A gesture shorter than this distance (in image fractions) counts as a tap.
 const TAP_MAX_DISTANCE = 0.03;
+const pointClass =
+  "studio-gesture-point pointer-events-none absolute flex h-6 w-6 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full text-[10px] font-semibold shadow-lg ring-2 tabular-nums";
+const activePointClass = "z-10 bg-[#FB9F3A] text-[#321b05] ring-[#ffd4a2]";
 
 interface ImageGesture {
   move: (x: number, y: number) => void;
@@ -43,6 +48,8 @@ export const StudioImageSurface: React.FC<{
   disabled?: boolean;
   loading?: boolean;
   playing?: boolean;
+  inputs?: { key: string; index: number }[];
+  onInputEnd?: (key: string) => void;
   preserveBrightnessWhenDisabled?: boolean;
   liveCanvasRef?: React.Ref<HTMLCanvasElement>;
   onPoint: (x: number, y: number) => void;
@@ -54,6 +61,8 @@ export const StudioImageSurface: React.FC<{
   disabled,
   loading,
   playing,
+  inputs,
+  onInputEnd,
   preserveBrightnessWhenDisabled,
   liveCanvasRef,
   onPoint,
@@ -115,7 +124,7 @@ export const StudioImageSurface: React.FC<{
     highlightedId !== null && highlightedId !== undefined && point.id === highlightedId;
   const highlightedIndex = points.findIndex(isHighlighted);
   const isVisiblePoint = (index: number) =>
-    highlightedIndex >= 0 && Math.abs(index - highlightedIndex) <= 1;
+    !playing && highlightedIndex >= 0 && Math.abs(index - highlightedIndex) <= 1;
   return (
     <button
       ref={buttonRef}
@@ -273,6 +282,7 @@ export const StudioImageSurface: React.FC<{
         return (
           <React.Fragment key={point.id ?? index}>
             <span
+              data-pressed={(point.pressed && highlighted) || undefined}
               data-playback-state={point.playbackState}
               data-neighbor={!highlighted || undefined}
               style={{
@@ -280,10 +290,8 @@ export const StudioImageSurface: React.FC<{
                 top: `${imageRect.top + point.y * imageRect.height}%`,
                 animationDelay: `${point.playbackState === "active" ? (point.delayMs ?? 0) : 0}ms`,
               }}
-              className={`studio-gesture-point pointer-events-none absolute flex h-6 w-6 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full text-[10px] font-semibold shadow-lg ring-2 tabular-nums ${
-                highlighted
-                  ? "z-10 bg-[#FB9F3A] text-[#321b05] ring-[#ffd4a2]"
-                  : "bg-[#FB9F3A] text-[#321b05] ring-[#FB9F3A]/70"
+              className={`${pointClass} ${
+                highlighted ? activePointClass : "bg-[#FB9F3A] text-[#321b05] ring-[#FB9F3A]/70"
               } ${point.disabled || !highlighted ? "opacity-40" : ""}`}
             >
               {index + 1}
@@ -305,6 +313,68 @@ export const StudioImageSurface: React.FC<{
           </React.Fragment>
         );
       })}
+      {playing &&
+        inputs?.map(({ key, index }) => {
+          const point = points[index];
+          if (!point) return null;
+          const swipe = point.x2 !== undefined && point.y2 !== undefined;
+          const duration = swipe ? (point.durationMs ?? 300) : 180;
+          return (
+            <span
+              key={key}
+              aria-hidden="true"
+              className="studio-input pointer-events-none absolute z-40"
+              data-swipe={swipe || undefined}
+              style={
+                {
+                  left: imageRect.left + "%",
+                  top: imageRect.top + "%",
+                  width: imageRect.width + "%",
+                  height: imageRect.height + "%",
+                  "--travel": duration + "ms",
+                  "--end-x": (point.x2 ?? point.x) * 100 + "%",
+                  "--end-y": (point.y2 ?? point.y) * 100 + "%",
+                  color: DESIGN_TOKENS.colors.accent,
+                } as React.CSSProperties
+              }
+              onAnimationEnd={(event) => {
+                if (event.target === event.currentTarget) onInputEnd?.(key);
+              }}
+            >
+              {swipe && (
+                <svg
+                  className="absolute inset-0 size-full overflow-visible"
+                  viewBox="0 0 100 100"
+                  preserveAspectRatio="none"
+                >
+                  <line
+                    className="studio-gesture-line"
+                    x1={point.x * 100}
+                    y1={point.y * 100}
+                    x2={(point.x2 ?? 0) * 100}
+                    y2={(point.y2 ?? 0) * 100}
+                    style={{ transformOrigin: point.x * 100 + "% " + point.y * 100 + "%" }}
+                    stroke="currentColor"
+                    strokeWidth="2"
+                    strokeLinecap="round"
+                    vectorEffect="non-scaling-stroke"
+                  />
+                </svg>
+              )}
+              <span
+                className={`${pointClass} ${activePointClass}`}
+                data-pressed={!swipe || undefined}
+                data-playback-state="input"
+                style={{
+                  left: point.x * 100 + "%",
+                  top: point.y * 100 + "%",
+                }}
+              >
+                {index + 1}
+              </span>
+            </span>
+          );
+        })}
       {loading && <StudioLoadingGradient />}
     </button>
   );

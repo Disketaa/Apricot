@@ -6,7 +6,44 @@ import {
 } from "../src/features/meitu/macroModel.ts";
 import assert from "node:assert/strict";
 
-import { projectMacroTimeline } from "../src/features/meitu/macroTimelineProjection.ts";
+import {
+  hoverFrames,
+  projectMacroTimeline,
+} from "../src/features/meitu/macroTimelineProjection.ts";
+
+const historyFrames = Array.from({ length: 20 }, (_, i) => ({ id: String(i) }));
+assert.deepEqual(hoverFrames(historyFrames, "2", "5"), ["3", "4", "5"]);
+assert.deepEqual(hoverFrames(historyFrames, "5", "2"), ["4", "3", "2"]);
+assert.deepEqual(hoverFrames(historyFrames, "5", "5"), ["5"]);
+assert.deepEqual(hoverFrames(historyFrames, null, "2"), ["2"]);
+const jump = hoverFrames(historyFrames, "0", "19");
+assert.equal(jump.at(-1), "19");
+assert.ok(jump.length > 1 && jump.length <= 6);
+import { updatePreview, emptyPreview } from "../src/features/meitu/playbackPreview.ts";
+
+const start = { index: 0, completed: false, inputAttempt: null, frameWaitMs: null, stableMs: null };
+const press = { ...start, inputAttempt: 1 };
+const observing = { ...start, frameWaitMs: 100 };
+const retry = { ...start, inputAttempt: 2 };
+const preview = (...events) => events.reduce(updatePreview, emptyPreview);
+assert.deepEqual(preview(start), emptyPreview);
+assert.equal(preview(press).regions.length, 0);
+const repeated = preview(press, observing, retry);
+assert.deepEqual(
+  repeated.inputs.map((input) => input.key),
+  ["0-1", "0-2"]
+);
+assert.equal(repeated.regions[0].retry, 1);
+const stable = { ...observing, stableMs: 200 };
+const reset = preview(press, observing, retry, stable, { ...stable, stableMs: 0 });
+assert.equal(reset.inputs.length, 2);
+assert.equal(reset.regions[0].stableMs, 0);
+assert.equal(
+  preview(press, observing, { ...observing, completed: true }, { ...start, index: 1 }).regions[0]
+    .completed,
+  true
+);
+assert.equal(preview(press, { ...observing, completed: true }).regions.length, 0);
 
 const tap = (id, delayMs, enabled = true) => ({
   id,
@@ -70,7 +107,8 @@ assert.deepEqual(
   [12000, 1000]
 );
 swapped.steps[0].wait.mode = "result";
-assert.equal(plan(swapped).duration, 1750);
+assert.equal(plan(swapped).duration, 6750);
+assert.equal(plan(swapped).actions[1].timelineMs, 5750);
 assert.equal(enabledSteps(swapped)[1].delayMs, 0);
 
 assert.equal(migrated.steps[0].wait.timeoutMs, 5000);
@@ -81,12 +119,21 @@ const retries = limitWait({ ...oldWait, retryCount: 12, retryIntervalMs: 720 });
 assert.equal(retries.retryCount, 10);
 assert.equal(retries.retryIntervalMs, 500);
 const configured = { ...swapped, steps: [{ ...swapped.steps[0], wait: retries }] };
+assert.equal(plan(configured).duration, 5750);
+const trimmed = projectMacroTimeline(
+  [{ ...tap("last", 0), timelineMs: 200, wait: { ...oldWait, timeoutMs: 1500 } }],
+  [{ ...manual, kind: "recording" }]
+);
+assert.equal(trimmed.frames[0].timelineMs, 1500);
 assert.deepEqual(enabledSteps(JSON.parse(JSON.stringify(configured)))[0].wait, retries);
 assert.equal(
   plan(configured).duration,
   plan({ ...configured, steps: [{ ...configured.steps[0], wait: oldWait }] }).duration
 );
-assert.equal(limitWait({ ...migrated.steps[0].wait, timeoutMs: 30000 }).timeoutMs, 15000);
+for (const mode of ["change", "result"]) {
+  assert.equal(limitWait({ ...oldWait, mode, timeoutMs: 30000 }).timeoutMs, 30000);
+  assert.equal(limitWait({ ...oldWait, mode, timeoutMs: 61000 }).timeoutMs, 60000);
+}
 assert.equal(
   limitWait({ ...migrated.steps[0].wait, mode: "result", timeoutMs: 1000, stabilityMs: 3000 })
     .timeoutMs,

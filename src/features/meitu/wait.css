@@ -57,6 +57,42 @@
   }
 }
 
+.wait-region[data-confirmed] rect {
+  stroke-dasharray: none;
+}
+.wait-region[data-confirmed] .wait-badge > :last-child {
+  animation: none;
+}
+[data-wait-complete] {
+  animation: wait-complete 320ms ease-out forwards;
+}
+@keyframes wait-complete {
+  45% {
+    opacity: 1;
+  }
+  to {
+    opacity: 0;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .wait-retry,
+  .wait-region[data-confirmed]::after {
+    content: "";
+    position: absolute;
+    inset: 0;
+    pointer-events: none;
+    background: currentColor;
+    animation: wait-pulse 320ms ease-out both;
+  }
+  @keyframes wait-pulse {
+    from {
+      opacity: 0.3;
+    }
+    to {
+      opacity: 0;
+    }
+  }
+}
 .wait-badge-anchor {
   container-type: size;
   overflow: hidden;

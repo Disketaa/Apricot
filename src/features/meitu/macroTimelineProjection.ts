@@ -1,6 +1,18 @@
 import type { MacroAction } from "./macroModel";
 import type { MacroFrameMetadata } from "./macroTimeline";
 
+// Sample by frame order so actions sharing a projected timestamp remain reachable.
+export function hoverFrames(frames: MacroFrameMetadata[], from: string | null, to: string) {
+  const start = frames.findIndex((frame) => frame.id === from);
+  const end = frames.findIndex((frame) => frame.id === to);
+  if (start < 0 || end < 0 || start === end) return [to];
+  const count = Math.min(6, Math.abs(end - start));
+  return Array.from(
+    { length: count },
+    (_, i) => frames[start + Math.round(((end - start) * (i + 1)) / count)].id
+  );
+}
+
 /**
  * Project snapshots onto playback timing without changing their recorded
  * timestamps. Computed execution time is derived from action delays (enabled
@@ -20,16 +32,17 @@ export const projectMacroTimeline = (
     const position = elapsed;
     if (action.enabled && action.type === "swipe") elapsed += Math.min(action.durationMs, 500);
     positions.set(action.id, elapsed);
-    const delayMs = action.wait
-      ? action.wait.mode === "fixed"
-        ? action.wait.fixedMs
-        : 0
-      : action.delayMs;
+    const wait = action.wait;
+    let delayMs = action.delayMs;
+    if (wait) {
+      delayMs =
+        wait.mode === "immediate" ? 0 : wait.mode === "fixed" ? wait.fixedMs : wait.timeoutMs;
+    }
     if (action.enabled && action.wait) elapsed += delayMs;
     return { ...action, delayMs, timelineMs: position };
   });
   // Stretch recorded intervals onto the edited timeline without moving the
-  // action markers. Keep the final processing frames after the last input.
+  // action markers. Recording samples cannot extend the scenario.
   const anchors = actions
     .flatMap((action, index) =>
       action.enabled && action.timelineMs !== undefined
@@ -51,7 +64,7 @@ export const projectMacroTimeline = (
   const projectedFrames = frames
     .flatMap((frame) => {
       if (frame.kind === "recording") {
-        return [{ ...frame, timelineMs: recordingTime(frame.timelineMs) }];
+        return [{ ...frame, timelineMs: Math.min(elapsed, recordingTime(frame.timelineMs)) }];
       }
       if (!frame.actionId) return [{ ...frame }];
       const position = positions.get(frame.actionId);

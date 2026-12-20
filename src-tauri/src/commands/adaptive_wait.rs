@@ -102,7 +102,7 @@ impl Detector {
         self.changed.map(|_| now - self.since)
     }
     pub fn observe(&mut self, wait: Wait, now: u64, fresh: Option<Sample>) -> Result<bool, String> {
-        if now >= wait.timeout_ms.clamp(1000, 15000) {
+        if now >= wait.timeout_ms.clamp(1000, 60_000) {
             return Err(if self.changed.is_none() {
                 "область не изменилась"
             } else {
@@ -192,7 +192,7 @@ pub fn replay(
             if cancelled()? {
                 return Ok(None);
             }
-            if clock() - start >= w.timeout_ms.clamp(1000, 15000) {
+            if clock() - start >= w.timeout_ms.clamp(1000, 60_000) {
                 continue;
             }
             retries += 1;
@@ -453,6 +453,15 @@ mod tests {
                 .contains("стабилизировалась")
         );
     }
+    #[test]
+    fn adaptive_timeout_caps_at_one_minute() {
+        let mut w = wait();
+        w.timeout_ms = 61_000;
+        let mut d = Detector::new(image(0));
+        assert!(!d.observe(w, 59_999, None).unwrap());
+        assert!(d.observe(w, 60_000, None).is_err());
+    }
+
     #[test]
     fn change_needs_confirmation() {
         let mut d = Detector::new(image(0));
