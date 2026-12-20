@@ -265,143 +265,145 @@ export const Filmstrip: React.FC = () => {
           />
         </div>
       </div>
-      <div className="relative flex min-h-0 w-full flex-1 items-center gap-3 px-3">
+      <div className="relative flex min-h-0 w-full flex-1 flex-col px-3">
         <GalleryTabs />
-        {pendingImportCount > 0 && (
-          <span role="status" className="sr-only">
-            Импорт фото…
-          </span>
-        )}
-        {itemCount === 0 ? (
-          <div className="flex h-full min-w-0 flex-1 items-center px-3 text-xs text-white/45">
-            {folder === "favorites" && "Пока нет понравившихся фотографий"}
-            {folder === "processed" && "Пока нет обработанных фотографий"}
-          </div>
-        ) : (
-          <>
-            <div
-              ref={scrollRef}
-              role="listbox"
-              aria-label="Галерея фотографий"
-              aria-multiselectable="true"
-              aria-busy={pendingImportCount > 0}
-              tabIndex={0}
-              onPointerDown={() => setShowFocusOutline(false)}
-              onBlur={() => setShowFocusOutline(true)}
-              onKeyDown={(event) => {
-                if (
-                  ["ArrowLeft", "ArrowRight", "KeyA", "KeyD"].includes(event.code) &&
-                  !event.ctrlKey &&
-                  !event.metaKey &&
-                  !event.altKey
-                ) {
-                  setShowFocusOutline(false);
-                }
-                if ((event.ctrlKey || event.metaKey) && event.code === "KeyA" && !event.altKey) {
-                  event.preventDefault();
-                  selectAllPhotos();
-                }
-                if (event.key === "Delete" && deletablePhotos.length > 0) {
-                  event.preventDefault();
-                  requestDelete();
-                }
-              }}
-              className={`h-full min-w-0 flex-1 overflow-x-hidden overflow-y-auto rounded ${showFocusOutline ? "focus-visible:outline focus-visible:outline-white/40" : "outline-none"}`}
-            >
+        <div className="flex min-h-0 flex-1 items-center gap-3 pt-2">
+          {pendingImportCount > 0 && (
+            <span role="status" className="sr-only">
+              Импорт фото…
+            </span>
+          )}
+          {itemCount === 0 ? (
+            <div className="flex h-full min-w-0 flex-1 items-center px-3 text-xs text-white/45">
+              {folder === "favorites" && "Пока нет лучших фотографий"}
+              {folder === "processed" && "Пока нет обработанных фотографий"}
+            </div>
+          ) : (
+            <>
               <div
-                key={folder}
-                ref={rowRef}
-                className="gallery-folder-content relative w-full"
-                style={{ height: `${virtualizer.getTotalSize()}px` }}
+                ref={scrollRef}
+                role="listbox"
+                aria-label="Галерея фотографий"
+                aria-multiselectable="true"
+                aria-busy={pendingImportCount > 0}
+                tabIndex={0}
+                onPointerDown={() => setShowFocusOutline(false)}
+                onBlur={() => setShowFocusOutline(true)}
+                onKeyDown={(event) => {
+                  if (
+                    ["ArrowLeft", "ArrowRight", "KeyA", "KeyD"].includes(event.code) &&
+                    !event.ctrlKey &&
+                    !event.metaKey &&
+                    !event.altKey
+                  ) {
+                    setShowFocusOutline(false);
+                  }
+                  if ((event.ctrlKey || event.metaKey) && event.code === "KeyA" && !event.altKey) {
+                    event.preventDefault();
+                    selectAllPhotos();
+                  }
+                  if (event.key === "Delete" && deletablePhotos.length > 0) {
+                    event.preventDefault();
+                    requestDelete();
+                  }
+                }}
+                className={`h-full min-w-0 flex-1 overflow-x-hidden overflow-y-auto rounded ${showFocusOutline ? "focus-visible:outline focus-visible:outline-white/40" : "outline-none"}`}
               >
-                {virtualizer.getVirtualItems().flatMap((virtualItem) =>
-                  Array.from({ length: columns }, (_, column) => {
-                    const index = virtualItem.index * columns + column;
-                    if (index >= itemCount) return null;
-                    const photo = photos[index];
-                    const position = {
-                      transform: `translate(${column * (FILMSTRIP_PHOTO_SIZE + FILMSTRIP_PHOTO_GAP)}px, ${virtualItem.start}px)`,
-                    };
-                    if (!photo) {
+                <div
+                  key={folder}
+                  ref={rowRef}
+                  className="gallery-folder-content relative w-full"
+                  style={{ height: `${virtualizer.getTotalSize()}px` }}
+                >
+                  {virtualizer.getVirtualItems().flatMap((virtualItem) =>
+                    Array.from({ length: columns }, (_, column) => {
+                      const index = virtualItem.index * columns + column;
+                      if (index >= itemCount) return null;
+                      const photo = photos[index];
+                      const position = {
+                        transform: `translate(${column * (FILMSTRIP_PHOTO_SIZE + FILMSTRIP_PHOTO_GAP)}px, ${virtualItem.start}px)`,
+                      };
+                      if (!photo) {
+                        return (
+                          <div
+                            key={`pending-${index}`}
+                            aria-hidden
+                            className="pointer-events-none absolute top-0 left-0 h-[72px] w-[72px] overflow-hidden rounded-lg bg-[#2C2C2E]"
+                            style={position}
+                          >
+                            <StudioLoadingGradient bandClassName="w-[140%] via-white/[0.12]" />
+                          </div>
+                        );
+                      }
+                      const isActive = photo.id === activePhotoId;
+                      const isSelected = selected.has(photo.id);
+                      const src = photo.thumbnailPath ? convertFileSrc(photo.thumbnailPath) : null;
+                      const isCurrentProcessing =
+                        isProcessing && processingPhotoIds.includes(photo.id);
+                      const isQueued =
+                        isProcessing &&
+                        !isCurrentProcessing &&
+                        (queuedPhotoIds?.includes(photo.id) ?? !photo.processedPath);
                       return (
                         <div
-                          key={`pending-${index}`}
-                          aria-hidden
-                          className="pointer-events-none absolute top-0 left-0 h-[72px] w-[72px] overflow-hidden rounded-lg bg-[#2C2C2E]"
+                          key={photo.id}
+                          role="option"
+                          aria-selected={isSelected}
+                          aria-current={isActive ? "true" : undefined}
+                          onClick={(event) =>
+                            selectPhoto(
+                              photo.id,
+                              event.shiftKey
+                                ? "range"
+                                : event.ctrlKey || event.metaKey
+                                  ? "toggle"
+                                  : "single"
+                            )
+                          }
+                          title={`${photo.name}${photo.processedPath ? " — обработано" : ""}${photo.liked ? " — понравилось" : ""}`}
+                          className="group absolute top-0 left-0 h-[72px] w-[72px] cursor-pointer overflow-hidden rounded-lg bg-[#2C2C2E]"
                           style={position}
                         >
-                          <StudioLoadingGradient bandClassName="w-[140%] via-white/[0.12]" />
+                          {src && (
+                            <FilmstripThumbnail
+                              key={src}
+                              src={src}
+                              alt={photo.name}
+                              processing={isCurrentProcessing}
+                              queued={isQueued}
+                            />
+                          )}
+                          <div
+                            aria-hidden
+                            className={`pointer-events-none absolute inset-0 rounded-lg ring-inset transition-[box-shadow,background-color] duration-[240ms] ease-out motion-reduce:transition-none ${
+                              isActive && isSelected
+                                ? "ring-2 ring-[#FFBA68] group-hover:ring-[3px]"
+                                : isActive
+                                  ? "ring-2 ring-white/60 group-hover:ring-[3px] group-hover:ring-white/80"
+                                  : isSelected
+                                    ? "ring-2 ring-[#FB9F3A] group-hover:ring-[#FFBA68]"
+                                    : "ring-1 ring-white/[0.08] group-hover:ring-white/30"
+                            }`}
+                          />
+                          {photo.processedPath && !isCurrentProcessing && !isQueued && (
+                            <ProcessedIndicator />
+                          )}
+                          {isCurrentProcessing && <StudioLoadingGradient />}
+                          {isCurrentProcessing && (
+                            <WorkerAnimalBadge
+                              worker={Math.max(0, processingPhotoIds.indexOf(photo.id))}
+                            />
+                          )}
+                          <PhotoFavoriteIndicator liked={Boolean(photo.liked)} />
                         </div>
                       );
-                    }
-                    const isActive = photo.id === activePhotoId;
-                    const isSelected = selected.has(photo.id);
-                    const src = photo.thumbnailPath ? convertFileSrc(photo.thumbnailPath) : null;
-                    const isCurrentProcessing =
-                      isProcessing && processingPhotoIds.includes(photo.id);
-                    const isQueued =
-                      isProcessing &&
-                      !isCurrentProcessing &&
-                      (queuedPhotoIds?.includes(photo.id) ?? !photo.processedPath);
-                    return (
-                      <div
-                        key={photo.id}
-                        role="option"
-                        aria-selected={isSelected}
-                        aria-current={isActive ? "true" : undefined}
-                        onClick={(event) =>
-                          selectPhoto(
-                            photo.id,
-                            event.shiftKey
-                              ? "range"
-                              : event.ctrlKey || event.metaKey
-                                ? "toggle"
-                                : "single"
-                          )
-                        }
-                        title={`${photo.name}${photo.processedPath ? " — обработано" : ""}${photo.liked ? " — понравилось" : ""}`}
-                        className="group absolute top-0 left-0 h-[72px] w-[72px] cursor-pointer overflow-hidden rounded-lg bg-[#2C2C2E]"
-                        style={position}
-                      >
-                        {src && (
-                          <FilmstripThumbnail
-                            key={src}
-                            src={src}
-                            alt={photo.name}
-                            processing={isCurrentProcessing}
-                            queued={isQueued}
-                          />
-                        )}
-                        <div
-                          aria-hidden
-                          className={`pointer-events-none absolute inset-0 rounded-lg ring-inset transition-[box-shadow,background-color] duration-[240ms] ease-out motion-reduce:transition-none ${
-                            isActive && isSelected
-                              ? "ring-2 ring-[#FFBA68] group-hover:ring-[3px]"
-                              : isActive
-                                ? "ring-2 ring-white/60 group-hover:ring-[3px] group-hover:ring-white/80"
-                                : isSelected
-                                  ? "ring-2 ring-[#FB9F3A] group-hover:ring-[#FFBA68]"
-                                  : "ring-1 ring-white/[0.08] group-hover:ring-white/30"
-                          }`}
-                        />
-                        {photo.processedPath && !isCurrentProcessing && !isQueued && (
-                          <ProcessedIndicator />
-                        )}
-                        {isCurrentProcessing && <StudioLoadingGradient />}
-                        {isCurrentProcessing && (
-                          <WorkerAnimalBadge
-                            worker={Math.max(0, processingPhotoIds.indexOf(photo.id))}
-                          />
-                        )}
-                        <PhotoFavoriteIndicator liked={Boolean(photo.liked)} />
-                      </div>
-                    );
-                  })
-                )}
+                    })
+                  )}
+                </div>
               </div>
-            </div>
-          </>
-        )}
+            </>
+          )}
+        </div>
       </div>
     </footer>
   );

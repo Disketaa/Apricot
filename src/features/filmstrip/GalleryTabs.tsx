@@ -1,4 +1,4 @@
-import { type GalleryFolder,galleryPhotos } from "@features/photo-favorites/photoFavoritesModel";
+import { type GalleryFolder, galleryPhotos } from "@features/photo-favorites/photoFavoritesModel";
 import { StudioTab } from "@shared/ui";
 import { Folder, FolderHeart, Wand2 } from "lucide-react";
 import React, { useMemo } from "react";
@@ -6,9 +6,9 @@ import React, { useMemo } from "react";
 import { useEditorStore } from "@/store/useEditorStore";
 
 const TABS: Array<{ id: GalleryFolder; label: string; icon: typeof Folder }> = [
-  { id: "all", label: "Все фото", icon: Folder },
-  { id: "favorites", label: "Понравившиеся", icon: FolderHeart },
-  { id: "processed", label: "Обработано", icon: Wand2 },
+  { id: "all", label: "Фото", icon: Folder },
+  { id: "processed", label: "Обработанные", icon: Wand2 },
+  { id: "favorites", label: "Лучшие", icon: FolderHeart },
 ];
 
 export const GalleryTabs: React.FC = () => {
@@ -28,7 +28,7 @@ export const GalleryTabs: React.FC = () => {
     <div
       role="tablist"
       aria-label="Папки галереи"
-      className="flex shrink-0 items-end gap-1 self-stretch border-b border-white/[0.12] pr-3"
+      className="flex shrink-0 items-end gap-1 border-b border-white/[0.12]"
     >
       {TABS.map(({ id, label, icon: Icon }) => (
         <StudioTab
