@@ -185,54 +185,54 @@ export const Filmstrip: React.FC = () => {
           onConfirm={() => void confirmRestore()}
         />
       )}
-      <div
-        data-gallery-actions
-        className="absolute bottom-full left-1/2 mb-3 flex h-12 max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-4 rounded-xl border border-white/[0.12] bg-[#1C1C1E]/55 px-3 shadow-xl backdrop-blur-2xl backdrop-saturate-180"
-      >
-        <div className="flex shrink-0 items-center gap-4 text-xs font-medium text-white/60 tabular-nums">
-          <span
-            className="flex items-center gap-1 whitespace-nowrap"
-            title="Текущее фото / всего фото"
-            aria-label={`Фото ${activeIndex >= 0 ? activeIndex + 1 : 0} из ${photos.length}`}
-          >
-            <span>
-              № {activeIndex >= 0 ? activeIndex + 1 : 0} из {photos.length}
-            </span>
-          </span>
-          <span
-            className="flex items-center gap-1 whitespace-nowrap"
-            title={`Выделено фото: ${selectedIds.length}`}
-            aria-label={`Выделено фото: ${selectedIds.length}`}
-          >
-            <Images size={16} strokeWidth={1.5} aria-hidden="true" />
-            <span
-              key={selectionFlash}
-              className={selectionFlash > 0 ? "selection-count-flash" : undefined}
-            >
-              {selectedIds.length}
-            </span>
-          </span>
-        </div>
-        <div className="flex min-w-0 items-center gap-2">
-          <ProjectApplyAction />
-          <PhotoFavoriteAction />
-          <StudioIconButton
-            icon={RotateCcw}
-            label="Вернуть исходное фото"
-            variant="ghost"
-            disabled={!restorablePhotos.length}
-            onClick={requestRestore}
-          />
-          <StudioIconButton
-            icon={Trash2}
-            label="Удалить выделенные фото"
-            variant="ghost"
-            disabled={!deletablePhotos.length}
-            onClick={requestDelete}
-          />
-        </div>
-      </div>
       <div className="relative flex min-h-0 w-full flex-1 flex-col justify-end">
+        <div
+          data-gallery-actions
+          className="absolute bottom-full left-1/2 mb-2 flex h-12 max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-4 rounded-xl border border-white/[0.12] bg-[#1C1C1E]/55 px-3 shadow-xl backdrop-blur-2xl backdrop-saturate-180"
+        >
+          <div className="flex shrink-0 items-center gap-4 text-xs font-medium text-white/60 tabular-nums">
+            <span
+              className="flex items-center gap-1 whitespace-nowrap"
+              title="Текущее фото / всего фото"
+              aria-label={`Фото ${activeIndex >= 0 ? activeIndex + 1 : 0} из ${photos.length}`}
+            >
+              <span>
+                № {activeIndex >= 0 ? activeIndex + 1 : 0} из {photos.length}
+              </span>
+            </span>
+            <span
+              className="flex items-center gap-1 whitespace-nowrap"
+              title={`Выделено фото: ${selectedIds.length}`}
+              aria-label={`Выделено фото: ${selectedIds.length}`}
+            >
+              <Images size={16} strokeWidth={1.5} aria-hidden="true" />
+              <span
+                key={selectionFlash}
+                className={selectionFlash > 0 ? "selection-count-flash" : undefined}
+              >
+                {selectedIds.length}
+              </span>
+            </span>
+          </div>
+          <div className="flex min-w-0 items-center gap-2">
+            <ProjectApplyAction />
+            <PhotoFavoriteAction />
+            <StudioIconButton
+              icon={RotateCcw}
+              label="Вернуть исходное фото"
+              variant="ghost"
+              disabled={!restorablePhotos.length}
+              onClick={requestRestore}
+            />
+            <StudioIconButton
+              icon={Trash2}
+              label="Удалить выделенные фото"
+              variant="ghost"
+              disabled={!deletablePhotos.length}
+              onClick={requestDelete}
+            />
+          </div>
+        </div>
         <GalleryTabs />
         {itemCount === 0 ? (
           <div className="flex h-[88px] shrink-0 items-center rounded-lg bg-[#1C1C1E]/45 px-3 text-xs text-white/45 backdrop-blur-2xl backdrop-saturate-180">
