@@ -1,3 +1,4 @@
+import { resolveBenchmarkInputs } from "@features/benchmark/benchmarkInputs";
 import {
   type BenchmarkRunResult,
   type BenchmarkWorkerState,
@@ -10,6 +11,7 @@ import {
   getBenchmarkPreviewFrame,
   getMacroReferencePhoto,
   MAX_MEITU_WORKERS,
+  pickPhotos,
   sampleBenchmarkTelemetry,
 } from "@shared/lib/tauri";
 import { studioAccentStyle } from "@shared/tokens/studioAccent";
@@ -21,7 +23,7 @@ import {
   StudioToggle,
 } from "@shared/ui";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { Play, Smartphone, Square, X } from "lucide-react";
+import { Play, Plus, Smartphone, Square, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
@@ -82,6 +84,7 @@ export function BenchmarkWorkspace() {
   const [scenarios] = useState(loadMacros);
   const [scenarioId, setScenarioId] = useState<string | null>(null);
   const [referencePath, setReferencePath] = useState<string | null>(null);
+  const [extraSourcePaths, setExtraSourcePaths] = useState<string[]>([]);
   const [referenceError, setReferenceError] = useState("");
   const [workerCount, setWorkerCount] = useState(loadWorkerCount);
   const [photoCount, setPhotoCount] = useState(1);
@@ -103,6 +106,7 @@ export function BenchmarkWorkspace() {
   const start = () => {
     const scenario = scenarios.find((item) => item.id === scenarioId);
     if (!scenario || !referencePath || abortRef.current) return;
+    const inputPaths = resolveBenchmarkInputs(referencePath, extraSourcePaths);
     const controller = new AbortController();
     abortRef.current = controller;
     setRunning(true);
@@ -116,7 +120,7 @@ export function BenchmarkWorkspace() {
     setRunKey((key) => key + 1);
     void runBenchmark(
       scenario,
-      referencePath,
+      inputPaths,
       workerCount,
       photoCount,
       controller.signal,
@@ -139,6 +143,23 @@ export function BenchmarkWorkspace() {
 
   const cancel = () => {
     abortRef.current?.abort();
+  };
+
+  // Extra distinct source images for multi-input benchmark runs. Duplicates
+  // and the bundled reference are dropped; single-reference mode is untouched
+  // when nothing is added.
+  const addExtraPhotos = () => {
+    if (!referencePath) return;
+    void pickPhotos().then(
+      (photos) =>
+        setExtraSourcePaths((current) =>
+          resolveBenchmarkInputs(referencePath, [
+            ...current,
+            ...photos.map((photo) => photo.path),
+          ]).slice(1)
+        ),
+      () => setReferenceError("Не удалось выбрать фото.")
+    );
   };
 
   const copyReport = () => {
@@ -270,6 +291,38 @@ export function BenchmarkWorkspace() {
             ) : (
               <p className="px-1 py-2 text-xs text-white/50">Загрузка эталонного фото…</p>
             )}
+            {referencePath ? (
+              <div className="mt-2 flex flex-col gap-1">
+                <StudioButton
+                  label="Добавить фото"
+                  icon={Plus}
+                  variant="secondary"
+                  disabled={controlsDisabled}
+                  onClick={addExtraPhotos}
+                />
+                {extraSourcePaths.map((path) => (
+                  <div key={path} className="flex items-center gap-1">
+                    <span className="min-w-0 flex-1 truncate text-xs text-white/60" title={path}>
+                      {referenceFileName(path)}
+                    </span>
+                    <StudioIconButton
+                      icon={X}
+                      label="Убрать"
+                      variant="ghost"
+                      disabled={controlsDisabled}
+                      onClick={() =>
+                        setExtraSourcePaths((current) => current.filter((item) => item !== path))
+                      }
+                    />
+                  </div>
+                ))}
+                {extraSourcePaths.length ? (
+                  <span className="text-[11px] text-white/50 tabular-nums">
+                    Разных входов: {extraSourcePaths.length + 1} · фото по очереди
+                  </span>
+                ) : null}
+              </div>
+            ) : null}
           </StudioSection>
 
           <StudioSection title="Запуск" defaultOpen>
@@ -282,7 +335,15 @@ export function BenchmarkWorkspace() {
               disabled={controlsDisabled}
               onChange={setWorkerCount}
             />
-            <StudioSlider label="Фото" value={photoCount} min={1} max={100} defaultValue={1} disabled={controlsDisabled} onChange={setPhotoCount} />
+            <StudioSlider
+              label="Фото"
+              value={photoCount}
+              min={1}
+              max={100}
+              defaultValue={1}
+              disabled={controlsDisabled}
+              onChange={setPhotoCount}
+            />
             <div className="mt-2 grid grid-cols-2 gap-2">
               <StudioButton
                 label="Запустить"
@@ -516,7 +577,9 @@ function WorkerPreview({
       </div>
       {state ? (
         <div className="flex min-w-0 flex-col gap-0.5 px-1 text-[11px] text-white/60">
-          <span className="tabular-nums">Фото {state.job ?? "—"} · завершено {state.completedPhotos}</span>
+          <span className="tabular-nums">
+            Фото {state.job ?? "—"} · завершено {state.completedPhotos}
+          </span>
           <span className="truncate tabular-nums">
             {state.stage === "running" && state.actionName
               ? `Действие ${state.actionIndex}/${state.actionTotal}: ${state.actionName}`
