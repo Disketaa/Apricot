@@ -24,10 +24,10 @@
       color 200ms ease,
       box-shadow 180ms ease;
   }
-  .wait-region::before {
+  .wait-region:not([data-quiet])::before {
     animation: wait-breathe 2s ease-in-out infinite alternate;
   }
-  .wait-region rect {
+  .wait-region:not([data-quiet]) rect {
     animation: wait-dashes 1s linear infinite;
   }
   @keyframes wait-breathe {
@@ -53,6 +53,58 @@
   @starting-style {
     .wait-overlay[data-open="true"] {
       opacity: 0;
+    }
+  }
+}
+
+.wait-badge-anchor {
+  container-type: size;
+  overflow: hidden;
+}
+.wait-badge {
+  position: absolute;
+  bottom: 12px;
+  left: 50%;
+  translate: -50% 0;
+  border-radius: 8px;
+  backdrop-filter: blur(8px);
+  box-shadow: inset 0 0 0 1px color-mix(in srgb, currentColor 32%, transparent);
+  padding: 0 8px;
+  font-size: 11px;
+  line-height: 20px;
+  font-weight: 400;
+}
+.wait-badge > :last-child {
+  display: none;
+}
+@container (width < 64px) or (height < 48px) {
+  .wait-badge {
+    bottom: 50%;
+    translate: -50% 50%;
+    padding: 0 2px;
+    font-size: min(10px, 36cqw, 48cqh);
+    line-height: 1;
+  }
+  .wait-badge > :first-child {
+    display: none;
+  }
+  .wait-badge > :last-child {
+    display: block;
+  }
+}
+@media (prefers-reduced-motion: no-preference) {
+  .wait-badge {
+    animation: wait-in 160ms ease-out;
+  }
+  .wait-badge > :last-child {
+    animation: wait-dots 800ms ease-in-out infinite alternate;
+  }
+  @keyframes wait-dots {
+    from {
+      opacity: 0.45;
+    }
+    to {
+      opacity: 1;
     }
   }
 }

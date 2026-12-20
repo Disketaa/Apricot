@@ -1,4 +1,4 @@
-export type MacroFrameKind = "initial" | "afterAction" | "manual";
+export type MacroFrameKind = "initial" | "afterAction" | "manual" | "recording";
 
 export interface MacroFrame {
   id: string;
@@ -17,6 +17,9 @@ const STORE = "frames";
 const IMAGES = "images";
 const BUDGET = 100 * 1024 * 1024;
 
+const encodeCanvas = (canvas: HTMLCanvasElement) =>
+  new Promise<Blob | null>((resolve) => canvas.toBlob(resolve, "image/webp", 0.85));
+
 /** Encode the captured PNG without changing its dimensions. */
 export const encodeMacroFrame = async (bytes: Uint8Array<ArrayBuffer>): Promise<Blob> => {
   const png = new Blob([bytes], { type: "image/png" });
@@ -33,9 +36,7 @@ export const encodeMacroFrame = async (bytes: Uint8Array<ArrayBuffer>): Promise<
     const context = canvas.getContext("2d");
     if (!context) return png;
     context.drawImage(bitmap, 0, 0);
-    const encoded = await new Promise<Blob | null>((resolve) =>
-      canvas.toBlob(resolve, "image/webp", 0.85)
-    );
+    const encoded = await encodeCanvas(canvas);
     return encoded?.type === "image/webp" ? encoded : png;
   } catch {
     return png;
@@ -87,14 +88,17 @@ const enqueueStorageOperation = <T>(operation: () => Promise<T>): Promise<T> => 
 
 export const queueMacroFrame = (
   metadata: Omit<MacroFrame, "image">,
-  bytes: Uint8Array<ArrayBuffer>
+  source: Uint8Array<ArrayBuffer> | HTMLCanvasElement
 ): Promise<void> => {
   if (pendingSaves >= MAX_PENDING_SAVES) {
     return Promise.reject(new Error("Очередь сохранения снимков заполнена. Попробуйте ещё раз."));
   }
+  // Snapshot the live canvas now, before another frame can be painted.
+  const captured = source instanceof Uint8Array ? null : encodeCanvas(source);
   pendingSaves += 1;
   return enqueueStorageOperation(async () => {
-    const image = await encodeMacroFrame(bytes);
+    const image = source instanceof Uint8Array ? await encodeMacroFrame(source) : await captured;
+    if (!image) throw new Error("Не удалось сохранить кадр записи.");
     await saveMacroFrame({ ...metadata, image });
   }).finally(() => {
     pendingSaves -= 1;

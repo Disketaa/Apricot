@@ -13,7 +13,7 @@ interface StudioButtonProps {
   muted?: boolean;
   pressed?: boolean;
   alignLeft?: boolean;
-  variant?: "primary" | "secondary" | "destructive";
+  variant?: "primary" | "secondary" | "destructive" | "text";
   disabled?: boolean;
   onClick?: () => void;
 }
@@ -33,6 +33,20 @@ export const StudioButton: React.FC<StudioButtonProps> = ({
   disabled = false,
   onClick,
 }) => {
+  if (variant === "text") {
+    return (
+      <button
+        type="button"
+        disabled={disabled}
+        aria-description={description}
+        aria-pressed={pressed}
+        onClick={onClick}
+        className="flex h-6 cursor-pointer items-center rounded-md bg-current/10 px-2 text-xs font-medium leading-none text-inherit opacity-70 enabled:hover:bg-current/15 enabled:hover:opacity-100 focus-visible:opacity-100 disabled:cursor-not-allowed disabled:opacity-30 motion-safe:transition-[background-color,opacity]"
+      >
+        {label}
+      </button>
+    );
+  }
   const variantClass = disabled
     ? active
       ? "bg-[#FB9F3A]/10 text-white/40 ring-1 ring-inset ring-white/[0.08]"

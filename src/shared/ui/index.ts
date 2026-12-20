@@ -6,6 +6,7 @@ export { StudioGalleryPage } from "./StudioGalleryPage";
 export { StudioIconButton } from "./StudioIconButton";
 export type { StudioImagePoint } from "./StudioImageSurface";
 export { StudioImageSurface } from "./StudioImageSurface";
+export { StudioInfoPopover } from "./StudioInfoPopover";
 export { StudioKnob } from "./StudioKnob";
 export { StudioLoadingGradient } from "./StudioLoadingGradient";
 export { StudioResizeHandle } from "./StudioResizeHandle";

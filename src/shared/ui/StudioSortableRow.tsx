@@ -1,7 +1,7 @@
 import React from "react";
 
 interface Props {
-  label: string;
+  label: React.ReactNode;
   selected: boolean;
   disabled?: boolean;
   flush?: boolean;

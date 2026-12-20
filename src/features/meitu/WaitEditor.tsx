@@ -3,7 +3,7 @@ import "./wait.css";
 import type { ActionWait, WaitRegion } from "@shared/lib/tauri";
 import { DESIGN_TOKENS } from "@shared/tokens/designTokens";
 import { STUDIO_ACCENTS } from "@shared/tokens/studioAccent";
-import { StudioKnob } from "@shared/ui";
+import { StudioInfoPopover, StudioKnob } from "@shared/ui";
 import { useEffect, useRef, useState } from "react";
 
 import { minTimeout } from "./macroModel";
@@ -17,6 +17,40 @@ export const waitLabel = (wait?: ActionWait) =>
   modes.find((m) => m.value === wait?.mode)?.label ?? "Сразу";
 export const seconds = (n: number) =>
   (n / 1000).toLocaleString("ru-RU", { maximumFractionDigits: 2 }) + " с";
+export function WaitInfo({ wait }: { wait: ActionWait }) {
+  const adaptive = wait.mode === "change" || wait.mode === "result";
+  const accent = wait.mode === "change" ? "sky" : wait.mode === "result" ? "mint" : "apricot";
+  return (
+    <StudioInfoPopover label="Как работает ожидание после действия">
+      <div
+        className="flex items-center gap-2 font-medium"
+        style={{ color: STUDIO_ACCENTS[accent] }}
+      >
+        <span className="size-2 rounded-full bg-current" />
+        {waitLabel(wait)}
+      </div>
+      <p className="mt-2 text-sm leading-5 tabular-nums">
+        {wait.mode === "immediate" && "Следующий шаг начнётся сразу."}
+        {wait.mode === "fixed" && <>Пауза перед следующим шагом — {seconds(wait.fixedMs)}.</>}
+        {wait.mode === "change" && "Как только картинка в рамке изменится, начнётся следующий шаг."}
+        {wait.mode === "result" && (
+          <>
+            Сначала жду изменения в рамке. Потом — {seconds(wait.stabilityMs)} без новых изменений.
+          </>
+        )}
+      </p>
+      {adaptive && (
+        <p
+          className="mt-2 text-sm leading-5 tabular-nums"
+          style={{ color: DESIGN_TOKENS.colors.textSecondary }}
+        >
+          Если ожидание займёт больше {seconds(wait.timeoutMs)}, сценарий остановится.
+        </p>
+      )}
+    </StudioInfoPopover>
+  );
+}
+
 export function WaitKnob({ wait, change }: { wait: ActionWait; change: (w: ActionWait) => void }) {
   const adaptive = wait.mode === "change" || wait.mode === "result";
   return (
@@ -45,6 +79,7 @@ export function Area({
   finish,
   post,
   progress,
+  quiet,
 }: {
   ratio: number;
   mode?: ActionWait["mode"];
@@ -52,8 +87,10 @@ export function Area({
   finish?: (r?: WaitRegion) => void;
   post?: boolean;
   progress?: number;
+  quiet?: boolean;
 }) {
-  const [box, set] = useState(initial);
+  const [draft, set] = useState(initial);
+  const box = finish ? draft : initial;
   const original = useRef(initial);
   const outside = useRef(false);
   const drag = useRef<((x: number, y: number) => void) | null>(null);
@@ -145,6 +182,7 @@ export function Area({
         {box && (
           <div
             data-handle="move"
+            data-quiet={quiet || undefined}
             className="wait-region absolute cursor-move"
             style={{
               left: box.x * 100 + "%",
@@ -167,6 +205,23 @@ export function Area({
                 strokeDasharray="8 4"
               />
             </svg>
+            {!quiet && (
+              <div className="wait-badge-anchor pointer-events-none absolute inset-0">
+                <span
+                  className="wait-badge"
+                  role="status"
+                  aria-label="Жду"
+                  style={{ backgroundColor: colors.canvas + "A6" }}
+                >
+                  <span
+                    style={{ color: `color-mix(in srgb, currentColor 60%, ${colors.textPrimary})` }}
+                  >
+                    Жду
+                  </span>
+                  <span aria-hidden="true">•••</span>
+                </span>
+              </div>
+            )}
             {finish ? (
               ["nw", "n", "ne", "e", "se", "s", "sw", "w"].map((h) => (
                 <span

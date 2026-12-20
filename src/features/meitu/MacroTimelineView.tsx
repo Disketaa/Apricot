@@ -1,4 +1,5 @@
 import { useVirtualizer } from "@tanstack/react-virtual";
+import { SquareDashed } from "lucide-react";
 import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import type { MacroAction } from "./macroModel";
@@ -330,14 +331,18 @@ export const MacroTimeline: React.FC<Props> = ({
                           <span className="macro-timeline__diamond" style={{ left: swipeWidth }} />
                         </>
                       )}
-                      {(action.wait?.mode === "change" || action.wait?.mode === "result") && (
-                        <span
-                          className="absolute -top-3 motion-safe:transition-opacity"
-                          style={{ left: swipeWidth + 4, opacity: highlighted ? 1 : 0.65 }}
-                        >
-                          ◷
-                        </span>
-                      )}
+                      {(showCount || sameTime.length === 1) &&
+                        sameTime.some(
+                          (item) => item.wait?.mode === "change" || item.wait?.mode === "result"
+                        ) && (
+                          <SquareDashed
+                            size={12}
+                            strokeWidth={1.5}
+                            aria-label="Область ожидания"
+                            className="pointer-events-none absolute -top-4 left-0 -translate-x-1/2 motion-safe:transition-opacity"
+                            style={{ opacity: groupHighlighted ? 1 : 0.65 }}
+                          />
+                        )}
                       <span
                         data-group-highlighted={(showCount && groupHighlighted) || undefined}
                         className={`macro-timeline__diamond ${showCount ? "macro-timeline__diamond--group" : ""}`}

@@ -5,6 +5,7 @@ import React from "react";
 interface StudioIconButtonProps {
   icon: LucideIcon;
   label: string;
+  popoverTarget?: string;
   active?: boolean;
   pressed?: boolean;
   iconFilled?: boolean;
@@ -17,6 +18,7 @@ interface StudioIconButtonProps {
 export const StudioIconButton: React.FC<StudioIconButtonProps> = ({
   icon: Icon,
   label,
+  popoverTarget,
   active = false,
   pressed,
   iconFilled = false,
@@ -29,6 +31,7 @@ export const StudioIconButton: React.FC<StudioIconButtonProps> = ({
     <button
       type="button"
       disabled={disabled}
+      popoverTarget={popoverTarget}
       title={label}
       aria-label={label}
       aria-pressed={pressed}

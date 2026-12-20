@@ -1,0 +1,42 @@
+.studio-info-popover {
+  position: fixed;
+  margin: auto;
+  width: min(288px, calc(100vw - 32px));
+  max-height: calc(100vh - 32px);
+  white-space: normal;
+}
+
+@supports (position-area: bottom span-left) {
+  .studio-info-popover {
+    inset: auto;
+    position-area: bottom span-left;
+    position-try-fallbacks:
+      flip-block,
+      flip-inline,
+      flip-block flip-inline;
+    justify-self: end;
+    margin: 8px;
+  }
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  .studio-info-popover {
+    opacity: 0;
+    transform: translateY(4px);
+    transition:
+      opacity 160ms ease,
+      transform 160ms ease,
+      display 160ms allow-discrete,
+      overlay 160ms allow-discrete;
+  }
+  .studio-info-popover:popover-open {
+    opacity: 1;
+    transform: translateY(0);
+  }
+  @starting-style {
+    .studio-info-popover:popover-open {
+      opacity: 0;
+      transform: translateY(4px);
+    }
+  }
+}
