@@ -12,7 +12,10 @@ export async function openProjectPhotoWithRecovery(
   return openWithRecovery(
     () => openProjectPhotoInMeitu(path, worker),
     () => recoverMeituProjectOpen(worker),
-    (reason) => warm && !reason.includes("Meitu Android runtime lost:"),
+    (reason) =>
+      warm &&
+      !reason.includes("Meitu Android runtime lost:") &&
+      !reason.includes("unconfirmed export remains"),
     () => signal.aborted,
     recovered
   );

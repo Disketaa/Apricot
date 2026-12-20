@@ -253,13 +253,29 @@ fn force_stop_meitu_for_user(adb: &Path, android_user: u32) -> Result<(), String
     }
 }
 
+/// Lifecycle of the worker's Meitu editor between warm opens.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+enum ProjectEditorPhase {
+    /// No editor is open; the previous one was dismissed on the home screen.
+    #[default]
+    Home,
+    /// The export was confirmed, but Meitu may still show the old editor.
+    /// Confirming an export does not imply Meitu left the editor.
+    PreviousEditor,
+    /// Back navigation from the previous editor to the home screen is running.
+    HomeTransition,
+    /// A new editor open is in progress (after the home transition).
+    NewEditorOpening,
+    /// The new editor finished opening; its export is not confirmed yet.
+    EditorActive,
+}
+
 #[derive(Default)]
 struct ProjectBatch {
     inputs: Vec<String>,
     export: Option<String>,
     export_pending: bool,
-    editor_active: bool,
-    opening: bool,
+    phase: ProjectEditorPhase,
     confirmed_exports: usize,
     recovery_used: bool,
 }
@@ -272,7 +288,10 @@ impl ProjectBatch {
     fn ensure_open_allowed(&self) -> Result<(), String> {
         if self.export_blocked() {
             Err("Meitu: an unconfirmed export remains for recovery".into())
-        } else if self.editor_active {
+        } else if matches!(
+            self.phase,
+            ProjectEditorPhase::NewEditorOpening | ProjectEditorPhase::EditorActive
+        ) {
             Err("Meitu: the previous editor has not been confirmed".into())
         } else {
             Ok(())
@@ -281,25 +300,28 @@ impl ProjectBatch {
 
     fn begin_open(&mut self) -> Result<(), String> {
         self.ensure_open_allowed()?;
-        self.editor_active = true;
-        self.opening = true;
+        self.phase = ProjectEditorPhase::NewEditorOpening;
         Ok(())
     }
 
     fn confirm_export(&mut self) {
         self.export = None;
         self.export_pending = false;
-        self.editor_active = false;
-        self.opening = false;
+        // Meitu is still in the editor that produced the export; the next
+        // warm open must navigate back to the home screen first.
+        self.phase = ProjectEditorPhase::PreviousEditor;
         self.confirmed_exports += 1;
         self.recovery_used = false;
     }
 
     fn begin_cold_recovery(&mut self) -> Result<(), String> {
         if self.export_blocked()
-            || !self.opening
             || self.confirmed_exports == 0
             || self.recovery_used
+            || !matches!(
+                self.phase,
+                ProjectEditorPhase::HomeTransition | ProjectEditorPhase::NewEditorOpening
+            )
         {
             return Err("Meitu: cold recovery is not safe for this worker".into());
         }
@@ -313,8 +335,7 @@ const fn empty_batch() -> std::sync::Mutex<ProjectBatch> {
         inputs: Vec::new(),
         export: None,
         export_pending: false,
-        editor_active: false,
-        opening: false,
+        phase: ProjectEditorPhase::Home,
         confirmed_exports: 0,
         recovery_used: false,
     })
@@ -372,8 +393,7 @@ fn prepare_project_session(adb: &Path) -> Result<String, String> {
     clear_meitu_session_temp(adb, worker::user())?;
     {
         let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
-        batch.editor_active = false;
-        batch.opening = false;
+        batch.phase = ProjectEditorPhase::Home;
         batch.confirmed_exports = 0;
         batch.recovery_used = false;
     }
@@ -574,8 +594,7 @@ pub async fn recover_meitu_project_open(project_worker: Option<usize>) -> Result
         check_project_runtime()?;
         {
             let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
-            batch.editor_active = false;
-            batch.opening = false;
+            batch.phase = ProjectEditorPhase::Home;
         }
         Ok(format!(
             "worker_id={} user_id={} display_id={display} cold recovery_ms={}",
@@ -1256,6 +1275,113 @@ fn inspect_calibration_window(
     ))
 }
 
+// True when a visible Meitu activity window other than the editor (the Meitu
+// home screen) is present on this worker's display and user.
+fn meitu_home_window_visible(adb: &Path, timeout: Duration) -> Result<bool, String> {
+    let mut cmd = adb_cmd(adb);
+    cmd.args(["shell", "dumpsys", "window", "windows"]);
+    let result = run_command(&mut cmd, timeout);
+    if !result.success {
+        return Err(format!(
+            "{} Cannot read Android window bounds: {}",
+            worker_context(),
+            describe_result(&result)
+        ));
+    }
+    let display_windows = windows_for_worker(&result.stdout, display_id()?, worker::user());
+    Ok(display_windows.split("Window #").skip(1).any(|section| {
+        section.lines().next().is_some_and(|first| {
+            first.contains("com.mt.mtxx.mtxx/")
+                && !first.contains("com.meitu.mtxx.img.IMGMainActivity")
+        }) && section.contains("mHasSurface=true")
+            && section.contains("mViewVisibility=0x0")
+    }))
+}
+
+// After a confirmed export Meitu may still show the previous editor. Navigate
+// back to the Meitu home screen with worker/display-scoped input while the
+// profile, process, virtual display and ImageReader channel stay alive, and
+// only hand the worker back once the previous editor is closed and the home
+// screen is visible.
+fn transition_previous_editor_to_home(adb: &Path) -> Result<(), String> {
+    {
+        let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
+        if batch.phase == ProjectEditorPhase::Home {
+            return Ok(());
+        }
+        if batch.export_blocked() {
+            return Err("Meitu: an unconfirmed export remains for recovery".into());
+        }
+        batch.phase = ProjectEditorPhase::HomeTransition;
+    }
+    let started = Instant::now();
+    let deadline = started + Duration::from_secs(15);
+    let mut backs_sent = 0usize;
+    let mut last_back: Option<Instant> = None;
+    let mut last_note: Option<String> = None;
+    loop {
+        check_project_runtime()?;
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(project_command_error(format!(
+                "Meitu: the previous editor did not reach the home screen in {} ms",
+                started.elapsed().as_millis()
+            )));
+        }
+        let timeout = remaining.min(Duration::from_secs(COMMAND_TIMEOUT_SECS));
+        let state =
+            inspect_calibration_window(adb, timeout, true).map_err(project_command_error)?;
+        if let Some(dialog) = state.blocking_dialog.as_deref()
+            && state.editor_window.is_some()
+        {
+            let note = format!("closing previous editor dialog: {dialog}");
+            if last_note.as_deref() != Some(note.as_str()) {
+                diag(&format!("{} {note}", worker_context()));
+                last_note = Some(note);
+            }
+        }
+        if state.editor_window.is_some() {
+            // Rate-limit Back exactly like the in-editor dialog handling, and
+            // never exceed two presses so Meitu cannot be backed out of its
+            // home screen.
+            if backs_sent < 2
+                && last_back.is_none_or(|sent| sent.elapsed() >= Duration::from_secs(2))
+            {
+                diag(&format!(
+                    "{} предыдущий редактор открыт, нажимаем Back ({}): {:?}",
+                    worker_context(),
+                    backs_sent + 1,
+                    state.editor_window
+                ));
+                let mut back = adb_cmd(adb);
+                back.args([
+                    "shell",
+                    "input",
+                    "-d",
+                    &display_id()?.to_string(),
+                    "keyevent",
+                    "4",
+                ]);
+                let _ = run_command(&mut back, timeout);
+                backs_sent += 1;
+                last_back = Some(Instant::now());
+            }
+            continue;
+        }
+        if meitu_home_window_visible(adb, timeout).map_err(project_command_error)? {
+            project_batch().lock().map_err(|e| e.to_string())?.phase = ProjectEditorPhase::Home;
+            diag(&format!(
+                "{} предыдущий редактор закрыт, домашний экран Meitu достигнут за {} мс",
+                worker_context(),
+                started.elapsed().as_millis()
+            ));
+            return Ok(());
+        }
+        // The editor is gone but the home screen has not appeared yet; keep
+        // polling without sending more Back presses until the deadline.
+    }
+}
+
 // The scrcpy virtual display on WSA defaults to freeform windowing, so a
 // plainly launched activity gets the default freeform bounds (~220x299).
 // Meitu additionally ships a FORCE_NON_RESIZE_APP compat override, so a bare
@@ -1861,7 +1987,7 @@ fn save_project_scenario_photo(
         if batch.export_blocked() {
             return Err("Meitu: an unconfirmed export remains for recovery".into());
         }
-        if batch.opening {
+        if matches!(batch.phase, ProjectEditorPhase::NewEditorOpening) {
             return Err("Meitu: editor opening has not completed".into());
         }
     }
@@ -2514,6 +2640,13 @@ pub async fn open_photo_in_meitu(
         let phase = Instant::now();
 
         emit_open_stage("Открытие редактора Meitu...", 40, 8);
+        if project_scenario {
+            // A confirmed export does not imply Meitu left the previous
+            // editor. Navigate back to the Meitu home screen first, keeping
+            // the profile, process, virtual display and ImageReader channel;
+            // the freshness baseline below is taken after this transition.
+            transition_previous_editor_to_home(&adb)?;
+        }
         let previous_editor = if project_scenario {
             let state = inspect_calibration_window(
                 &adb,
@@ -3033,17 +3166,16 @@ pub async fn open_photo_in_meitu(
                 meitu_live_capture::publish_preview(id, checkpoint, sequence)?;
             }
             if project_scenario {
-                // CLEAR_TASK replaced the old editor and the new one has rendered its photo.
+                // The new editor has rendered its photo: the opening is
+                // complete, but its export is not confirmed yet.
                 let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
+                batch.phase = ProjectEditorPhase::EditorActive;
                 while batch.inputs.len() > 1 {
                     remove_android_file(&adb, &batch.inputs[0])?;
                     batch.inputs.remove(0);
                 }
             }
             eprintln!("[audit] photo.previous_cleanup_ms={} photo.open_total_ms={}", phase.elapsed().as_millis(), open_started.elapsed().as_millis());
-            if project_scenario {
-                project_batch().lock().map_err(|e| e.to_string())?.opening = false;
-            }
             return Ok(MeituProcessResult { processed_path: None, logs, readiness_ms: Some(readiness_ms) });
         }
 
@@ -3601,7 +3733,10 @@ pub async fn replay_meitu_macro(
         let adb = adb_path()?;
         if project_worker.is_some() {
             check_project_transport(&adb)?;
-            if project_batch().lock().map_err(|e| e.to_string())?.opening {
+            if matches!(
+                project_batch().lock().map_err(|e| e.to_string())?.phase,
+                ProjectEditorPhase::NewEditorOpening
+            ) {
                 return Err("Meitu: editor opening has not completed".into());
             }
         }
@@ -3894,7 +4029,7 @@ mod meitu_window_tests {
         };
         assert!(unconfirmed.ensure_open_allowed().is_err());
         let unsaved = ProjectBatch {
-            editor_active: true,
+            phase: ProjectEditorPhase::EditorActive,
             ..Default::default()
         };
         assert!(unsaved.ensure_open_allowed().is_err());
@@ -3913,15 +4048,32 @@ mod meitu_window_tests {
     }
 
     #[test]
-    fn cold_recovery_requires_confirmed_export_and_failed_open() {
+    fn cold_recovery_requires_confirmed_export_and_failed_transition() {
         let mut batch = ProjectBatch::default();
         batch.begin_open().unwrap();
         assert!(batch.begin_cold_recovery().is_err());
         batch.export_pending = true;
         assert!(batch.begin_cold_recovery().is_err());
         batch.confirm_export();
+        // The export is confirmed, but the previous editor was never
+        // navigated away from: no warm transition has failed yet.
         assert!(batch.begin_cold_recovery().is_err());
         batch.begin_open().unwrap();
+        assert!(batch.begin_cold_recovery().is_ok());
+        assert!(batch.begin_cold_recovery().is_err());
+    }
+
+    #[test]
+    fn export_confirmation_keeps_previous_editor_and_allows_home_transition() {
+        let mut batch = ProjectBatch::default();
+        batch.begin_open().unwrap();
+        batch.confirm_export();
+        assert_eq!(batch.phase, ProjectEditorPhase::PreviousEditor);
+        // A new open may start: it must navigate home before launching.
+        assert!(batch.ensure_open_allowed().is_ok());
+        assert!(batch.begin_cold_recovery().is_err());
+        // A warm transition that failed mid-way is recoverable exactly once.
+        batch.phase = ProjectEditorPhase::HomeTransition;
         assert!(batch.begin_cold_recovery().is_ok());
         assert!(batch.begin_cold_recovery().is_err());
     }
