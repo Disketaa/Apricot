@@ -7,7 +7,7 @@ import { useEditorStore } from "@/store/useEditorStore";
 
 const TABS: Array<{ id: GalleryFolder; label: string; icon: typeof Folder }> = [
   { id: "all", label: "Фото", icon: Folder },
-  { id: "processed", label: "Обработанные", icon: Wand2 },
+  { id: "processed", label: "Обработано", icon: Wand2 },
   { id: "favorites", label: "Лучшие", icon: FolderHeart },
 ];
 
@@ -28,7 +28,7 @@ export const GalleryTabs: React.FC = () => {
     <div
       role="tablist"
       aria-label="Папки галереи"
-      className="flex shrink-0 items-end gap-1 border-b border-white/[0.12]"
+      className="flex max-w-full shrink-0 items-end gap-1 self-start overflow-x-auto"
     >
       {TABS.map(({ id, label, icon: Icon }) => (
         <StudioTab

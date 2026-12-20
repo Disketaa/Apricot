@@ -37,8 +37,8 @@ export const AppShell: React.FC = () => {
   );
   const gallery = usePanelSize(
     "apricot:gallery-height",
-    96,
-    96,
+    144,
+    144,
     Math.min(400, windowSize.height - 240)
   );
   const [showProjects, setShowProjects] = useState(true);

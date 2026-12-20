@@ -22,10 +22,10 @@ export const StudioTab: React.FC<StudioTabProps> = ({
       aria-selected={active}
       type="button"
       onClick={onClick}
-      className={`flex h-9 cursor-pointer items-center gap-1.5 rounded-t-lg border border-b-0 px-3 text-xs font-medium transition-colors duration-200 motion-reduce:transition-none ${
+      className={`relative flex h-8 shrink-0 cursor-pointer items-center gap-2 rounded-t-xl px-3 text-xs font-medium transition-[background-color,color,box-shadow] duration-200 ease-out motion-reduce:transition-none ${
         active
-          ? "border-white/[0.12] bg-[#2C2C2E]/70 text-white"
-          : "border-transparent text-white/45 hover:text-white/75"
+          ? "bg-[#2C2C2E] text-white shadow-[inset_0_1px_0_rgba(255,255,255,0.12)]"
+          : "text-white/45 hover:bg-white/[0.06] hover:text-white/75"
       }`}
     >
       {Icon && <Icon size={14} strokeWidth={1.5} aria-hidden="true" />}
