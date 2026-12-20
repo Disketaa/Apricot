@@ -15,6 +15,7 @@ import { useEditorStore } from "@/store/useEditorStore";
 
 import { classifyExportJobFailure } from "./exportOutcome";
 import { openProjectPhotoWithRecovery } from "./openProjectPhotoWithRecovery";
+import { findPersistedProjectExportPath, shouldStopProjectRuntime } from "./projectExportRecovery";
 import {
   appliedChainSignature,
   canApplyProjectMacroChain,
@@ -150,6 +151,7 @@ export async function runProjectScenarios(
     // Set once the project save commits: a confirmation failure after that
     // keeps the photo saved and only leaves Android cleanup pending.
     let hostStored = false;
+    let persistedPath: string | undefined;
     reportActiveWorkers(++activeWorkers);
     assignWorkerPhoto(worker, photo);
     try {
@@ -215,6 +217,7 @@ export async function runProjectScenarios(
           exportedPath,
           signature
         );
+        persistedPath = findPersistedProjectExportPath(updatedProject, photo.id);
         syncProjectPhotos(updatedProject, false, [photo.id]);
         saved++;
         pendingIds.delete(photo.id);
@@ -225,7 +228,8 @@ export async function runProjectScenarios(
       await savedResult;
       hostStored = true;
       stage = "export confirmation";
-      await confirmMeituProjectExport(worker, true, exportedPath);
+      if (!persistedPath) throw new Error("Проект не вернул путь сохранённого фото.");
+      await confirmMeituProjectExport(worker, true, persistedPath);
       return true;
     } catch (error) {
       activePhotos.delete(worker);
@@ -235,7 +239,7 @@ export async function runProjectScenarios(
         workerContexts.get(worker) ?? `worker_id=${worker} user_id=unknown display_id=unknown`;
       const outcome = classifyExportJobFailure(stage, hostStored, signal?.aborted === true);
       if (outcome.pendingCleanup) {
-        if (errorMessage(error).includes("Meitu Android runtime lost:")) runtimeFailed = true;
+        if (shouldStopProjectRuntime(hostStored, errorMessage(error))) runtimeFailed = true;
         addLog(
           `[export] ${context} stage=${stage} photo=${photo.name} saved=true cleanup_pending=${errorMessage(error)}`
         );

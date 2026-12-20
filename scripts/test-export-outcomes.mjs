@@ -1,6 +1,10 @@
 import assert from "node:assert/strict";
 
 import { classifyExportJobFailure } from "../src/features/project-macros/exportOutcome.ts";
+import {
+  findPersistedProjectExportPath,
+  shouldStopProjectRuntime,
+} from "../src/features/project-macros/projectExportRecovery.ts";
 import { createWorkerQueue, runQueuedWorker } from "../src/features/project-macros/workerQueue.ts";
 
 // --- Successful host save followed by confirmation failure: the stored photo
@@ -156,6 +160,49 @@ for (const stage of ["opening including readiness", "replay"]) {
   for (const worker of [...startedWorkers].reverse()) finishWorker(worker);
   for (const worker of [...startedWorkers].reverse()) finishWorker(worker);
   assert.deepEqual(finished, [1, 0]);
+}
+
+// Project save returns the persisted project path, not the deleted staging
+// path. A confirmation failure blocks only its worker; the other worker keeps
+// processing the remaining distinct photos.
+{
+  const photoIds = ["photo-0", "photo-1", "photo-2", "photo-3"];
+  const saved = [];
+  const confirmed = [];
+  let runtimeFailed = false;
+  const queue = createWorkerQueue(photoIds.length, () => runtimeFailed);
+  const processPhoto = async (worker, job) => {
+    const photoId = photoIds[job];
+    const exportedPath = `C:\\.meitu-temp\\scenario-${job}.jpg`;
+    const persistedPath = `C:\\project\\result-${job}.jpg`;
+    const updatedProject = {
+      photos: photoIds.map((id) => ({
+        id,
+        processedPath: id === photoId ? persistedPath : undefined,
+      })),
+    };
+    const actualPath = findPersistedProjectExportPath(updatedProject, photoId);
+    assert.equal(actualPath, persistedPath);
+    assert.notEqual(actualPath, exportedPath);
+    saved.push(photoId);
+    try {
+      if (worker === 0 && job === 0) {
+        throw new Error("Meitu Android runtime lost: confirmation failed");
+      }
+      confirmed.push(actualPath);
+      return true;
+    } catch (error) {
+      if (shouldStopProjectRuntime(true, error.message)) runtimeFailed = true;
+      return false;
+    }
+  };
+  await Promise.all([0, 1].map((worker) => runQueuedWorker(worker, queue, processPhoto)));
+  assert.deepEqual([...saved].sort(), [...photoIds].sort());
+  assert.equal(new Set(saved).size, 4);
+  assert.equal(confirmed.length, 3);
+  assert.ok(!confirmed.includes("C:\\project\\result-0.jpg"));
+  assert.equal(runtimeFailed, false);
+  assert.equal(shouldStopProjectRuntime(false, "Meitu Android runtime lost: before save"), true);
 }
 
 console.log("Benchmark export outcome checks passed");

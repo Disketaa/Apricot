@@ -302,6 +302,39 @@ pub fn mark_export_journal_host_verified(
     Ok(updated)
 }
 
+/// Reconcile a project save with the journal entry for its staged source.
+/// The source path ties the entry to this export; the persisted project file
+/// must still match the journaled size before it can be marked verified.
+/// Other entries and unverified mismatches are left untouched.
+pub fn reconcile_export_journal_host_path(
+    project_root: &Path,
+    source_path: &str,
+    persisted_path: &str,
+) -> Result<bool, String> {
+    let mut updated = false;
+    let (entries, failures) = load_export_journal(project_root);
+    for failure in &failures {
+        eprintln!(
+            "[storage] export journal entry unreadable, preserved: {}: {}",
+            failure.0.display(),
+            failure.1
+        );
+    }
+    for (path, mut entry) in entries {
+        if entry.host_path.as_deref() != Some(source_path)
+            || !verify_host_copy(persisted_path, entry.expected_size)
+        {
+            continue;
+        }
+        entry.host_path = Some(persisted_path.to_owned());
+        entry.host_verified = true;
+        let json = serde_json::to_string_pretty(&entry).map_err(|error| error.to_string())?;
+        std::fs::write(&path, json).map_err(|error| error.to_string())?;
+        updated = true;
+    }
+    Ok(updated)
+}
+
 /// Mark matching journal entries as "verified host storage, Android deletion
 /// deferred to the batch teardown". Called BEFORE the in-memory batch is
 /// advanced: a persistence failure must keep the export unconfirmed. Matches
@@ -789,6 +822,72 @@ Row: 1 _id=1000009000, _data=/storage/emulated/10/DCIM/Camera/dup.jpg
 
     fn path_with_missing(root: &std::path::Path) -> String {
         root.join("missing.jpg").to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn project_save_reconciliation_preserves_identity_and_size() {
+        let root =
+            std::env::temp_dir().join(format!("apricot-project-reconcile-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).expect("mkdir");
+        let source = root.join("staged.jpg");
+        let persisted = root.join("stored.jpg");
+        let other_source = root.join("other-staged.jpg");
+        let other_persisted = root.join("other-stored.jpg");
+        std::fs::write(&source, [1u8; 10]).expect("source");
+        std::fs::write(&persisted, [1u8; 10]).expect("persisted");
+        std::fs::write(&other_source, [2u8; 10]).expect("other source");
+        std::fs::write(&other_persisted, [2u8; 10]).expect("other persisted");
+        let source = source.to_string_lossy().into_owned();
+        let persisted = persisted.to_string_lossy().into_owned();
+        let other_source = other_source.to_string_lossy().into_owned();
+        let other_persisted = other_persisted.to_string_lossy().into_owned();
+        let entry = ExportJournalEntry {
+            worker: 0,
+            android_user: 0,
+            remote_path: "/sdcard/DCIM/Camera/one.jpg".into(),
+            token: "one".into(),
+            expected_size: Some(10),
+            host_path: Some(source.clone()),
+            host_verified: false,
+            cleanup_deferred: false,
+        };
+        let other = ExportJournalEntry {
+            worker: 1,
+            android_user: 10,
+            remote_path: "/data/media/10/DCIM/Camera/two.jpg".into(),
+            token: "two".into(),
+            expected_size: Some(11),
+            host_path: Some(other_source.clone()),
+            host_verified: false,
+            cleanup_deferred: false,
+        };
+        record_export_journal(&root, &entry).expect("record");
+        record_export_journal(&root, &other).expect("record other");
+
+        assert!(reconcile_export_journal_host_path(&root, &source, &persisted).expect("reconcile"));
+        assert!(
+            !reconcile_export_journal_host_path(&root, &other_source, &other_persisted)
+                .expect("size mismatch must not reconcile")
+        );
+        let (entries, failures) = load_export_journal(&root);
+        assert!(failures.is_empty());
+        let saved = entries
+            .iter()
+            .find(|(_, entry)| entry.worker == 0)
+            .expect("saved");
+        assert_eq!(saved.1.host_path.as_deref(), Some(persisted.as_str()));
+        assert!(saved.1.host_verified);
+        let untouched = entries
+            .iter()
+            .find(|(_, entry)| entry.worker == 1)
+            .expect("other");
+        assert_eq!(
+            untouched.1.host_path.as_deref(),
+            Some(other_source.as_str())
+        );
+        assert!(!untouched.1.host_verified);
+        let _ = std::fs::remove_dir_all(root);
     }
 
     #[test]

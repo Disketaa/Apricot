@@ -330,6 +330,16 @@ pub async fn save_project_result(
             let _ = fs::remove_file(base.join(result));
             return Err(error);
         }
+        let persisted_path = base.join(&result).to_string_lossy().into_owned();
+        if let Ok(root) = root()
+            && let Err(error) = crate::commands::storage_hygiene::reconcile_export_journal_host_path(
+                &root,
+                &source,
+                &persisted_path,
+            )
+        {
+            eprintln!("[storage] project save could not update export journal: {error}");
+        }
         if let Some(path) = previous
             .and_then(|path| checked_result(&base, &path).ok())
             .or(original_copy)
