@@ -82,6 +82,7 @@ Test every scenario through the regular Apricot flow. That flow prepares the ses
 - Never run `pm clear` and never delete settings, models, source photos, or saved photos.
 - Any other `adb shell rm` or device cleanup: ask the user first.
 - An explicit constraint from the user beats the preparation step.
+- To restart WSA, launch it only through the execution alias `%LOCALAPPDATA%\Microsoft\WindowsApps\WsaClient.exe`. Starting the package exe directly (`wsa/WsaClient/WsaClient.exe`, `Start-Process WsaClient`) bypasses package activation and dies with `STATUS_DLL_NOT_FOUND`. Full restart: stop the WSA client/service processes, wait for `vmmemWSA` to terminate, launch via the alias, `adb connect 127.0.0.1:58526`, then wait for `sys.boot_completed=1`.
 
 Verification steps:
 1. Work on a copy of the test photo.
