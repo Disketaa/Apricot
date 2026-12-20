@@ -1,4 +1,5 @@
 import { PhotoFavoriteBackground } from "@features/photo-favorites/PhotoFavorites";
+import { useProcessingProgress } from "@features/project-macros/useProcessingProgress";
 import { uploadPhoto } from "@features/projects/uploadPhoto";
 import type { ViewMode } from "@shared/types";
 import { StudioButton, StudioLoadingGradient } from "@shared/ui";
@@ -18,12 +19,9 @@ export const Viewport: React.FC = () => {
   const activePhotoId = useEditorStore((state) => state.activePhotoId);
   const viewMode = useEditorStore((state) => state.viewMode);
   const setViewMode = useEditorStore((state) => state.setViewMode);
-  const isProcessing = useEditorStore((state) => state.isProcessing);
   const isUpdatingPhotos = useEditorStore((state) => state.isUpdatingPhotos);
-  const processingPhotoIds = useEditorStore((state) => state.processingPhotoIds);
-  const queuedPhotoIds = useEditorStore((state) => state.queuedPhotoIds);
-  const batchProgress = useEditorStore((state) => state.batchProgress);
-  const progress = useEditorStore((state) => state.progress);
+  const { isProcessing, processingPhotoIds, queuedPhotoIds, batchProgress, progress } =
+    useProcessingProgress();
 
   const dragStartRef = useRef<{ x: number; y: number; originX: number; originY: number } | null>(
     null

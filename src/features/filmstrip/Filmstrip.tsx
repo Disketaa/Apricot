@@ -3,7 +3,7 @@ import {
   PhotoFavoriteIndicator,
 } from "@features/photo-favorites/PhotoFavorites";
 import { galleryPhotos } from "@features/photo-favorites/photoFavoritesModel";
-import { ProjectApplyAction, WORKER_ANIMALS } from "@features/project-macros/ProjectApplyAction";
+import { ProjectApplyAction } from "@features/project-macros/ProjectApplyAction";
 import { deleteProjectPhoto, restoreProjectPhoto } from "@shared/lib/tauri";
 import type { PhotoItem } from "@shared/types";
 import { StudioConfirmDialog, StudioIconButton, StudioLoadingGradient } from "@shared/ui";
@@ -22,18 +22,6 @@ import {
   usePhotoSelectionGallery,
 } from "./PhotoSelectionSurface";
 import { ProcessedIndicator } from "./ProcessedIndicator";
-
-function WorkerAnimalBadge({ worker }: { worker: number }) {
-  const animal = WORKER_ANIMALS[worker] ?? WORKER_ANIMALS[0];
-  const Icon = animal.icon;
-  return (
-    <div className="pointer-events-none absolute inset-0 z-10 flex items-center justify-center">
-      <span className="worker-animal-badge flex h-9 w-9 items-center justify-center rounded-2xl border border-white/[0.16] bg-[#1C1C1E]/45 shadow-[0_4px_12px_rgba(0,0,0,0.18),inset_0_1px_0_rgba(255,255,255,0.1)] backdrop-blur-xl backdrop-saturate-150">
-        <Icon size={18} strokeWidth={1.5} color={animal.color} aria-hidden="true" />
-      </span>
-    </div>
-  );
-}
 
 export const Filmstrip: React.FC = () => {
   const [deleting, setDeleting] = useState<PhotoItem[] | null>(null);
@@ -385,15 +373,7 @@ export const Filmstrip: React.FC = () => {
                                     : "ring-1 ring-white/[0.08] group-hover:ring-white/30"
                             }`}
                           />
-                          {photo.processedPath && !isCurrentProcessing && !isQueued && (
-                            <ProcessedIndicator />
-                          )}
-                          {isCurrentProcessing && <StudioLoadingGradient />}
-                          {isCurrentProcessing && (
-                            <WorkerAnimalBadge
-                              worker={Math.max(0, processingPhotoIds.indexOf(photo.id))}
-                            />
-                          )}
+                          <ProcessedIndicator photoId={photo.id} />
                           <PhotoFavoriteIndicator liked={Boolean(photo.liked)} />
                         </div>
                       );

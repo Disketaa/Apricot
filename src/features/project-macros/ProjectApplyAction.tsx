@@ -27,6 +27,7 @@ export const WORKER_ANIMALS: { icon: LucideIcon; color: string }[] = [
 export function ProjectApplyAction() {
   const batchAbort = useRef<AbortController | null>(null);
   const [cancelling, setCancelling] = useState(false);
+  const [starting, setStarting] = useState(false);
   const [resultMessage, setResultMessage] = useState("");
   const [activeWorkers, setActiveWorkers] = useState(0);
   const [workerCount, setWorkerCount] = useState(() => {
@@ -58,7 +59,7 @@ export function ProjectApplyAction() {
     !isUpdatingPhotos;
 
   return (
-    <div className="flex min-w-0 items-center gap-3">
+    <div className="flex min-w-0 items-center gap-3" aria-busy={starting || isProcessing}>
       <div className="relative shrink-0">
         {popupVisible && (
           <span
@@ -95,6 +96,11 @@ export function ProjectApplyAction() {
         <fieldset className="w-32 shrink-0" disabled={isProcessing || batchAbort.current !== null}>
           <StudioToggle label="Visual Trace" checked={visualTrace} onChange={setVisualTrace} />
         </fieldset>
+      )}
+      {starting && (
+        <span role="status" className="shrink-0 text-xs text-white/70">
+          Подготовка обработки…
+        </span>
       )}
       {isProcessing && batchAbort.current && (
         <span role="status" className="shrink-0 text-xs tabular-nums">
@@ -138,6 +144,8 @@ export function ProjectApplyAction() {
             if (!canApply || !activePhotoId) return;
             const controller = new AbortController();
             batchAbort.current = controller;
+            setStarting(true);
+            setActiveWorkers(0);
             setResultMessage("");
             try {
               if (import.meta.env.DEV && visualTrace) await setMeituVisualTrace(true);
@@ -160,6 +168,7 @@ export function ProjectApplyAction() {
                 );
               }
               batchAbort.current = null;
+              setStarting(false);
               setCancelling(false);
             }
           }}
