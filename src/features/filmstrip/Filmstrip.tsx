@@ -267,7 +267,7 @@ export const Filmstrip: React.FC = () => {
       </div>
       <div className="relative flex min-h-0 w-full flex-1 flex-col px-3">
         <GalleryTabs />
-        <div className="flex min-h-0 flex-1 items-stretch gap-3 rounded-tr-lg bg-[#2C2C2E] pt-2">
+        <div className="flex min-h-0 flex-1 items-stretch gap-3 pt-2">
           {pendingImportCount > 0 && (
             <span role="status" className="sr-only">
               Импорт фото…
