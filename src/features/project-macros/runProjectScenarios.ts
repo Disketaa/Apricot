@@ -18,6 +18,7 @@ import {
   openProjectPhotoWithRecovery,
   recoverProjectPhotoSession,
 } from "./openProjectPhotoWithRecovery";
+import { startDiagnostics } from "./projectDiagnostics";
 import {
   findPersistedProjectExportPath,
   isProjectRuntimeLoss,
@@ -136,10 +137,18 @@ export async function runProjectScenarios(
   const workerOpenCounts = new Map<number, number>();
   setViewMode("after");
   const startedAt = performance.now();
+  const diagnostics = import.meta.env.DEV
+    ? startDiagnostics(
+        scenarios.map((scenario) => scenario.name),
+        workerLimit,
+        total
+      )
+    : undefined;
 
   const recordFailure = (message: string) => {
     if (message.includes("Meitu Android runtime lost:")) runtimeFailed = true;
     failures.push(message);
+    if (!message.startsWith("[export]")) diagnostics?.note(message);
     addLog(message);
   };
   const updateProcessingPhotos = () => {
@@ -198,6 +207,7 @@ export async function runProjectScenarios(
         etaSeconds: Math.ceil((plannedMs - completedMs + scenario.plannedMs) / 1000),
         determinate: true,
       });
+      if (diagnostics) diagnostics.workers[worker].scenario = scenario.name;
       await replayMeituMacro(scenario.steps, scenario.width, scenario.height, {
         projectWorker: worker,
         projectProgress: {
@@ -222,6 +232,7 @@ export async function runProjectScenarios(
     exported.logs.forEach(addLog);
     if (!exported.processedPath) throw new Error("Meitu не вернула сохранённое фото.");
     const exportedPath = exported.processedPath;
+    if (diagnostics) diagnostics.workers[worker].exported++;
     context.stage = "project save";
     const savedResult = commit.then(async () => {
       const updatedProject = await saveProjectResult(project.id, photo.id, exportedPath, signature);
@@ -229,6 +240,7 @@ export async function runProjectScenarios(
       context.persistedPath = findPersistedProjectExportPath(updatedProject, photo.id);
       syncProjectPhotos(updatedProject, false, [photo.id]);
       saved++;
+      if (diagnostics) diagnostics.workers[worker].saved++;
       pendingIds.delete(photo.id);
       activePhotos.delete(worker);
       updateProcessingPhotos();
@@ -240,6 +252,7 @@ export async function runProjectScenarios(
     context.stage = "export confirmation";
     if (!context.persistedPath) throw new Error("Проект не вернул путь сохранённого фото.");
     await confirmMeituProjectExport(worker, true, context.persistedPath);
+    if (diagnostics) diagnostics.workers[worker].confirmed++;
     return true;
   };
 
@@ -267,6 +280,11 @@ export async function runProjectScenarios(
             return value;
           } catch (error) {
             lastAttemptError = error;
+            const scenario =
+              context.stage === "replay" ? diagnostics?.workers[worker].scenario : "";
+            diagnostics?.note(
+              `worker_id=${worker} photo=${photo.name} attempt=${attemptNumber} stage=${context.stage} ${scenario || ""} error=${errorMessage(error)}`
+            );
             addLog(
               `[worker] worker_id=${worker} photo=${photo.name} attempt=${attemptNumber} outcome=failed stage=${context.stage} error=${errorMessage(error)} duration_ms=${Math.round(performance.now() - attemptStarted)}`
             );
@@ -280,11 +298,17 @@ export async function runProjectScenarios(
           );
           try {
             const detail = await recoverProjectPhotoSession(worker, resetRecovery);
+            if (diagnostics) diagnostics.workers[worker].recovery++;
+            diagnostics?.note(
+              `worker_id=${worker} photo=${photo.name} recovery=ok reset=${resetRecovery}`
+            );
             addLog(
               `[worker] worker_id=${worker} photo=${photo.name} cold_restart_ms=${Math.round(performance.now() - recoveryStarted)} outcome=success detail=${detail}`
             );
             return detail;
           } catch (error) {
+            if (diagnostics) diagnostics.workers[worker].recoveryFailed++;
+            diagnostics?.note(`worker_id=${worker} recovery_failed=${errorMessage(error)}`);
             addLog(
               `[worker] worker_id=${worker} photo=${photo.name} cold_restart_ms=${Math.round(performance.now() - recoveryStarted)} outcome=failed error=${errorMessage(error)} retirement_reason=recovery_failed`
             );
@@ -322,10 +346,14 @@ export async function runProjectScenarios(
         workerContexts.get(worker) ?? `worker_id=${worker} user_id=unknown display_id=unknown`;
       const outcome = classifyExportJobFailure(context.stage, context.hostStored, signal.aborted);
       if (outcome.pendingCleanup) {
+        diagnostics?.note(
+          `worker_id=${worker} photo=${photo.name} saved=true cleanup_pending=true`
+        );
         addLog(
           `[export] ${workerContext} stage=${context.stage} photo=${photo.name} saved=true cleanup_pending=${errorMessage(result.photoError)}`
         );
       } else {
+        if (diagnostics) diagnostics.workers[worker].failed++;
         const message = `[export] ${workerContext} stage=${context.stage} photo=${photo.name} error=${errorMessage(result.photoError)}`;
         console.error(message, result.photoError);
         recordFailure(message);
@@ -361,8 +389,11 @@ export async function runProjectScenarios(
     if (finishedWorkers.has(worker)) return;
     finishedWorkers.add(worker);
     try {
-      addLog(`Обработчик ${worker + 1} завершён: ${await finishMeituProjectBatch(worker)}`);
+      const detail = await finishMeituProjectBatch(worker);
+      diagnostics?.outcomes.push(`worker_id=${worker} finish=ok`);
+      addLog(`Обработчик ${worker + 1} завершён: ${detail}`);
     } catch (error) {
+      diagnostics?.outcomes.push(`worker_id=${worker} finish=failed`);
       recordFailure(`Не удалось завершить сессию Meitu: ${errorMessage(error)}`);
     }
   };
@@ -392,6 +423,11 @@ export async function runProjectScenarios(
         }
         preparedWorkers = preparedProjectWorkers(workerIds, preparation);
         for (const worker of workerIds) {
+          if (diagnostics) {
+            diagnostics.workers[worker].preparation = preparedWorkers.includes(worker)
+              ? "ready"
+              : "failed";
+          }
           if (!preparedWorkers.includes(worker)) {
             recordFailure(
               preparation.find((line) => line.startsWith(`worker_failed=${worker} `)) ??
@@ -400,6 +436,9 @@ export async function runProjectScenarios(
           }
         }
       } catch (error) {
+        diagnostics?.workers.forEach((worker) => {
+          worker.preparation = "failed";
+        });
         recordFailure(`Не запустился обработчик: ${errorMessage(error)}`);
       }
     }
@@ -434,6 +473,7 @@ export async function runProjectScenarios(
     try {
       const participants = preparedWorkers.length ? preparedWorkers : globalWorkerIds;
       const reports = await cleanupMeituProjectStorage(participants);
+      diagnostics?.outcomes.push(...reports.map((report) => `cleanup ${JSON.stringify(report)}`));
       const scheduled = reports.reduce((sum, report) => sum + report.scheduled, 0);
       const deleted = reports.reduce((sum, report) => sum + report.deleted, 0);
       const failed = reports.reduce((sum, report) => sum + report.failed, 0);
@@ -449,9 +489,16 @@ export async function runProjectScenarios(
           "Отложенная очистка Android: есть неудачные удаления — они сохранены в журнале восстановления"
         );
     } catch (error) {
+      diagnostics?.outcomes.push(`cleanup failed: ${errorMessage(error)}`);
       addLog(`Отложенная очистка Android не выполнена: ${errorMessage(error)}`);
     }
     addLog(`Время обработки: ${Math.round((performance.now() - startedAt) / 1000)} сек`);
+    diagnostics?.finish(
+      saved,
+      failures.length,
+      signal.aborted && saved < total,
+      performance.now() - startedAt
+    );
     setProcessing(false);
   }
   return { total, saved, failures, cancelled: signal?.aborted === true && saved < total };

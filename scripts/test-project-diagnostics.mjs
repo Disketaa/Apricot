@@ -1,0 +1,20 @@
+import assert from "node:assert/strict";
+import { createDiagnostics } from "../src/features/project-macros/projectDiagnostics.ts";
+
+const batch = createDiagnostics("abc", ["Portrait"], 2, 4);
+Object.assign(batch.workers[0], { saved: 2, exported: 2, confirmed: 1 });
+batch.workers[1].recovery = 1;
+batch.note("worker_id=1 Действие 7 · До результата: timeout");
+for (let i = 0; i < 50; i++) batch.note("failure");
+batch.outcomes.push("cleanup failed: offline");
+batch.finish(2, 1, true, 1234);
+const report = batch.report();
+assert.match(report, /worker_id=0 .*completed=2 .*journal_cleanup_deferred=1 unconfirmed=1/);
+assert.match(report, /worker_id=1 .*recovery_ok=1/);
+assert.match(report, /Действие 7 · До результата: timeout/);
+assert.match(report, /Additional events omitted: 27/);
+assert.match(report, /cleanup failed: offline/);
+assert.match(report, /Cancelled: saved=2\/4 errors=1 duration_ms=1234/);
+assert.equal(batch.report(), report);
+const next = createDiagnostics("def", ["Next"], 1, 1);
+assert.doesNotMatch(next.report(), /Portrait|timeout|offline|Cancelled/);

@@ -15,6 +15,7 @@ import {
   pickPhotos,
   sampleBenchmarkTelemetry,
 } from "@shared/lib/tauri";
+import { useCopyReport } from "@shared/lib/useCopyReport";
 import { studioAccentStyle } from "@shared/tokens/studioAccent";
 import {
   StudioButton,
@@ -95,7 +96,7 @@ export function BenchmarkWorkspace() {
   const [workerStates, setWorkerStates] = useState<BenchmarkWorkerState[]>([]);
   const [summary, setSummary] = useState("");
   const [report, setReport] = useState("");
-  const [copyStatus, setCopyStatus] = useState("");
+  const { copyStatus, setCopyStatus, copyReport } = useCopyReport();
   const [monitoring, setMonitoring] = useState(true);
   const [telemetry, setTelemetry] = useState<BenchmarkTelemetry | null>(null);
   const [runKey, setRunKey] = useState(0);
@@ -161,16 +162,6 @@ export function BenchmarkWorkspace() {
           ]).slice(1)
         ),
       () => setReferenceError("Не удалось выбрать фото.")
-    );
-  };
-
-  const copyReport = () => {
-    void navigator.clipboard.writeText(report).then(
-      () => {
-        setCopyStatus("Скопировано");
-        window.setTimeout(() => setCopyStatus(""), 2000);
-      },
-      () => setCopyStatus("Не удалось скопировать")
     );
   };
 
@@ -381,7 +372,7 @@ export function BenchmarkWorkspace() {
               label="Копировать отчёт"
               variant="secondary"
               disabled={!report}
-              onClick={copyReport}
+              onClick={() => copyReport(report)}
             />
             {copyStatus ? <p role="status">{copyStatus}</p> : null}
           </StudioSection>
