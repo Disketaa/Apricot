@@ -86,7 +86,62 @@ assert.deepEqual(
 assert.equal(collapsed[1].progress, 30);
 await controller.stop();
 
-// editor bridge: pure mapping of store state onto activities
+// controller: A → B → A while in flight collapses back to the applied state
+const abaRegistry = createActivityRegistry();
+const aba = [];
+let releaseAba;
+const gateAba = new Promise((resolve) => {
+  releaseAba = resolve;
+});
+abaRegistry.register("aba", 0.1);
+controller = startTaskbarProgressController(abaRegistry, async (state) => {
+  aba.push(state.progress);
+  await gateAba;
+});
+await new Promise((r) => setTimeout(r, 0));
+abaRegistry.update("aba", 0.5);
+abaRegistry.update("aba", 0.1);
+releaseAba();
+await new Promise((r) => setTimeout(r, 0));
+assert.equal(aba.length, 1, "A → B → A during in-flight IPC must not dispatch again");
+assert.equal(aba[0], 10);
+await controller.stop();
+
+// controller: stop waits for the in-flight IPC before clearing
+const stopCalls = [];
+let releaseStop;
+const gateStop = new Promise((resolve) => {
+  releaseStop = resolve;
+});
+const stopRegistry = createActivityRegistry();
+stopRegistry.register("s", 0.1);
+controller = startTaskbarProgressController(stopRegistry, async (state) => {
+  stopCalls.push(state === null ? "clear" : state.progress);
+  if (state !== null) await gateStop;
+});
+const stopped = controller.stop();
+releaseStop();
+await stopped;
+await new Promise((r) => setTimeout(r, 0));
+assert.deepEqual(stopCalls, [10, "clear"], "stop must clear only after in-flight IPC settles");
+
+// controller: a failed IPC call must not suppress subsequent updates
+const failCalls = [];
+let failFirst = true;
+const failRegistry = createActivityRegistry();
+failRegistry.register("f", 0.1);
+controller = startTaskbarProgressController(failRegistry, async (state) => {
+  failCalls.push(state.progress);
+  if (failFirst) {
+    failFirst = false;
+    throw new Error("ipc down");
+  }
+});
+await new Promise((r) => setTimeout(r, 0));
+failRegistry.update("f", 0.2);
+await new Promise((r) => setTimeout(r, 0));
+assert.deepEqual(failCalls, [10, 20], "failed IPC must not permanently suppress updates");
+await controller.stop();
 const base = {
   isProcessing: false,
   batchProgress: null,

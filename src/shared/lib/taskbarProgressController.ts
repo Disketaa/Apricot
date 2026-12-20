@@ -1,6 +1,6 @@
-import { getCurrentWindow, type ProgressBarState,ProgressBarStatus } from "@tauri-apps/api/window";
+import { getCurrentWindow, type ProgressBarState, ProgressBarStatus } from "@tauri-apps/api/window";
 
-import { type ActivityRegistry,createActivityRegistry } from "./activityRegistry.ts";
+import { type ActivityRegistry, createActivityRegistry } from "./activityRegistry.ts";
 import {
   aggregateTaskbarProgress,
   type EditorActivitySource,
@@ -34,36 +34,44 @@ export function startTaskbarProgressController(
       ? getCurrentWindow().setProgressBar({ status: ProgressBarStatus.None })
       : getCurrentWindow().setProgressBar(state)
 ): TaskbarProgressController {
-  let lastState: TaskbarProgressState = { status: "none" };
-  let inFlight = false;
-  let queued: TaskbarProgressState | null = null;
+  let applied: TaskbarProgressState = { status: "none" };
+  let inFlight: TaskbarProgressState | null = null;
+  let inFlightSettled: Promise<void> = Promise.resolve();
+  let desired: TaskbarProgressState | null = null;
   let stopped = false;
+
+  const sameState = (a: TaskbarProgressState, b: TaskbarProgressState): boolean =>
+    a.status === b.status &&
+    (a.status !== "normal" || a.percent === (b as { percent: number }).percent);
+
+  const dispatch = (state: TaskbarProgressState): void => {
+    if (stopped) return;
+    inFlight = state;
+    inFlightSettled = setProgressBar(toProgressBarState(state))
+      .then(() => {
+        applied = state;
+      })
+      .catch(() => undefined)
+      .finally(() => {
+        inFlight = null;
+        if (stopped) return;
+        if (desired) {
+          const next = desired;
+          desired = null;
+          if (sameState(next, applied)) return;
+          dispatch(next);
+        }
+      });
+  };
 
   const apply = (state: TaskbarProgressState): void => {
     if (stopped) return;
-    if (
-      state.status === lastState.status &&
-      (state.status !== "normal" || state.percent === (lastState as { percent: number }).percent)
-    ) {
-      return;
-    }
     if (inFlight) {
-      queued = state;
+      desired = state;
       return;
     }
-    inFlight = true;
-    lastState = state;
-    const bar = toProgressBarState(state);
-    void setProgressBar(bar)
-      .catch(() => undefined)
-      .finally(() => {
-        inFlight = false;
-        if (queued) {
-          const next = queued;
-          queued = null;
-          apply(next);
-        }
-      });
+    if (sameState(state, applied)) return;
+    dispatch(state);
   };
 
   const recompute = () => {
@@ -77,8 +85,8 @@ export function startTaskbarProgressController(
     stop: async () => {
       stopped = true;
       unsubscribe();
-      queued = null;
-      lastState = { status: "none" };
+      desired = null;
+      await inFlightSettled;
       await setProgressBar(null).catch(() => undefined);
     },
   };
