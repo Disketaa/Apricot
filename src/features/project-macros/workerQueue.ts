@@ -49,3 +49,81 @@ export async function openWithRecovery<T>(
     return open();
   }
 }
+
+export type WorkerRecoveryResult<T> =
+  | { status: "success"; value: T }
+  | {
+      status: "failed";
+      photoError: unknown;
+      error: unknown;
+      workerRetired: boolean;
+    }
+  | { status: "cancelled" };
+
+/**
+ * Runs one photo attempt and, for a recoverable pre-export failure, one cold
+ * restart followed by a retry from the beginning. A failed retry is reported
+ * as a failed photo; `recover(true)` restores the worker for the next queued
+ * photo without retrying that photo again. Export and runtime failures are
+ * rejected by `shouldRecover` and are never retried here.
+ */
+export async function runWithWorkerRecovery<T>(
+  attempt: () => Promise<T>,
+  recover: (resetRecovery: boolean) => Promise<unknown>,
+  shouldRecover: (error: unknown) => boolean,
+  cancelled: () => boolean
+): Promise<WorkerRecoveryResult<T>> {
+  if (cancelled()) return { status: "cancelled" };
+  try {
+    const value = await attempt();
+    return cancelled() ? { status: "cancelled" } : { status: "success", value };
+  } catch (error) {
+    if (cancelled()) return { status: "cancelled" };
+    if (!shouldRecover(error)) {
+      return { status: "failed", photoError: error, error, workerRetired: true };
+    }
+    try {
+      await recover(false);
+    } catch (recoveryError) {
+      return {
+        status: "failed",
+        photoError: error,
+        error: recoveryError,
+        workerRetired: true,
+      };
+    }
+    if (cancelled()) return { status: "cancelled" };
+  }
+
+  try {
+    const value = await attempt();
+    return cancelled() ? { status: "cancelled" } : { status: "success", value };
+  } catch (retryError) {
+    if (cancelled()) return { status: "cancelled" };
+    if (!shouldRecover(retryError)) {
+      return {
+        status: "failed",
+        photoError: retryError,
+        error: retryError,
+        workerRetired: true,
+      };
+    }
+    try {
+      await recover(true);
+    } catch (recoveryError) {
+      return {
+        status: "failed",
+        photoError: retryError,
+        error: recoveryError,
+        workerRetired: true,
+      };
+    }
+    if (cancelled()) return { status: "cancelled" };
+    return {
+      status: "failed",
+      photoError: retryError,
+      error: retryError,
+      workerRetired: false,
+    };
+  }
+}

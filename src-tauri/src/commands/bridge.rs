@@ -707,6 +707,18 @@ impl ProjectBatch {
         self.recovery_used = true;
         Ok(())
     }
+
+    /// Photo retries may start from any editor phase, including the first
+    /// photo and a failed replay. An unconfirmed export always remains a
+    /// hard blocker. `reset_recovery` is used only after a failed retry to
+    /// arm the next queued photo; it never permits another photo retry.
+    fn begin_photo_cold_recovery(&mut self, reset_recovery: bool) -> Result<(), String> {
+        if self.export_blocked() || (self.recovery_used && !reset_recovery) {
+            return Err("Meitu: cold recovery is not safe for this worker".into());
+        }
+        self.recovery_used = true;
+        Ok(())
+    }
 }
 
 const fn empty_batch() -> std::sync::Mutex<ProjectBatch> {
@@ -1147,7 +1159,13 @@ pub async fn confirm_meitu_project_export(
 }
 
 #[tauri::command]
-pub async fn recover_meitu_project_open(project_worker: Option<usize>) -> Result<String, String> {
+pub async fn recover_meitu_project_open(
+    project_worker: Option<usize>,
+    photo_retry: Option<bool>,
+    reset_recovery: Option<bool>,
+) -> Result<String, String> {
+    let photo_retry = photo_retry.unwrap_or(false);
+    let reset_recovery = reset_recovery.unwrap_or(false);
     tauri::async_runtime::spawn_blocking(move || {
         let _scope = worker::enter_project(project_worker)?;
         let _operation = worker::operation(&MEITU_OPERATION)
@@ -1160,10 +1178,14 @@ pub async fn recover_meitu_project_open(project_worker: Option<usize>) -> Result
         if keep_meitu_open() {
             return Err("Meitu: cold recovery is disabled while keeping Meitu open".into());
         }
-        project_batch()
-            .lock()
-            .map_err(|e| e.to_string())?
-            .begin_cold_recovery()?;
+        {
+            let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
+            if photo_retry {
+                batch.begin_photo_cold_recovery(reset_recovery)?;
+            } else {
+                batch.begin_cold_recovery()?;
+            }
+        }
         let started = Instant::now();
         force_stop_meitu().map_err(project_command_error)?;
         // Cold recovery is the only path that clears session working data:
@@ -1175,6 +1197,11 @@ pub async fn recover_meitu_project_open(project_worker: Option<usize>) -> Result
         {
             let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
             batch.phase = ProjectEditorPhase::Home;
+            if photo_retry {
+                // The post-retry recovery prepares the next photo; the
+                // initial photo recovery keeps its one-restart guard set.
+                batch.recovery_used = !reset_recovery;
+            }
         }
         Ok(format!(
             "worker_id={} user_id={} display_id={display} cold recovery_ms={}",
@@ -5681,6 +5708,24 @@ mod meitu_window_tests {
         batch.begin_open().unwrap();
         assert!(batch.begin_cold_recovery().is_ok());
         assert!(batch.begin_cold_recovery().is_err());
+    }
+
+    #[test]
+    fn photo_cold_recovery_allows_replay_but_preserves_unconfirmed_exports() {
+        let mut first_photo = ProjectBatch::default();
+        first_photo.begin_photo_cold_recovery(false).unwrap();
+
+        let mut replay = ProjectBatch {
+            phase: ProjectEditorPhase::EditorActive,
+            ..Default::default()
+        };
+        replay.begin_photo_cold_recovery(false).unwrap();
+        assert!(replay.begin_photo_cold_recovery(false).is_err());
+        // Explicit post-retry cleanup may arm the next photo, but an
+        // unconfirmed export still prohibits every recovery mode.
+        replay.begin_photo_cold_recovery(true).unwrap();
+        replay.export = Some("/data/media/10/DCIM/Camera/export.jpg".into());
+        assert!(replay.begin_photo_cold_recovery(true).is_err());
     }
 
     #[test]

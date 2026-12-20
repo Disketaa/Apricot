@@ -14,20 +14,29 @@ import type { PhotoItem } from "@shared/types";
 import { useEditorStore } from "@/store/useEditorStore";
 
 import { classifyExportJobFailure } from "./exportOutcome";
-import { openProjectPhotoWithRecovery } from "./openProjectPhotoWithRecovery";
+import {
+  openProjectPhotoWithRecovery,
+  recoverProjectPhotoSession,
+} from "./openProjectPhotoWithRecovery";
 import { findPersistedProjectExportPath, shouldStopProjectRuntime } from "./projectExportRecovery";
 import {
   appliedChainSignature,
   canApplyProjectMacroChain,
   instantiateMacro,
 } from "./projectMacroModel";
-import { createWorkerQueue, runQueuedWorker } from "./workerQueue";
+import { createWorkerQueue, runQueuedWorker, runWithWorkerRecovery } from "./workerQueue";
 
 interface ProjectRunResult {
   total: number;
   saved: number;
   failures: string[];
   cancelled: boolean;
+}
+
+interface PhotoAttemptContext {
+  stage: string;
+  hostStored: boolean;
+  persistedPath?: string;
 }
 
 function errorMessage(error: unknown): string {
@@ -142,113 +151,146 @@ export async function runProjectScenarios(
     updateProcessingPhotos();
   };
 
+  const processPhotoAttempt = async (
+    worker: number,
+    photo: PhotoItem,
+    context: PhotoAttemptContext
+  ): Promise<boolean> => {
+    if (runtimeFailed) throw new Error("Пакет остановлен после сбоя Android.");
+    context.stage = "open";
+    const previousOpens = workerOpenCounts.get(worker) ?? 0;
+    const openingStarted = performance.now();
+    const opened = await openProjectPhotoWithRecovery(
+      photo.path,
+      worker,
+      previousOpens > 0,
+      signal,
+      (reason, detail) =>
+        addLog(`[worker] worker_id=${worker} recovery_reason=${reason} ${detail}`),
+      { recover: false }
+    );
+    workerOpenCounts.set(worker, previousOpens + 1);
+    addLog(
+      `[worker] worker_id=${worker} photo=${photo.name} opening_attempt=${previousOpens === 0 ? "cold" : "warm"} opening_ms=${Math.round(performance.now() - openingStarted)} readiness_ms=${opened.readinessMs ?? "unavailable"} reuse_count=${previousOpens}`
+    );
+    opened.logs.forEach(addLog);
+    if (signal.aborted || runtimeFailed) return false;
+
+    context.stage = "replay";
+    let completedMs = 0;
+    for (const scenario of scenarios) {
+      if (signal.aborted || runtimeFailed) return false;
+      const startPercent = 48 + Math.floor((44 * completedMs) / plannedMs);
+      completedMs += scenario.plannedMs;
+      const endPercent = 48 + Math.floor((44 * completedMs) / plannedMs);
+      setProgress({
+        stage: scenario.name,
+        percent: startPercent,
+        etaSeconds: Math.ceil((plannedMs - completedMs + scenario.plannedMs) / 1000),
+        determinate: true,
+      });
+      await replayMeituMacro(scenario.steps, scenario.width, scenario.height, {
+        projectWorker: worker,
+        projectProgress: {
+          stage: scenario.name,
+          startPercent,
+          endPercent,
+          remainingMs: plannedMs - completedMs,
+        },
+      });
+    }
+
+    if (signal.aborted || runtimeFailed) return false;
+
+    setProgress({
+      stage: "Сохранение результата…",
+      percent: 94,
+      etaSeconds: 0,
+      determinate: true,
+    });
+    context.stage = "export";
+    const exported = await saveMeituPhoto(true, worker);
+    exported.logs.forEach(addLog);
+    if (!exported.processedPath) throw new Error("Meitu не вернула сохранённое фото.");
+    const exportedPath = exported.processedPath;
+    context.stage = "project save";
+    const savedResult = commit.then(async () => {
+      const updatedProject = await saveProjectResult(project.id, photo.id, exportedPath, signature);
+      context.persistedPath = findPersistedProjectExportPath(updatedProject, photo.id);
+      syncProjectPhotos(updatedProject, false, [photo.id]);
+      saved++;
+      pendingIds.delete(photo.id);
+      activePhotos.delete(worker);
+      updateProcessingPhotos();
+    });
+    commit = savedResult.catch(() => {});
+    await savedResult;
+    // Once the project save commits, confirmation failures must never trigger
+    // a photo retry: the persisted photo and its export recovery duty remain.
+    context.hostStored = true;
+    context.stage = "export confirmation";
+    if (!context.persistedPath) throw new Error("Проект не вернул путь сохранённого фото.");
+    await confirmMeituProjectExport(worker, true, context.persistedPath);
+    return true;
+  };
+
   const processPhoto = async (
     worker: number,
     _index: number,
     photo: PhotoItem
   ): Promise<boolean> => {
-    let stage = "open";
-    // Set once the project save commits: a confirmation failure after that
-    // keeps the photo saved and only leaves Android cleanup pending.
-    let hostStored = false;
-    let persistedPath: string | undefined;
+    let context: PhotoAttemptContext = { stage: "open", hostStored: false };
     reportActiveWorkers(++activeWorkers);
     assignWorkerPhoto(worker, photo);
     try {
-      if (runtimeFailed) throw new Error("Пакет остановлен после сбоя Android.");
-      const previousOpens = workerOpenCounts.get(worker) ?? 0;
-      const openingStarted = performance.now();
-      const opened = await openProjectPhotoWithRecovery(
-        photo.path,
-        worker,
-        previousOpens > 0,
-        signal,
-        (reason, detail) =>
-          addLog(`[worker] worker_id=${worker} recovery_reason=${reason} ${detail}`)
+      const result = await runWithWorkerRecovery(
+        async () => {
+          context = { stage: "open", hostStored: false };
+          return processPhotoAttempt(worker, photo, context);
+        },
+        (resetRecovery) => recoverProjectPhotoSession(worker, resetRecovery),
+        (error) => {
+          const message = errorMessage(error);
+          return (
+            !runtimeFailed &&
+            !signal.aborted &&
+            !shouldStopProjectRuntime(message) &&
+            !message.includes("unconfirmed export remains") &&
+            !context.hostStored &&
+            (context.stage === "open" || context.stage === "replay")
+          );
+        },
+        () => signal.aborted || runtimeFailed
       );
-      workerOpenCounts.set(worker, previousOpens + 1);
-      addLog(
-        `[worker] worker_id=${worker} photo=${photo.name} opening_attempt=${previousOpens === 0 ? "cold" : "warm"} opening_ms=${Math.round(performance.now() - openingStarted)} readiness_ms=${opened.readinessMs ?? "unavailable"} reuse_count=${previousOpens}`
-      );
-      opened.logs.forEach(addLog);
-      if (signal.aborted) return false;
-
-      let completedMs = 0;
-      for (const scenario of scenarios) {
-        if (signal.aborted) return false;
-        const startPercent = 48 + Math.floor((44 * completedMs) / plannedMs);
-        completedMs += scenario.plannedMs;
-        const endPercent = 48 + Math.floor((44 * completedMs) / plannedMs);
-        setProgress({
-          stage: scenario.name,
-          percent: startPercent,
-          etaSeconds: Math.ceil((plannedMs - completedMs + scenario.plannedMs) / 1000),
-          determinate: true,
-        });
-        await replayMeituMacro(scenario.steps, scenario.width, scenario.height, {
-          projectWorker: worker,
-          projectProgress: {
-            stage: scenario.name,
-            startPercent,
-            endPercent,
-            remainingMs: plannedMs - completedMs,
-          },
-        });
-      }
-
-      if (signal.aborted) return false;
-
-      setProgress({
-        stage: "Сохранение результата…",
-        percent: 94,
-        etaSeconds: 0,
-        determinate: true,
-      });
-      stage = "export";
-      const exported = await saveMeituPhoto(true, worker);
-      exported.logs.forEach(addLog);
-      if (!exported.processedPath) throw new Error("Meitu не вернула сохранённое фото.");
-      const exportedPath = exported.processedPath;
-      stage = "project save";
-      const savedResult = commit.then(async () => {
-        const updatedProject = await saveProjectResult(
-          project.id,
-          photo.id,
-          exportedPath,
-          signature
-        );
-        persistedPath = findPersistedProjectExportPath(updatedProject, photo.id);
-        syncProjectPhotos(updatedProject, false, [photo.id]);
-        saved++;
+      if (result.status === "cancelled") {
         pendingIds.delete(photo.id);
-        activePhotos.delete(worker);
-        updateProcessingPhotos();
-      });
-      commit = savedResult.catch(() => {});
-      await savedResult;
-      hostStored = true;
-      stage = "export confirmation";
-      if (!persistedPath) throw new Error("Проект не вернул путь сохранённого фото.");
-      await confirmMeituProjectExport(worker, true, persistedPath);
-      return true;
-    } catch (error) {
-      activePhotos.delete(worker);
-      pendingIds.delete(photo.id);
-      updateProcessingPhotos();
-      const context =
-        workerContexts.get(worker) ?? `worker_id=${worker} user_id=unknown display_id=unknown`;
-      const outcome = classifyExportJobFailure(stage, hostStored, signal?.aborted === true);
-      if (outcome.pendingCleanup) {
-        if (shouldStopProjectRuntime(errorMessage(error))) runtimeFailed = true;
-        addLog(
-          `[export] ${context} stage=${stage} photo=${photo.name} saved=true cleanup_pending=${errorMessage(error)}`
-        );
         return false;
       }
-      const message = `[export] ${context} stage=${stage} photo=${photo.name} error=${errorMessage(error)}`;
-      console.error(message, error);
-      recordFailure(message);
-      return false;
+      if (result.status === "success") {
+        return result.value && !runtimeFailed && !signal.aborted;
+      }
+
+      const workerContext =
+        workerContexts.get(worker) ?? `worker_id=${worker} user_id=unknown display_id=unknown`;
+      const outcome = classifyExportJobFailure(context.stage, context.hostStored, signal.aborted);
+      if (outcome.pendingCleanup) {
+        if (shouldStopProjectRuntime(errorMessage(result.photoError))) runtimeFailed = true;
+        addLog(
+          `[export] ${workerContext} stage=${context.stage} photo=${photo.name} saved=true cleanup_pending=${errorMessage(result.photoError)}`
+        );
+      } else {
+        const message = `[export] ${workerContext} stage=${context.stage} photo=${photo.name} error=${errorMessage(result.photoError)}`;
+        console.error(message, result.photoError);
+        recordFailure(message);
+      }
+      if (result.error !== result.photoError) {
+        if (shouldStopProjectRuntime(errorMessage(result.error))) runtimeFailed = true;
+        addLog(
+          `[export] ${workerContext} stage=${context.stage} photo=${photo.name} recovery_error=${errorMessage(result.error)}`
+        );
+      }
+      pendingIds.delete(photo.id);
+      return !result.workerRetired && !runtimeFailed && !signal.aborted;
     } finally {
       activePhotos.delete(worker);
       updateProcessingPhotos();
