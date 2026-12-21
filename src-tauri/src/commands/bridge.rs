@@ -2730,14 +2730,15 @@ fn editor_sample_allowed(
     project: bool,
     hierarchy_was_ready: bool,
     last_ui_loading: bool,
-    hierarchy_error: Option<&str>,
-) -> Result<bool, String> {
-    // A static preview cannot override explicit evidence that the toolbar
-    // was still loading. Let the existing photo recovery reopen the editor.
-    if project && last_ui_loading && let Some(error) = hierarchy_error {
-        return Err(format!("Meitu: editor controls still loading before hierarchy failure: {error}"));
+    hierarchy_error: &mut Option<String>,
+) -> bool {
+    if project && last_ui_loading {
+        // Keep polling under the original deadline. A static frame cannot
+        // override Loading, and a latched error would disable the next poll.
+        *hierarchy_error = None;
+        return false;
     }
-    Ok(hierarchy_was_ready || hierarchy_error.is_some())
+    hierarchy_was_ready || hierarchy_error.is_some()
 }
 
 fn frame_is_newer(
@@ -4348,8 +4349,6 @@ pub async fn open_photo_in_meitu(
                                             };
                                         }
                                         Err(error) => {
-                                            // A hierarchy timeout is not a dialog. Keep the
-                                            // window/frame path, but do not retry hierarchy.
                                             hierarchy_error = Some(error.clone());
                                             last_unmet_condition = if last_ui_loading {
                                                 "editor UI controls missing in last hierarchy".into()
@@ -4366,8 +4365,8 @@ pub async fn open_photo_in_meitu(
                                     project_scenario,
                                     hierarchy_was_ready,
                                     last_ui_loading,
-                                    hierarchy_error.as_deref(),
-                                )? {
+                                    &mut hierarchy_error,
+                                ) {
                                     previous = None;
                                     continue;
                                 }
@@ -6219,15 +6218,24 @@ mod meitu_window_tests {
 
     #[test]
     fn project_loading_then_hierarchy_failure_cannot_release_replay() {
-        let error = Some("hierarchy unavailable or timed out");
-        assert!(editor_sample_allowed(true, false, true, error).is_err());
+        let mut error = None;
+        for failure in ["exit 137", "command timed out"] {
+            error = Some(failure.into());
+            assert!(!editor_sample_allowed(true, false, true, &mut error));
+            assert!(error.is_none(), "next hierarchy poll must remain enabled");
+        }
         // The Ready observation itself still precedes both stability samples.
-        assert!(!editor_sample_allowed(true, false, false, None).unwrap());
-        assert!(editor_sample_allowed(true, true, false, None).unwrap());
-        assert!(editor_sample_allowed(true, true, false, error).unwrap());
-        // Preserve the fallback when there was no explicit Loading observation.
-        assert!(editor_sample_allowed(true, false, false, error).unwrap());
-        assert!(editor_sample_allowed(false, false, true, error).unwrap());
+        assert!(!editor_sample_allowed(true, false, false, &mut error));
+        assert!(editor_sample_allowed(true, true, false, &mut error));
+    }
+
+    #[test]
+    fn hierarchy_failure_preserves_existing_frame_fallback() {
+        let mut error = Some("command timed out".into());
+        assert!(editor_sample_allowed(true, true, false, &mut error));
+        assert!(editor_sample_allowed(true, false, false, &mut error));
+        assert!(editor_sample_allowed(false, false, true, &mut error));
+        assert!(error.is_some());
     }
 
     #[test]

@@ -12,6 +12,7 @@ public final class ApricotDisplay {
     private static final int WIDTH = 374;
     private static final int HEIGHT = 806;
     private static final long CAPTURE_TIMEOUT_NS = 2_000_000_000L;
+    private static final long OBSERVATION_NS = 45_000_000_000L;
     // A monitoring probe may wait briefly for an in-flight conversion; the
     // bound stays well below the consumer's 1 s socket read timeout. On a
     // static screen no frame arrives and the probe answers UNCHANGED.
@@ -22,7 +23,8 @@ public final class ApricotDisplay {
     private static byte[] latestFrame;
     // RGBA publishing is demand-driven: frames are acquired and closed
     // continuously, but converted only for the initial frame and while a
-    // capture or preview request is armed.
+    // capture or preview request is armed. Templates can open a bounded
+    // observation window so the final acquired image is never skipped.
     private static final DemandTracker tracker = new DemandTracker();
     private static volatile String diagnosticContext = "";
     private static volatile int diagnosticDisplay;
@@ -402,6 +404,56 @@ public final class ApricotDisplay {
             writePayload(output, frame);
             return;
         }
+        if ("observe start".equals(command) || "observe stop".equals(command)) {
+            synchronized (ApricotDisplay.class) {
+                if ("observe start".equals(command) && drainError != null) {
+                    output.writeBytes("ERROR ImageReader: " + drainError.replace('\n', ' ') + "\n");
+                    output.flush();
+                    return;
+                }
+                if ("observe start".equals(command)) {
+                    tracker.startObservation(System.nanoTime(), OBSERVATION_NS);
+                    output.writeBytes("OBSERVING " + tracker.acquiredSequence() + "\n");
+                } else {
+                    tracker.stopObservation();
+                    output.writeBytes("OBSERVATION_STOPPED\n");
+                }
+            }
+            output.flush();
+            return;
+        }
+        if (command.startsWith("observe snapshot ")) {
+            long cursor;
+            try {
+                cursor = Long.parseLong(command.substring("observe snapshot ".length()));
+            } catch (NumberFormatException ignored) {
+                output.writeBytes("ERROR invalid observation cursor\n");
+                output.flush();
+                return;
+            }
+            long acquired;
+            long published;
+            byte[] payload;
+            synchronized (ApricotDisplay.class) {
+                if (!tracker.observationActive(System.nanoTime()) || drainError != null) {
+                    String detail = drainError == null ? "observation expired or stopped" : drainError;
+                    output.writeBytes("ERROR ImageReader: " + detail.replace('\n', ' ') + "\n");
+                    output.flush();
+                    return;
+                }
+                acquired = tracker.acquiredSequence();
+                published = tracker.publishedSequence();
+                payload = latestFrame != null && published > cursor ? latestFrame : null;
+            }
+            output.writeBytes("FRAME " + published + " " + WIDTH + " " + HEIGHT + " "
+                    + (payload == null ? 0 : payload.length) + " " + acquired + "\n");
+            if (payload == null) {
+                output.flush();
+            } else {
+                writePayload(output, payload);
+            }
+            return;
+        }
         if ("stats".equals(command)) {
             // Aggregated device-side counters, read once after a benchmark
             // run rather than per frame.
@@ -474,6 +526,7 @@ final class DemandTracker {
     private long publishedSequence;
     private long convertedFrames;
     private long conversionNanos;
+    private long observationDeadline;
 
     void arm() {
         armed = true;
@@ -484,9 +537,24 @@ final class DemandTracker {
     }
 
     boolean shouldConvert() {
-        // The initial frame is always converted so the first consumer sees
-        // content immediately; afterwards only armed requests convert.
-        return publishedSequence == 0 || armed;
+        return publishedSequence == 0 || armed
+                || (observationDeadline != 0 && observationActive(System.nanoTime()));
+    }
+
+    void startObservation(long now, long duration) {
+        observationDeadline = now + duration;
+    }
+
+    boolean observationActive(long now) {
+        return observationDeadline != 0 && observationDeadline - now > 0;
+    }
+
+    void stopObservation() {
+        observationDeadline = 0;
+    }
+
+    long acquiredSequence() {
+        return acquiredSequence;
     }
 
     boolean isArmed() {

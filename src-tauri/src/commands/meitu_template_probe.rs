@@ -12,7 +12,8 @@ use super::{
     project_command_error, read_macro_editor_ui_for_target, worker,
 };
 use crate::commands::{
-    meitu_live_capture::{EDITOR_FRAME, project_frame_baseline, timed_pixels_timeout},
+    meitu_display::{ObservationRequest, ObservationResponse},
+    meitu_live_capture::{EDITOR_FRAME, project_frame_baseline, project_observe},
     meitu_template_selector::{
         Control, MatchError, TemplateCard, find_control, find_template_card,
         find_template_card_for_apply, is_retouch_toolbar,
@@ -21,6 +22,7 @@ use crate::commands::{
 
 const STAGE_TIMEOUT: Duration = Duration::from_secs(8);
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
+const POLL_INTERVAL: Duration = Duration::from_millis(120);
 // A hierarchy sample starts its own Android process. Do not start a
 // final partial-budget process: an artificial timeout is not fresh UI evidence.
 fn hierarchy_budget(remaining: Duration) -> Option<Duration> {
@@ -31,6 +33,88 @@ fn hierarchy_read_failure(last: Option<&MatchError>, error: &str) -> String {
     match last {
         None => error.into(),
         Some(last) => format!("{}; hierarchy: {error}", error_description(last)),
+    }
+}
+
+// Preserve the full-call budget for navigation. After the one authorized
+// tap, a final bounded read can confirm the marker without another action.
+fn marker_budget(remaining: Duration) -> Option<Duration> {
+    (remaining > POLL_INTERVAL).then_some(remaining.min(IO_TIMEOUT))
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum MarkerState {
+    NameMissing,
+    MarkerPending,
+    Processing,
+    Applied,
+}
+
+fn template_marker_state(xml: &str, title: &str, bounds: [i32; 4]) -> Result<MarkerState, String> {
+    match find_template_card_for_apply(xml, title) {
+        Ok(candidate) if candidate.bounds != bounds => {
+            Err("Карточка шаблона сместилась после нажатия".into())
+        }
+        Ok(candidate) if candidate.processing => Ok(MarkerState::Processing),
+        Ok(candidate) if candidate.applied => Ok(MarkerState::Applied),
+        Ok(_) => Ok(MarkerState::MarkerPending),
+        Err(MatchError::Missing) => Ok(MarkerState::NameMissing),
+        Err(error) => Err(error_description(&error)),
+    }
+}
+
+#[derive(Default)]
+struct MarkerEvidence {
+    attempts: usize,
+    missing_name: usize,
+    pending_marker: usize,
+    hierarchy_timeouts: usize,
+    last: Option<MarkerState>,
+}
+
+impl MarkerEvidence {
+    fn remaining(&self, elapsed: Duration) -> Duration {
+        // Keep processing inside the display's 45 s observation window,
+        // reserving time for baseline and post-application verification.
+        let budget = if self.last == Some(MarkerState::Processing) {
+            Duration::from_secs(24)
+        } else {
+            STAGE_TIMEOUT
+        };
+        budget.saturating_sub(elapsed)
+    }
+
+    fn record(&mut self, state: MarkerState) -> bool {
+        self.last = Some(state);
+        match state {
+            MarkerState::NameMissing => self.missing_name += 1,
+            MarkerState::MarkerPending => self.pending_marker += 1,
+            MarkerState::Processing => {}
+            MarkerState::Applied => return true,
+        }
+        false
+    }
+
+    fn detail(&self, elapsed: Duration) -> String {
+        let last = match self.last {
+            Some(MarkerState::NameMissing) => "точное полное имя не найдено",
+            Some(MarkerState::Processing) => {
+                "Meitu всё ещё показывает индикатор обработки на выбранной карточке"
+            }
+            Some(MarkerState::MarkerPending) => {
+                "точная карточка найдена, но маркер применения отсутствует"
+            }
+            Some(MarkerState::Applied) => "маркер точной карточки подтверждён",
+            None => "нет валидного снимка иерархии",
+        };
+        format!(
+            "{last}; elapsed={} ms; reads={}; name_missing={}; marker_pending={}; hierarchy_timeouts={}",
+            elapsed.as_millis(),
+            self.attempts,
+            self.missing_name,
+            self.pending_marker,
+            self.hierarchy_timeouts
+        )
     }
 }
 
@@ -118,6 +202,56 @@ impl Probe<'_> {
             thread::sleep(
                 Duration::from_millis(120).min(STAGE_TIMEOUT.saturating_sub(start.elapsed())),
             );
+        }
+    }
+
+    fn wait_for_applied_marker(&self, title: &str, bounds: [i32; 4]) -> Result<u64, String> {
+        let started = Instant::now();
+        let mut evidence = MarkerEvidence::default();
+        let failed = |detail: &str| {
+            format!(
+                "Meitu, Маркер применения шаблона (экспорт не запущен), display {}: {detail}",
+                self.target.0
+            )
+        };
+        loop {
+            self.check()?;
+            let remaining = evidence.remaining(started.elapsed());
+            let Some(timeout) = marker_budget(remaining) else {
+                return Err(failed(&evidence.detail(started.elapsed())));
+            };
+            evidence.attempts += 1;
+            match self.hierarchy(timeout) {
+                Ok(xml) => {
+                    let state = template_marker_state(&xml, title, bounds).map_err(|error| {
+                        failed(&format!("{error}; {}", evidence.detail(started.elapsed())))
+                    })?;
+                    if evidence.record(state) {
+                        let elapsed = started.elapsed();
+                        eprintln!(
+                            "[template.marker] display_id={} {}",
+                            self.target.0,
+                            evidence.detail(elapsed)
+                        );
+                        return Ok(elapsed.as_millis() as u64);
+                    }
+                }
+                // A short remaining read may time out. Do not invent a
+                // new UI state or retry a dead/changed display.
+                Err(error)
+                    if !error.contains("Meitu Android runtime lost:")
+                        && error.contains(" hierarchy timed_out=true ") =>
+                {
+                    evidence.hierarchy_timeouts += 1;
+                }
+                Err(error) => {
+                    return Err(failed(&format!(
+                        "{error}; {}",
+                        evidence.detail(started.elapsed())
+                    )));
+                }
+            }
+            thread::sleep(POLL_INTERVAL.min(evidence.remaining(started.elapsed())));
         }
     }
 
@@ -216,7 +350,81 @@ fn display_photo_sample(frame: &[u8], roi: [usize; 4]) -> PhotoSample {
     })
 }
 
-fn reference_pose(frame: &[u8], bottom: usize) -> Result<[usize; 4], String> {
+#[derive(Clone, Copy, Debug)]
+struct FrameObservation {
+    sequence: u64,
+    acquired: u64,
+}
+
+impl FrameObservation {
+    fn stable_with(self, prior: Self) -> bool {
+        // Acquired advances before conversion; an increasing delivered
+        // sequence is evidence even if one more image is awaiting conversion.
+        // An identical sequence can only prove stillness if no acquisition
+        // occurred between observations.
+        self.acquired >= prior.acquired
+            && self.sequence <= self.acquired
+            && prior.sequence <= prior.acquired
+            && (self.sequence > prior.sequence
+                || (self.sequence == prior.sequence && self.sequence == self.acquired))
+    }
+
+    fn beyond(self, cursor: u64) -> bool {
+        self.sequence > cursor && self.sequence <= self.acquired
+    }
+}
+
+#[derive(Debug, Default)]
+struct FrameEvidence {
+    reads: usize,
+    missing: usize,
+    outside_cursor: usize,
+    samples: usize,
+    last: Option<FrameObservation>,
+    score: Option<f64>,
+    last_delta: Option<f64>,
+}
+
+// Lifetime is nested inside the exact worker/display scope. Stop on success,
+// early return or cancellation; the device also has its own hard deadline.
+struct TemplateObservation<'a> {
+    target: &'a (u32, u32, String),
+}
+
+impl TemplateObservation<'_> {
+    fn start(target: &(u32, u32, String)) -> Result<TemplateObservation<'_>, String> {
+        let guard = TemplateObservation { target };
+        match project_observe(target, ObservationRequest::Start)? {
+            ObservationResponse::Started(cursor) => {
+                eprintln!(
+                    "[template.frames] display_id={} observation_started acquired={cursor}",
+                    target.0
+                );
+                Ok(guard)
+            }
+            _ => Err("ImageReader did not acknowledge template observation".into()),
+        }
+    }
+}
+
+impl Drop for TemplateObservation<'_> {
+    fn drop(&mut self) {
+        if let Err(error) = project_observe(self.target, ObservationRequest::Stop) {
+            eprintln!(
+                "[template.frames] display_id={} observation_stop={error}",
+                self.target.0
+            );
+        }
+    }
+}
+
+#[derive(Default)]
+struct ObservationFrame {
+    sequence: u64,
+    rgba: Vec<u8>,
+}
+
+fn reference_pose(frame: &[u8], bottom: usize) -> Result<([usize; 4], f64), String> {
     // This first Benchmark mode intentionally uses the bundled test image,
     // never a project photo. Derive the aspect ratio from the actual asset.
     let thumbnail = image::load_from_memory(include_bytes!("../../resources/macro-reference.jpg"))
@@ -229,12 +437,14 @@ fn reference_pose(frame: &[u8], bottom: usize) -> Result<[usize; 4], String> {
     });
     let width = EDITOR_FRAME[2] as usize;
     let mut plausible = Vec::new();
+    let mut top_score = f64::INFINITY;
     for x in (0..=76).step_by(4) {
         let photo_width = width - 2 * x;
         let photo_height = (photo_width * source_h + source_w / 2) / source_w;
         for top in (20..=bottom.saturating_sub(photo_height)).step_by(4) {
             let roi = [x, top, width - x, top + photo_height];
             let error = delta(&reference, &display_photo_sample(frame, roi));
+            top_score = top_score.min(error);
             if error <= 13.0 {
                 plausible.push((roi, error));
             }
@@ -242,35 +452,58 @@ fn reference_pose(frame: &[u8], bottom: usize) -> Result<[usize; 4], String> {
     }
     plausible.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
     let Some(&(best, error)) = plausible.first() else {
-        return Err(
-            "Эталонное фото не опознано в кадре: безопасная зона сравнения неизвестна".into(),
-        );
+        return Err(format!(
+            "Эталонное фото не опознано: score={top_score:.2}, порог ≤13; безопасная зона неизвестна"
+        ));
     };
     if plausible.iter().skip(1).any(|(roi, score)| {
         *score <= error + 2.0 && roi.iter().zip(best).any(|(&a, b)| a.abs_diff(b) >= 16)
     }) {
-        return Err("Положение эталонного фото неоднозначно".into());
+        return Err(format!(
+            "Положение эталонного фото неоднозначно: score={error:.2}"
+        ));
     }
-    Ok(best)
+    Ok((best, error))
 }
 
 impl Probe<'_> {
-    fn fresh_frame(&self, sequence: &mut u64, since: Instant) -> Result<Option<Vec<u8>>, String> {
+    fn observe_frame<'a>(
+        &self,
+        after: u64,
+        stats: &mut FrameEvidence,
+        cache: &'a mut ObservationFrame,
+    ) -> Result<Option<(FrameObservation, &'a [u8])>, String> {
         self.check()?;
-        let captured = timed_pixels_timeout(IO_TIMEOUT);
+        let response = project_observe(&self.target, ObservationRequest::Snapshot(cache.sequence))?;
         self.check()?;
-        let Some((w, h, rgba, next, received)) = captured else {
-            return Ok(None);
+        stats.reads += 1;
+        let ObservationResponse::Snapshot {
+            published,
+            acquired,
+            rgba,
+        } = response
+        else {
+            return Err("ImageReader returned no template observation".into());
         };
-        if !super::frame_is_newer(*sequence, since, next, received)
-            || w != EDITOR_FRAME[2]
-            || h != EDITOR_FRAME[3] + 1
-            || rgba.len() != (w as usize) * (h as usize) * 4
-        {
+        let observed = FrameObservation {
+            sequence: published,
+            acquired,
+        };
+        stats.last = Some(observed);
+        if let Some(rgba) = rgba {
+            cache.sequence = published;
+            cache.rgba = rgba;
+        }
+        if !observed.beyond(after) {
+            stats.outside_cursor += 1;
             return Ok(None);
         }
-        *sequence = next;
-        Ok(Some(rgba))
+        if cache.sequence != published || cache.rgba.is_empty() {
+            stats.missing += 1;
+            return Ok(None);
+        }
+        stats.samples += 1;
+        Ok(Some((observed, &cache.rgba)))
     }
 
     fn verify_application(
@@ -288,32 +521,38 @@ impl Probe<'_> {
             return Err("Карточка сместилась или шаблон уже применён. Экспорт не запущен".into());
         }
         let baseline_started = Instant::now();
-        let mut sequence = project_frame_baseline()?;
-        let mut pre = None;
+        let mut cache = ObservationFrame::default();
+        let mut pre_frames = FrameEvidence::default();
+        let mut pre: Option<(FrameObservation, PhotoSample)> = None;
         let mut roi = None;
         let baseline = loop {
             if baseline_started.elapsed() >= STAGE_TIMEOUT {
-                return Err(
-                    "Нет двух свежих стабильных кадров эталона до тапа. Экспорт не запущен".into(),
-                );
+                return Err(format!(
+                    "Стабильный кадр эталона до тапа не подтверждён ({pre_frames:?}). Экспорт не запущен"
+                ));
             }
-            if let Some(frame) = self.fresh_frame(&mut sequence, baseline_started)? {
+            if let Some((observed, frame)) = self.observe_frame(0, &mut pre_frames, &mut cache)? {
                 let area = match roi {
                     Some(area) => area,
                     None => {
-                        let area = reference_pose(&frame, card.bounds[1] as usize)?;
+                        let (area, score) = reference_pose(frame, card.bounds[1] as usize)
+                            .map_err(|error| {
+                                format!("{error} ({pre_frames:?}). Экспорт не запущен")
+                            })?;
+                        pre_frames.score = Some(score);
                         roi = Some(area);
                         area
                     }
                 };
-                let sample = display_photo_sample(&frame, area);
-                if pre
-                    .as_ref()
-                    .is_some_and(|prior| delta(prior, &sample) <= 1.0)
-                {
-                    break (area, sample);
+                let sample = display_photo_sample(frame, area);
+                if let Some((prior, pixels)) = &pre {
+                    let pair_delta = delta(pixels, &sample);
+                    pre_frames.last_delta = Some(pair_delta);
+                    if observed.stable_with(*prior) && pair_delta <= 1.0 {
+                        break (area, sample);
+                    }
                 }
-                pre = Some(sample);
+                pre = Some((observed, sample));
             }
             thread::sleep(Duration::from_millis(120));
         };
@@ -323,6 +562,13 @@ impl Probe<'_> {
         }
         let [l, t, r, b] = latest.bounds;
         let baseline_ms = baseline_started.elapsed().as_millis() as u64;
+        // Compare with the ImageReader acquisition cursor before dispatch,
+        // never the host timestamp of a buffer read after the action.
+        let before_tap = project_frame_baseline()?;
+        eprintln!(
+            "[template.frames] display_id={} stage=pre elapsed_ms={baseline_ms} {pre_frames:?}",
+            self.target.0
+        );
         self.tap_navigation(
             "Применить шаблон",
             Control {
@@ -330,44 +576,32 @@ impl Probe<'_> {
                 tap: [l + (r - l) / 2, t + (b - t) / 2],
             },
         )?;
-        let marker_started = Instant::now();
         // Fresh, display-scoped hierarchy: require the actual overlay inside
         // the exact re-resolved card, never selected text or an adjacent card.
-        let marker = self.wait_for(
-            "Маркер применения шаблона (экспорт не запущен)",
-            |xml| {
-                let candidate = find(xml)?;
-                if candidate.bounds == latest.bounds && candidate.applied {
-                    Ok(())
-                } else {
-                    Err(MatchError::Missing)
-                }
-            },
-        );
-        marker?;
-        let marker_ms = marker_started.elapsed().as_millis() as u64;
+        let marker_ms = self.wait_for_applied_marker(title, latest.bounds)?;
         let post_started = Instant::now();
-        // Measure only frames acquired after the marker was observed. This
-        // excludes transient dimming while Meitu is applying the template.
-        sequence = project_frame_baseline()?;
-        let mut changed_sample = None;
+        // Check the marker first, then verify the latest post-tap image.
+        let mut post_frames = FrameEvidence::default();
+        let mut changed_sample: Option<(FrameObservation, PhotoSample)> = None;
         let mean_delta = loop {
             if post_started.elapsed() >= STAGE_TIMEOUT {
-                return Err(
-                    "Стабильное изменение эталонного фото не подтверждено. Экспорт не запущен"
-                        .into(),
-                );
+                return Err(format!(
+                    "Маркер подтверждён ({marker_ms} мс), но стабильное изменение эталона не подтверждено (cursor={before_tap}; {post_frames:?}). Экспорт не запущен"
+                ));
             }
-            if let Some(frame) = self.fresh_frame(&mut sequence, post_started)? {
-                let sample = display_photo_sample(&frame, baseline.0);
+            if let Some((observed, frame)) =
+                self.observe_frame(before_tap, &mut post_frames, &mut cache)?
+            {
+                let sample = display_photo_sample(frame, baseline.0);
+                let change = delta(&baseline.1, &sample);
+                post_frames.last_delta = Some(change);
                 if material_photo_change(&baseline.1, &sample) {
-                    if changed_sample
-                        .as_ref()
-                        .is_some_and(|prior| delta(prior, &sample) <= 1.0)
-                    {
-                        break delta(&baseline.1, &sample);
+                    if changed_sample.as_ref().is_some_and(|(prior, pixels)| {
+                        observed.stable_with(*prior) && delta(pixels, &sample) <= 1.0
+                    }) {
+                        break change;
                     }
-                    changed_sample = Some(sample);
+                    changed_sample = Some((observed, sample));
                 } else {
                     changed_sample = None;
                 }
@@ -375,6 +609,10 @@ impl Probe<'_> {
             thread::sleep(Duration::from_millis(150));
         };
         let settled_ms = post_started.elapsed().as_millis() as u64;
+        eprintln!(
+            "[template.frames] display_id={} stage=post elapsed_ms={settled_ms} cursor={before_tap} {post_frames:?}",
+            self.target.0
+        );
         Ok(TemplateApplication {
             baseline_ms,
             settled_ms,
@@ -496,6 +734,7 @@ pub async fn inspect_meitu_template(
         }
         let replay = ActiveReplay::start(Some(run_id))?;
         let probe = Probe { adb: &adb, target, replay: &replay };
+        let _observation = if apply { Some(TemplateObservation::start(&probe.target)?) } else { None };
         let navigation = probe.wait_for("Вход в ретушь", |xml| discover(xml, &template_name))?;
         let retouch = match navigation {
             Navigation::Ready(retouch) => retouch,
@@ -539,6 +778,94 @@ pub async fn inspect_meitu_template(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn repeated_buffer_confirms_static_content_only_if_latest_acquisition_is_published() {
+        let first = FrameObservation {
+            sequence: 42,
+            acquired: 42,
+        };
+        let dropped = FrameObservation {
+            sequence: 42,
+            acquired: 43,
+        };
+        assert!(first.stable_with(first));
+        assert!(!dropped.stable_with(first));
+        assert!(!first.stable_with(dropped));
+        assert!(
+            FrameObservation {
+                sequence: 43,
+                acquired: 43
+            }
+            .stable_with(first)
+        );
+        assert!(
+            !FrameObservation {
+                sequence: 41,
+                acquired: 42
+            }
+            .stable_with(first)
+        );
+    }
+
+    #[test]
+    fn stable_registered_roi_accepts_progress_despite_one_acquisition_lag() {
+        // Published/acquired can differ both while converting and while a
+        // producer renders UI outside the already registered photo region.
+        let roi = [0, 104, 374, 603];
+        let width = EDITOR_FRAME[2] as usize;
+        let mut frame = vec![40; width * (EDITOR_FRAME[3] as usize + 1) * 4];
+        for (i, sample) in frame.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            sample[0] = (i % 173) as u8;
+        }
+        let first = display_photo_sample(&frame, roi);
+        frame[..104 * width * 4].fill(200);
+        let same_photo = display_photo_sample(&frame, roi);
+        assert!(delta(&first, &same_photo) <= 1.0);
+
+        let observed = [
+            FrameObservation {
+                sequence: 345,
+                acquired: 346,
+            },
+            FrameObservation {
+                sequence: 346,
+                acquired: 347,
+            },
+            FrameObservation {
+                sequence: 347,
+                acquired: 348,
+            },
+        ];
+        for pair in observed.windows(2) {
+            assert_ne!(pair[1].sequence, pair[1].acquired);
+            assert!(pair[1].stable_with(pair[0]));
+        }
+
+        let last = observed[2];
+        assert!(
+            !last.stable_with(last),
+            "an old repeated buffer cannot certify an unobserved acquisition"
+        );
+        assert!(
+            !last.beyond(last.acquired),
+            "an already-acquired buffer cannot count after tap"
+        );
+        assert!(
+            FrameObservation {
+                sequence: 349,
+                acquired: 350
+            }
+            .beyond(last.acquired)
+        );
+        assert!(
+            !FrameObservation {
+                sequence: 350,
+                acquired: 349
+            }
+            .beyond(last.acquired)
+        );
+    }
 
     #[test]
     fn application_photo_gate_accepts_tone_without_accepting_static_or_flat_frames() {
@@ -585,6 +912,76 @@ mod tests {
             discover_retouch(&ready, "Test"),
             Ok(RetouchNavigation::Templates(_))
         ));
+    }
+
+    #[test]
+    fn post_tap_retries_only_the_exact_card_until_its_marker_appears() {
+        let carousel = |cards: &str| {
+            format!(
+                r#"<hierarchy><node resource-id="com.mt.mtxx.mtxx:id/BF`" class="androidx.recyclerview.widget.RecyclerView" package="com.mt.mtxx.mtxx" enabled="true" scrollable="false" bounds="[0,600][374,707]">{cards}</node></hierarchy>"#
+            )
+        };
+        let card = |name: &str, left: i32, applied| {
+            let right = left + 55;
+            let name_left = left + 2;
+            let name_right = right - 2;
+            let overlay = if applied {
+                format!(
+                    r#"<node resource-id="com.mt.mtxx.mtxx:id/aK" class="android.widget.ImageView" package="com.mt.mtxx.mtxx" enabled="true" bounds="[{left},629][{right},697]"/>"#
+                )
+            } else {
+                String::new()
+            };
+            format!(
+                r#"<node class="android.widget.FrameLayout" package="com.mt.mtxx.mtxx" enabled="true" clickable="true" bounds="[{left},629][{right},697]"><node text="{name}" resource-id="com.mt.mtxx.mtxx:id/Bxv" class="android.widget.TextView" package="com.mt.mtxx.mtxx" enabled="true" bounds="[{name_left},680][{name_right},693]"/>{overlay}</node>"#
+            )
+        };
+        let bounds = [64, 629, 119, 697];
+        let exact_without_marker = carousel(&card("Milk tone", 64, false));
+        // Busy placeholder must not acquire identity from a clipped caption
+        // or a marker on a neighboring card.
+        let transient = carousel(&format!(
+            "{}{}",
+            card("Milk…", 64, false),
+            card("Other", 124, true)
+        ));
+        let recovered = carousel(&card("Milk tone", 64, true));
+        let check = |xml: &str| template_marker_state(xml, "Milk tone", bounds);
+        let busy = r#"<node resource-id="com.mt.mtxx.mtxx:id/progress_bar" class="android.widget.ProgressBar" package="com.mt.mtxx.mtxx" enabled="true" clickable="false" bounds="[70,641][114,685]"/>"#;
+        let processing = exact_without_marker.replacen("</node>", &format!("{busy}</node>"), 1);
+        assert_eq!(check(&processing), Ok(MarkerState::Processing));
+        let mut active = MarkerEvidence::default();
+        assert!(!active.record(MarkerState::Processing));
+        assert!(!active.remaining(STAGE_TIMEOUT).is_zero());
+        assert!(active.remaining(Duration::from_secs(24)).is_zero());
+        assert!(!active.record(MarkerState::MarkerPending));
+        assert!(active.remaining(STAGE_TIMEOUT).is_zero());
+        let mut poll = MarkerEvidence::default();
+        for xml in [&exact_without_marker, &transient, &transient] {
+            poll.attempts += 1;
+            assert!(!poll.record(check(xml).unwrap()));
+        }
+        assert_eq!((poll.pending_marker, poll.missing_name), (1, 2));
+        assert_eq!(poll.last, Some(MarkerState::NameMissing));
+        assert_eq!(check(&transient), Ok(MarkerState::NameMissing));
+        assert!(poll.record(check(&recovered).unwrap()));
+        let duplicate = carousel(&format!(
+            "{}{}",
+            card("Milk tone", 64, true),
+            card("Milk tone", 124, false)
+        ));
+        assert!(check(&duplicate).is_err());
+        assert!(check(&carousel(&card("Milk tone", 124, true))).is_err());
+    }
+
+    #[test]
+    fn marker_poll_uses_remainder_without_extending_the_stage_deadline() {
+        assert_eq!(
+            marker_budget(Duration::from_millis(643)),
+            Some(Duration::from_millis(643))
+        );
+        assert_eq!(marker_budget(STAGE_TIMEOUT), Some(IO_TIMEOUT));
+        assert_eq!(marker_budget(Duration::ZERO), None);
     }
 
     #[test]

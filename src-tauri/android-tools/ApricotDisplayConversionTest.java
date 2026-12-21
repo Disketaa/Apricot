@@ -3,7 +3,19 @@
 //
 //   javac -d target/android-tools-test android-tools/ApricotDisplay.java android-tools/ApricotDisplayConversionTest.java
 //   java -cp target/android-tools-test ApricotDisplayConversionTest
+import java.io.BufferedReader;
+import java.io.BufferedInputStream;
+import java.io.DataInputStream;
+import java.io.DataOutputStream;
+import java.io.InputStreamReader;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
+import java.net.InetAddress;
+import java.net.ServerSocket;
+import java.net.Socket;
+import java.util.concurrent.ConcurrentLinkedQueue;
+import java.util.concurrent.FutureTask;
+import java.util.concurrent.TimeUnit;
 import java.nio.ByteBuffer;
 import java.util.Arrays;
 import java.util.Random;
@@ -59,6 +71,10 @@ public final class ApricotDisplayConversionTest {
 
         public FakePlane[] getPlanes() {
             return planes;
+        }
+
+        public void close() {
+            // The desktop test buffers are GC-managed.
         }
 
         // A real ImageReader hands out a fresh buffer per acquired image; the
@@ -200,6 +216,7 @@ public final class ApricotDisplayConversionTest {
         benchmark("current conversion", current);
 
         demandTrackerChecks();
+        observationSocketChecks();
 
         // Regression: toRgba() must throw on unrecoverable per-frame geometry
         // so the drain thread can distinguish recoverable conversion failures
@@ -257,6 +274,132 @@ public final class ApricotDisplayConversionTest {
             }
         }
         System.out.println("ok toRgba converts valid geometry");
+    }
+
+    public static final class FakeReader {
+        final ConcurrentLinkedQueue<FakeImage> frames = new ConcurrentLinkedQueue<>();
+
+        public FakeImage acquireLatestImage() {
+            FakeImage image = frames.poll();
+            FakeImage newer;
+            while ((newer = frames.poll()) != null) {
+                image = newer;
+            }
+            return image;
+        }
+
+        void supply(int color) {
+            byte[] data = new byte[WIDTH * HEIGHT * 4];
+            Arrays.fill(data, (byte) color);
+            frames.add(image(data, WIDTH * 4, WIDTH * 4, 4, 0));
+        }
+    }
+
+    private static String request(DataInputStream rx, DataOutputStream tx,
+            String command, int pixel) throws Exception {
+        tx.writeBytes(command + "\n");
+        tx.flush();
+        StringBuilder head = new StringBuilder();
+        for (int c; (c = rx.read()) != '\n';) {
+            if (c == -1) throw new AssertionError("Unexpected socket EOF after " + command);
+            head.append((char) c);
+        }
+        String header = head.toString();
+        if (header.startsWith("FRAME ")) {
+            byte[] frame = new byte[Integer.parseInt(header.split(" ")[4])];
+            rx.readFully(frame);
+            if (frame.length != 0 && (frame[0] & 255) != pixel) {
+                throw new AssertionError("Unexpected frame after " + command + ": " + header);
+            }
+        }
+        return header;
+    }
+
+    private static String frameHeader(long sequence, int length) {
+        return "FRAME " + sequence + " " + WIDTH + " " + HEIGHT + " " + length;
+    }
+
+    private static void expect(String actual, String expected) {
+        if (!expected.equals(actual)) throw new AssertionError("Expected " + expected + ", got " + actual);
+    }
+
+    private static void awaitStats(DataInputStream rx, DataOutputStream tx, String prefix) throws Exception {
+        long deadline = System.nanoTime() + 2_000_000_000L;
+        while (!request(rx, tx, "stats", -1).startsWith(prefix)) {
+            if (System.nanoTime() >= deadline) throw new AssertionError("Missing counters " + prefix);
+            Thread.sleep(5);
+        }
+    }
+
+    private static void observationSocketChecks() throws Exception {
+        FakeReader reader = new FakeReader();
+        Method acquire = FakeReader.class.getMethod("acquireLatestImage");
+        Method drain = ApricotDisplay.class.getDeclaredMethod("drainImages", Object.class, Method.class);
+        drain.setAccessible(true);
+        Method handle = ApricotDisplay.class.getDeclaredMethod("handleCommand", String.class, DataOutputStream.class);
+        handle.setAccessible(true);
+        FutureTask<Void> producer = new FutureTask<>(() -> {
+            drain.invoke(null, reader, acquire);
+            return null;
+        });
+        Thread producerThread = new Thread(producer, "test-real-image-drain");
+        producerThread.setDaemon(true);
+        producerThread.start();
+        int bytes = WIDTH * HEIGHT * 4;
+        try (ServerSocket server = new ServerSocket(0, 1, InetAddress.getLoopbackAddress());
+                Socket channel = new Socket(InetAddress.getLoopbackAddress(), server.getLocalPort());
+                Socket peer = server.accept()) {
+            channel.setSoTimeout(3500);
+            FutureTask<Void> handler = new FutureTask<>(() -> {
+                BufferedReader lines = new BufferedReader(new InputStreamReader(peer.getInputStream(), "UTF-8"));
+                DataOutputStream responses = new DataOutputStream(peer.getOutputStream());
+                for (String line; (line = lines.readLine()) != null;) handle.invoke(null, line, responses);
+                return null;
+            });
+            Thread handlerThread = new Thread(handler, "test-real-display-handler");
+            handlerThread.setDaemon(true);
+            handlerThread.start();
+            DataInputStream rx = new DataInputStream(new BufferedInputStream(channel.getInputStream()));
+            DataOutputStream tx = new DataOutputStream(channel.getOutputStream());
+
+            reader.supply(31);
+            expect(request(rx, tx, "latest 0", 31), frameHeader(1, bytes));
+            reader.supply(47);
+            awaitStats(rx, tx, "STATS 2 1 ");
+            // Old capture actually waits; no more renders arrive, so it
+            // returns A although the device has already acquired B.
+            long started = System.nanoTime();
+            expect(request(rx, tx, "capture", 31), frameHeader(1, bytes));
+            long oldMillis = (System.nanoTime() - started) / 1_000_000;
+
+            expect(request(rx, tx, "observe start", -1), "OBSERVING 2");
+            reader.supply(31);
+            awaitStats(rx, tx, "STATS 3 2 ");
+            expect(request(rx, tx, "observe snapshot 2", 31), frameHeader(3, bytes) + " 3");
+            reader.supply(47);
+            awaitStats(rx, tx, "STATS 4 3 ");
+            expect(request(rx, tx, "observe snapshot 3", 47), frameHeader(4, bytes) + " 4");
+            started = System.nanoTime();
+            expect(request(rx, tx, "observe snapshot 4", -1), frameHeader(4, 0) + " 4");
+            long idleMicros = (System.nanoTime() - started) / 1000;
+            expect(request(rx, tx, "observe stop", -1), "OBSERVATION_STOPPED");
+            expect(request(rx, tx, "observe snapshot 4", -1), "ERROR ImageReader: observation expired or stopped");
+
+            expect(request(rx, tx, "observe start", -1), "OBSERVING 4");
+            Field tracker = ApricotDisplay.class.getDeclaredField("tracker");
+            tracker.setAccessible(true);
+            synchronized (ApricotDisplay.class) {
+                DemandTracker actual = (DemandTracker) tracker.get(null);
+                actual.startObservation(System.nanoTime() - 2, 1);
+            }
+            expect(request(rx, tx, "observe snapshot 4", -1), "ERROR ImageReader: observation expired or stopped");
+            reader.supply(63);
+            awaitStats(rx, tx, "STATS 5 3 ");
+            channel.shutdownOutput();
+            handler.get(2, TimeUnit.SECONDS);
+            System.out.println("ok real display socket A then B then silence, stop, expiry: old="
+                    + oldMillis + " ms, unchanged snapshot=" + idleMicros + " us");
+        }
     }
 
     // Deterministic regression checks for the demand-driven conversion gate:

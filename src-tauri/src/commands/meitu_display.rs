@@ -69,6 +69,22 @@ enum LatestSnapshot {
     Frame(CachedFrame),
 }
 
+pub(super) enum ObservationRequest {
+    Start,
+    Snapshot(u64),
+    Stop,
+}
+
+pub(super) enum ObservationResponse {
+    Started(u64),
+    Snapshot {
+        published: u64,
+        acquired: u64,
+        rgba: Option<Vec<u8>>,
+    },
+    Stopped,
+}
+
 struct ProjectChannel {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -226,6 +242,97 @@ impl ProjectChannel {
             }
         }
         Ok(rgba)
+    }
+
+    fn observe(&mut self, request: ObservationRequest) -> Result<ObservationResponse, String> {
+        if self.broken {
+            return Err("ImageReader capture channel is closed".into());
+        }
+        self.resume_pending()?;
+        let command = match request {
+            ObservationRequest::Start => "observe start\n".into(),
+            ObservationRequest::Snapshot(cursor) => format!("observe snapshot {cursor}\n"),
+            ObservationRequest::Stop => "observe stop\n".into(),
+        };
+        self.writer
+            .write_all(command.as_bytes())
+            .and_then(|_| self.writer.flush())
+            .map_err(|error| {
+                self.broken = true;
+                format!("ImageReader observation write: {error}")
+            })?;
+        self.reader
+            .get_ref()
+            .set_read_timeout(Some(LATEST_HEADER_TIMEOUT))
+            .map_err(|error| format!("ImageReader observation timeout: {error}"))?;
+        let header = match self.read_header() {
+            HeaderRead::Line(header) => header,
+            HeaderRead::CleanTimeout(error) => {
+                self.pending_response = true;
+                return Err(format!("ImageReader observation header timeout: {error}"));
+            }
+            HeaderRead::Fatal(error) => {
+                self.broken = true;
+                return Err(error);
+            }
+        };
+        let header = header.trim_end();
+        if let Some(error) = header.strip_prefix("ERROR ") {
+            return Err(error.into());
+        }
+        match request {
+            ObservationRequest::Start => {
+                if let Some(acquired) = header
+                    .strip_prefix("OBSERVING ")
+                    .and_then(|s| s.parse().ok())
+                {
+                    return Ok(ObservationResponse::Started(acquired));
+                }
+            }
+            ObservationRequest::Stop if header == "OBSERVATION_STOPPED" => {
+                return Ok(ObservationResponse::Stopped);
+            }
+            ObservationRequest::Snapshot(cursor) => {
+                // Use the ordinary FRAME header prefix so resume_pending can
+                // drain both capture and observation payloads after timeout.
+                let mut fields = header.split_whitespace();
+                let parsed = (|| {
+                    if fields.next()? != "FRAME" {
+                        return None;
+                    }
+                    let published = fields.next()?.parse::<u64>().ok()?;
+                    let width = fields.next()?.parse::<u32>().ok()?;
+                    let height = fields.next()?.parse::<u32>().ok()?;
+                    let length = fields.next()?.parse::<usize>().ok()?;
+                    let acquired = fields.next()?.parse::<u64>().ok()?;
+                    let expected = (meitu_video::WIDTH * meitu_video::HEIGHT * 4) as usize;
+                    (width == meitu_video::WIDTH
+                        && height == meitu_video::HEIGHT
+                        && published <= acquired
+                        && length == if published > cursor { expected } else { 0 }
+                        && fields.next().is_none())
+                    .then_some((published, acquired, length))
+                })();
+                if let Some((published, acquired, length)) = parsed {
+                    let rgba = if length == 0 {
+                        None
+                    } else {
+                        Some(self.read_payload(length, published, PAYLOAD_TRANSFER_BUDGET)?)
+                    };
+                    return Ok(ObservationResponse::Snapshot {
+                        published,
+                        acquired,
+                        rgba,
+                    });
+                }
+            }
+            _ => {}
+        }
+        // An invalid response could have an unread payload; fail closed.
+        self.broken = true;
+        Err(format!(
+            "Unexpected ImageReader observation response: {header:?}"
+        ))
     }
 
     // Reads the current cached frame without waiting for fresh content.
@@ -856,6 +963,18 @@ impl AndroidDisplay {
         }
     }
 
+    pub(super) fn observe(
+        &self,
+        request: ObservationRequest,
+    ) -> Result<ObservationResponse, String> {
+        self.project_channel
+            .as_ref()
+            .ok_or("ImageReader observation channel is unavailable")?
+            .lock()
+            .map_err(|error| error.to_string())?
+            .observe(request)
+    }
+
     pub(super) fn mark_stopped(&mut self) {
         self.drop_reason = "stop_display";
     }
@@ -1053,6 +1172,87 @@ mod tests {
         let cached = display.latest.lock().unwrap().clone();
         server.join().unwrap();
         (result, cached)
+    }
+
+    #[test]
+    fn observation_socket_transfers_new_frame_and_reuses_coherent_static_snapshot() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let address = listener.local_addr().unwrap();
+        let bytes = (meitu_video::WIDTH * meitu_video::HEIGHT * 4) as usize;
+        let server = thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            for (command, header, payload) in [
+                ("observe start\n", "OBSERVING 2\n".to_owned(), None),
+                (
+                    "observe snapshot 2\n",
+                    format!("FRAME 3 374 806 {bytes} 4\n"),
+                    Some(17),
+                ),
+                (
+                    "observe snapshot 3\n",
+                    "FRAME 3 374 806 0 4\n".to_owned(),
+                    None,
+                ),
+                (
+                    "observe snapshot 3\n",
+                    format!("FRAME 4 374 806 {bytes} 4\n"),
+                    Some(23),
+                ),
+                (
+                    "observe snapshot 4\n",
+                    "FRAME 4 374 806 0 4\n".to_owned(),
+                    None,
+                ),
+                ("observe stop\n", "OBSERVATION_STOPPED\n".to_owned(), None),
+            ] {
+                let mut input = String::new();
+                reader.read_line(&mut input).unwrap();
+                assert_eq!(input, command);
+                stream.write_all(header.as_bytes()).unwrap();
+                if let Some(pixel) = payload {
+                    stream.write_all(&vec![pixel; bytes]).unwrap();
+                }
+            }
+        });
+        let client = TcpStream::connect(address).unwrap();
+        let mut channel = ProjectChannel {
+            reader: BufReader::new(client.try_clone().unwrap()),
+            writer: client,
+            broken: false,
+            pending_response: false,
+        };
+        assert!(matches!(
+            channel.observe(ObservationRequest::Start).unwrap(),
+            ObservationResponse::Started(2)
+        ));
+        for (cursor, seq, pixel) in [
+            (2, 3, Some(17)),
+            (3, 3, None),
+            (3, 4, Some(23)),
+            (4, 4, None),
+        ] {
+            let ObservationResponse::Snapshot {
+                published,
+                acquired,
+                rgba,
+            } = channel
+                .observe(ObservationRequest::Snapshot(cursor))
+                .unwrap()
+            else {
+                panic!("expected coherent snapshot")
+            };
+            assert_eq!((published, acquired), (seq, 4));
+            assert_eq!(
+                rgba.as_ref().map(|pixels| (pixels.len(), pixels[0])),
+                pixel.map(|p| (bytes, p))
+            );
+        }
+        assert!(matches!(
+            channel.observe(ObservationRequest::Stop).unwrap(),
+            ObservationResponse::Stopped
+        ));
+        server.join().unwrap();
     }
 
     #[test]

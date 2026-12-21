@@ -349,12 +349,24 @@ pub(super) fn pixels() -> Option<(i32, i32, Vec<u8>)> {
 }
 
 pub(super) fn timed_pixels() -> Option<TimedPixels> {
-    timed_pixels_timeout(Duration::from_secs(10))
+    let slot = display_slot().lock().ok()?;
+    display_pixels(slot.as_ref()?, Duration::from_secs(10))
 }
 
-pub(super) fn timed_pixels_timeout(timeout: Duration) -> Option<TimedPixels> {
-    let slot = display_slot().lock().ok()?;
-    display_pixels(slot.as_ref()?, timeout)
+pub(super) fn project_observe(
+    target: &(u32, u32, String),
+    request: super::meitu_display::ObservationRequest,
+) -> Result<super::meitu_display::ObservationResponse, String> {
+    let slot = display_slot().lock().map_err(|error| error.to_string())?;
+    let display = slot.as_ref().ok_or("No active Meitu virtual display")?;
+    if !display.is_project()
+        || display.id != target.0
+        || display.user_id != target.1
+        || display.hierarchy_path() != target.2
+    {
+        return Err("Meitu: display changed during template observation".into());
+    }
+    display.observe(request)
 }
 
 pub(crate) fn macro_capture_set_editor_frame(id: &str, frame: [i32; 4]) -> Option<bool> {

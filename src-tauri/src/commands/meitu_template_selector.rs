@@ -32,6 +32,7 @@ impl MatchError {
 pub struct TemplateCard {
     pub bounds: [i32; 4],
     pub applied: bool,
+    pub processing: bool,
 }
 
 #[derive(Default)]
@@ -236,9 +237,21 @@ fn find_template_card_in(
                 .take_while(|&p| p != card)
                 .any(|p| nodes[p].hidden())
     }) && markers.next().is_none();
+    let processing = nodes.iter().enumerate().any(|(index, node)| {
+        node.package == MEITU
+            && node.id == "com.mt.mtxx.mtxx:id/progress_bar"
+            && node.class == "android.widget.ProgressBar"
+            && !node.hidden()
+            && node.bounds.is_some_and(|b| contains(card_bounds, b))
+            && ancestors(&nodes, index).find(|&p| nodes[p].clickable()) == Some(card)
+            && !ancestors(&nodes, index)
+                .take_while(|&p| p != card)
+                .any(|p| nodes[p].hidden())
+    });
     Ok(TemplateCard {
         bounds: card_bounds,
         applied,
+        processing,
     })
 }
 
@@ -573,7 +586,8 @@ mod tests {
             find_template_card(&sample(&before), NAME),
             Ok(TemplateCard {
                 bounds: BASE,
-                applied: false
+                applied: false,
+                processing: false,
             })
         );
         let after = format!("{}{}", card("тест", 957, false), card(NAME, 1015, true));
@@ -582,6 +596,7 @@ mod tests {
             Ok(TemplateCard {
                 bounds: [1015, 985, 1070, 1053],
                 applied: true,
+                processing: false,
             })
         );
         let helper_style = sample(&card(NAME, 957, true))
@@ -593,7 +608,8 @@ mod tests {
             find_template_card(&helper_style, NAME),
             Ok(TemplateCard {
                 bounds: BASE,
-                applied: true
+                applied: true,
+                processing: false,
             })
         );
     }
