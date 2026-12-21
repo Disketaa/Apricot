@@ -272,6 +272,52 @@ pub struct DeferredCleanupReport {
     pub elapsed_ms: u128,
 }
 
+#[derive(Clone, Copy)]
+enum CleanupMediaOutcome {
+    RowDeleteSucceeded,
+    RowDeleteFailed,
+    RowAbsent,
+    InventoryUnavailable,
+}
+
+fn account_cleanup_media(
+    media: CleanupMediaOutcome,
+    report: &mut DeferredCleanupReport,
+    persist_retry: impl FnOnce() -> Result<(), String>,
+) -> Result<(), String> {
+    match media {
+        CleanupMediaOutcome::RowDeleteFailed | CleanupMediaOutcome::InventoryUnavailable => {
+            persist_retry()?;
+            report.media_pending += 1;
+        }
+        CleanupMediaOutcome::RowDeleteSucceeded | CleanupMediaOutcome::RowAbsent => {}
+    }
+    Ok(())
+}
+
+#[derive(Default)]
+struct CleanupStageTiming {
+    count: usize,
+    sum_us: u128,
+    max_us: u128,
+}
+
+impl CleanupStageTiming {
+    fn record(&mut self, started: Instant) {
+        let elapsed_us = started.elapsed().as_micros();
+        self.count += 1;
+        self.sum_us += elapsed_us;
+        self.max_us = self.max_us.max(elapsed_us);
+    }
+
+    fn measure<T>(&mut self, operation: impl FnOnce() -> T) -> T {
+        let started = Instant::now();
+        let result = operation();
+        self.record(started);
+        result
+    }
+}
+
 /// Coordinated Android storage teardown for the CURRENT worker's profile:
 /// deletes every tracked input (still-tracked plus deferred-previous) and
 /// every journal-verified export using ONE MediaStore inventory query per
@@ -309,11 +355,18 @@ fn run_batch_storage_cleanup(adb: &Path) -> Result<DeferredCleanupReport, String
     let query = format!(
         "content query --user {user} --uri content://media/external/images/media --projection _id:_data"
     );
-    let query_result = if worker::index() == 0 {
-        worker::command(adb, &["shell", &query])
-    } else {
-        worker::root(adb, &query)
-    };
+    let mut inventory_timing = CleanupStageTiming::default();
+    let mut filesystem_timing = CleanupStageTiming::default();
+    let mut row_timing = CleanupStageTiming::default();
+    let mut retry_timing = CleanupStageTiming::default();
+    let mut journal_timing = CleanupStageTiming::default();
+    let query_result = inventory_timing.measure(|| {
+        if worker::index() == 0 {
+            worker::command(adb, &["shell", &query])
+        } else {
+            worker::root(adb, &query)
+        }
+    });
     let query_output = query_result.ok();
     let plan = storage_hygiene::plan_batch_cleanup(
         user,
@@ -327,42 +380,51 @@ fn run_batch_storage_cleanup(adb: &Path) -> Result<DeferredCleanupReport, String
     };
     let mut deleted_paths: Vec<String> = Vec::new();
     for deletion in plan {
-        let media_pending = query_output.is_none();
-        match remove_android_file(adb, &deletion.remote_path) {
+        match filesystem_timing.measure(|| remove_android_file(adb, &deletion.remote_path)) {
             Ok(()) => {
+                let mut journal_started = None;
                 let reconcile_media = || -> Result<(), String> {
-                    match deletion.media_row.as_deref() {
+                    let outcome = match deletion.media_row.as_deref() {
                         Some(id) => {
                             let delete = format!(
                                 "content delete --user {user} --uri content://media/external/images/media/{id}"
                             );
-                            let delete_result = if worker::index() == 0 {
-                                worker::command(adb, &["shell", &delete])
-                            } else {
-                                worker::root(adb, &delete)
-                            };
+                            let delete_result = row_timing.measure(|| {
+                                if worker::index() == 0 {
+                                    worker::command(adb, &["shell", &delete])
+                                } else {
+                                    worker::root(adb, &delete)
+                                }
+                            });
                             if let Err(error) = delete_result {
                                 eprintln!(
                                     "[storage] {} MediaStore delete failed for {}: {error}",
                                     worker_context(),
                                     deletion.canonical_path
                                 );
-                                record_pending_media_cleanup(&deletion.canonical_path, user)?;
+                                CleanupMediaOutcome::RowDeleteFailed
+                            } else {
+                                CleanupMediaOutcome::RowDeleteSucceeded
                             }
                         }
-                        None if media_pending => {
-                            // The inventory query failed: never assume the row is
-                            // absent; persist it for retry at the next boundary.
-                            record_pending_media_cleanup(&deletion.canonical_path, user)?;
-                            report.media_pending += 1;
-                        }
-                        None => {}
-                    }
+                        // A failed inventory cannot establish that the row is absent.
+                        None if query_output.is_none() => CleanupMediaOutcome::InventoryUnavailable,
+                        None => CleanupMediaOutcome::RowAbsent,
+                    };
+                    account_cleanup_media(outcome, &mut report, || {
+                        retry_timing.measure(|| {
+                            record_pending_media_cleanup(&deletion.canonical_path, user)
+                        })
+                    })?;
+                    journal_started = Some(Instant::now());
                     Ok(())
                 };
-                if let Some(error) =
-                    journal_retire.retire_after_media(&deletion.remote_path, reconcile_media)?
-                {
+                let retire_error =
+                    journal_retire.retire_after_media(&deletion.remote_path, reconcile_media)?;
+                if let Some(started) = journal_started {
+                    journal_timing.record(started);
+                }
+                if let Some(error) = retire_error {
                     eprintln!(
                         "[storage] {} export journal retire failed for {}: {error}",
                         worker_context(),
@@ -403,6 +465,21 @@ fn run_batch_storage_cleanup(adb: &Path) -> Result<DeferredCleanupReport, String
         "[audit] batch.deferred_cleanup_ms={} scheduled={} deleted={} failed={} media_pending={}",
         report.elapsed_ms, report.scheduled, report.deleted, report.failed, report.media_pending
     );
+    for (stage, timing) in [
+        ("inventory", inventory_timing),
+        ("filesystem", filesystem_timing),
+        ("media_row", row_timing),
+        ("retry_ledger", retry_timing),
+        ("journal", journal_timing),
+    ] {
+        eprintln!(
+            "[cleanup.split] {} stage={stage} count={} sum_us={} max_us={}",
+            worker_context(),
+            timing.count,
+            timing.sum_us,
+            timing.max_us
+        );
+    }
     eprintln!(
         "[cleanup.journal] {} rereads={} retired={} preserved={}",
         worker_context(),
@@ -5749,6 +5826,46 @@ mod meitu_window_tests {
     const ACTIVITY: &str = "com.mt.mtxx.mtxx/com.meitu.mtxx.img.IMGMainActivity";
 
     use super::*;
+
+    #[test]
+    fn batch_cleanup_media_reporting_requires_durable_retry() {
+        let mut report = DeferredCleanupReport::default();
+        for outcome in [
+            CleanupMediaOutcome::RowDeleteSucceeded,
+            CleanupMediaOutcome::RowAbsent,
+        ] {
+            account_cleanup_media(outcome, &mut report, || {
+                panic!("resolved item must not write a retry")
+            })
+            .unwrap();
+        }
+        assert_eq!(report.media_pending, 0);
+        let attempts = std::cell::Cell::new(0);
+        let unavailable =
+            account_cleanup_media(CleanupMediaOutcome::RowDeleteFailed, &mut report, || {
+                attempts.set(attempts.get() + 1);
+                Err("retry ledger write failed".into())
+            });
+        assert_eq!(unavailable.unwrap_err(), "retry ledger write failed");
+        assert_eq!(attempts.get(), 1);
+        assert_eq!(report.media_pending, 0);
+
+        for (index, outcome) in [
+            CleanupMediaOutcome::RowDeleteFailed,
+            CleanupMediaOutcome::InventoryUnavailable,
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            account_cleanup_media(outcome, &mut report, || {
+                attempts.set(attempts.get() + 1);
+                Ok(())
+            })
+            .unwrap();
+            assert_eq!(report.media_pending, index + 1);
+            assert_eq!(attempts.get(), index + 2);
+        }
+    }
 
     #[test]
     fn terminal_android_errors_are_distinct_from_readiness_failures() {
