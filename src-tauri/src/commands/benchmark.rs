@@ -1,4 +1,22 @@
-use std::path::Path;
+use std::path::{Path, PathBuf};
+
+pub(super) fn run_directory(app: &tauri::AppHandle, run_id: &str) -> Result<PathBuf, String> {
+    use tauri::Manager;
+    if run_id.is_empty()
+        || run_id.len() > 64
+        || !run_id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-')
+    {
+        return Err("Некорректный идентификатор запуска benchmark".into());
+    }
+    Ok(app
+        .path()
+        .app_cache_dir()
+        .map_err(|e| e.to_string())?
+        .join("benchmark")
+        .join(run_id))
+}
 
 #[tauri::command]
 pub async fn store_benchmark_export(
@@ -8,26 +26,12 @@ pub async fn store_benchmark_export(
     worker: usize,
     job_id: usize,
 ) -> Result<String, String> {
-    use tauri::Manager;
     tauri::async_runtime::spawn_blocking(move || {
-        if run_id.is_empty()
-            || run_id.len() > 64
-            || !run_id
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '-')
-        {
-            return Err("Некорректный идентификатор запуска benchmark".into());
-        }
+        let directory = run_directory(&app, &run_id)?;
         let source_path = Path::new(&source);
         if !source_path.is_file() {
             return Err("Экспортированный файл Meitu не найден".into());
         }
-        let directory = app
-            .path()
-            .app_cache_dir()
-            .map_err(|e| e.to_string())?
-            .join("benchmark")
-            .join(&run_id);
         std::fs::create_dir_all(&directory).map_err(|e| e.to_string())?;
         let extension = source_path
             .extension()
@@ -46,7 +50,7 @@ pub async fn store_benchmark_export(
     .map_err(|e| e.to_string())?
 }
 
-fn store_output(source_path: &Path, target: &Path) -> Result<(), String> {
+pub(super) fn store_output(source_path: &Path, target: &Path) -> Result<(), String> {
     let mut input = std::fs::File::open(source_path).map_err(|e| e.to_string())?;
     let mut output = std::fs::OpenOptions::new()
         .write(true)

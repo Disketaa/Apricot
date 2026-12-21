@@ -430,7 +430,13 @@ export async function runBenchmark(
           activeStage = applyTemplate ? "template application" : "template inspection";
           activeStageStarted = performance.now();
           setWorkerState(worker, { stage: "running", actionName: "Проверка шаблона" });
-          const probe = await inspectMeituTemplate(target.meituName, runId, applyTemplate, worker);
+          const probe = await inspectMeituTemplate(
+            target.meituName,
+            runId,
+            applyTemplate,
+            worker,
+            job + 1
+          );
           if (signal.aborted) {
             markCancelled(worker);
             return false;

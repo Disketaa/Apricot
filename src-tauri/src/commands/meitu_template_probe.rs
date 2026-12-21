@@ -1,5 +1,6 @@
 use std::{
-    path::Path,
+    path::{Path, PathBuf},
+    rc::Rc,
     thread,
     time::{Duration, Instant},
 };
@@ -18,6 +19,7 @@ use crate::commands::{
         Control, MatchError, TemplateCard, find_control, find_template_card,
         find_template_card_for_apply, is_retouch_toolbar,
     },
+    meitu_video::{HEIGHT, WIDTH},
 };
 
 const STAGE_TIMEOUT: Duration = Duration::from_secs(8);
@@ -139,6 +141,7 @@ struct Probe<'a> {
     adb: &'a Path,
     target: (u32, u32, String),
     replay: &'a ActiveReplay,
+    diagnostic: Option<DiagnosticJob>,
 }
 
 impl Probe<'_> {
@@ -267,9 +270,10 @@ impl Probe<'_> {
         }
     }
 
-    fn tap_navigation(&self, label: &str, control: Control) -> Result<(), String> {
+    fn tap_navigation(&self, label: &str, control: Control) -> Result<Instant, String> {
         self.check()?;
         let [x, y] = control.tap;
+        let sent = Instant::now();
         adb_tap_xy_with_timeout(self.adb, x, y, IO_TIMEOUT)
             .map_err(project_command_error)
             .map_err(|error| {
@@ -278,7 +282,8 @@ impl Probe<'_> {
                     self.target.0, control.bounds
                 )
             })?;
-        self.check()
+        self.check()?;
+        Ok(sent)
     }
 }
 
@@ -355,8 +360,12 @@ fn delta(a: &PhotoSample, b: &PhotoSample) -> f64 {
         / SAMPLES as f64
 }
 
+const MIN_EFFECT_DELTA: f64 = 3.0;
+const MAX_EFFECT_DELTA: f64 = 45.0;
+const MAX_STABILITY_DELTA: f64 = 1.0;
+
 fn material_photo_change(before: &PhotoSample, after: &PhotoSample) -> bool {
-    if !(3.0..=45.0).contains(&delta(before, after)) {
+    if !(MIN_EFFECT_DELTA..=MAX_EFFECT_DELTA).contains(&delta(before, after)) {
         return false;
     }
     // A tone change can shift exposure and color. The spatial luminance
@@ -477,7 +486,85 @@ impl Drop for ProjectObservation<'_> {
 #[derive(Default)]
 struct ObservationFrame {
     sequence: u64,
-    rgba: Vec<u8>,
+    rgba: Rc<Vec<u8>>,
+    received: Option<Instant>,
+}
+
+#[derive(Serialize)]
+struct DiagnosticFrame {
+    sequence: u64,
+    received_us: u128,
+    observed_us: u128,
+    delta: Option<f64>,
+    #[serde(skip)]
+    rgba: Rc<Vec<u8>>,
+}
+
+impl ObservationFrame {
+    fn diagnostic(&self, start: Instant, delta: Option<f64>) -> DiagnosticFrame {
+        DiagnosticFrame {
+            sequence: self.sequence,
+            received_us: self
+                .received
+                .expect("sampled frame has a receipt time")
+                .duration_since(start)
+                .as_micros(),
+            observed_us: start.elapsed().as_micros(),
+            delta,
+            rgba: Rc::clone(&self.rgba),
+        }
+    }
+}
+
+struct DiagnosticJob {
+    directory: PathBuf,
+    run_id: String,
+    job_id: usize,
+}
+
+#[derive(Serialize)]
+struct DiagnosticSample {
+    sequence: u64,
+    received_us: u128,
+    observed_us: u128,
+    delta: f64,
+}
+
+struct EffectEvidence {
+    baseline: DiagnosticFrame,
+    first: Option<DiagnosticFrame>,
+    last: Option<DiagnosticFrame>,
+    samples: Vec<DiagnosticSample>,
+    command_sent_us: u128,
+    marker_confirmed_us: u128,
+}
+
+impl EffectEvidence {
+    fn record(&mut self, frame: &ObservationFrame, start: Instant, delta: f64) {
+        let frame = frame.diagnostic(start, Some(delta));
+        self.samples.push(DiagnosticSample {
+            sequence: frame.sequence,
+            received_us: frame.received_us,
+            observed_us: frame.observed_us,
+            delta,
+        });
+        if self.first.is_none() {
+            self.first = Some(frame);
+        } else {
+            self.last = Some(frame);
+        }
+    }
+}
+
+fn save_diagnostic_png(path: &Path, rgba: &[u8]) -> image::ImageResult<()> {
+    image::save_buffer_with_format(
+        path,
+        rgba,
+        WIDTH,
+        HEIGHT,
+        image::ColorType::Rgba8,
+        image::ImageFormat::Png,
+    )
 }
 
 // Only the embedded JPEG is invariant. Locate it again in each fresh display frame.
@@ -552,12 +639,77 @@ fn reference_pose(
 }
 
 impl Probe<'_> {
+    fn save_effect_failure(
+        &self,
+        job: &DiagnosticJob,
+        title: &str,
+        roi: [usize; 4],
+        evidence: &EffectEvidence,
+        error: &str,
+    ) -> Result<(), String> {
+        // Keep any existing evidence for this job if the caller runs it twice.
+        let directory = &job.directory;
+        std::fs::create_dir_all(
+            directory
+                .parent()
+                .expect("diagnostic directory has a parent"),
+        )
+        .map_err(|error| error.to_string())?;
+        std::fs::create_dir(directory).map_err(|error| error.to_string())?;
+        let last = evidence.last.as_ref().or(evidence.first.as_ref());
+        let mut frame_errors = Vec::new();
+        for (name, frame) in [
+            ("01_baseline.png", Some(&evidence.baseline)),
+            ("02_after_marker.png", evidence.first.as_ref()),
+            ("03_last_frame.png", last),
+        ] {
+            match frame {
+                Some(frame) => {
+                    if let Err(error) = save_diagnostic_png(&directory.join(name), &frame.rgba) {
+                        frame_errors.push(format!("{name}: {error}"));
+                    }
+                }
+                None => frame_errors.push(format!("{name}: no eligible frame observed")),
+            }
+        }
+        let export = self.check().and_then(|()| {
+            super::export_template_diagnostic(self.adb, &directory.join("04_diagnostic_export.jpg"))
+        });
+        let metadata = serde_json::json!({
+            "run_id": job.run_id,
+            "job_id": job.job_id,
+            "worker_id": worker::index(),
+            "user_id": self.target.1,
+            "display_id": self.target.0,
+            "template_name": title,
+            "roi": roi,
+            "min_effect_delta": MIN_EFFECT_DELTA,
+            "max_effect_delta": MAX_EFFECT_DELTA,
+            "max_stability_delta": MAX_STABILITY_DELTA,
+            "time_base": "monotonic host microseconds since baseline verification started",
+            "baseline": evidence.baseline,
+            "command_sent_us": evidence.command_sent_us,
+            "marker_confirmed_us": evidence.marker_confirmed_us,
+            "first_after_marker": evidence.first,
+            "last_checked_frame": last,
+            "checked_frames": evidence.samples,
+            "frame_errors": frame_errors,
+            "diagnostic_export": match export {
+                Ok(()) => serde_json::json!({"status": "saved", "file": "04_diagnostic_export.jpg"}),
+                Err(error) => serde_json::json!({"status": "failed", "error": error}),
+            },
+            "original_error": error,
+        });
+        let bytes = serde_json::to_vec_pretty(&metadata).map_err(|error| error.to_string())?;
+        std::fs::write(directory.join("metadata.json"), bytes).map_err(|error| error.to_string())
+    }
+
     fn observe_frame<'a>(
         &self,
         after: u64,
         stats: &mut FrameEvidence,
         cache: &'a mut ObservationFrame,
-    ) -> Result<Option<(FrameObservation, &'a [u8])>, String> {
+    ) -> Result<Option<(FrameObservation, &'a ObservationFrame)>, String> {
         self.check()?;
         let response = project_observe(&self.target, ObservationRequest::Snapshot(cache.sequence))?;
         self.check()?;
@@ -577,7 +729,8 @@ impl Probe<'_> {
         stats.last = Some(observed);
         if let Some(rgba) = rgba {
             cache.sequence = published;
-            cache.rgba = rgba;
+            cache.received = Some(Instant::now());
+            cache.rgba = Rc::new(rgba);
         }
         if !observed.beyond(after) {
             stats.outside_cursor += 1;
@@ -588,7 +741,7 @@ impl Probe<'_> {
             return Ok(None);
         }
         stats.samples += 1;
-        Ok(Some((observed, &cache.rgba)))
+        Ok(Some((observed, cache)))
     }
 
     fn verify_application(
@@ -614,7 +767,7 @@ impl Probe<'_> {
         let mut pre: Option<(FrameObservation, PhotoSample)> = None;
         let mut roi = None;
         let mut checked_competitors_at = None;
-        let baseline = loop {
+        let (baseline_roi, baseline_sample, diagnostic_baseline) = loop {
             if baseline_started.elapsed() >= STAGE_TIMEOUT {
                 return Err(format!(
                     "Стабильный кадр эталона до тапа не подтверждён ({pre_frames:?}). Экспорт не запущен"
@@ -626,25 +779,31 @@ impl Probe<'_> {
                 let area = match roi {
                     Some(area) => area,
                     None => {
-                        let (area, score) = reference_pose(frame, card.bounds[1] as usize, source)
-                            .map_err(|error| {
-                                format!("{error} ({pre_frames:?}). Экспорт не запущен")
-                            })?;
+                        let (area, score) =
+                            reference_pose(&frame.rgba, card.bounds[1] as usize, source).map_err(
+                                |error| format!("{error} ({pre_frames:?}). Экспорт не запущен"),
+                            )?;
                         pre_frames.score = Some(score);
                         roi = Some(area);
                         area
                     }
                 };
                 if !competitors.is_empty() && checked_competitors_at != Some(observed.sequence) {
-                    reject_competing_pose(frame, card.bounds[1] as usize, competitors)?;
+                    reject_competing_pose(&frame.rgba, card.bounds[1] as usize, competitors)?;
                     checked_competitors_at = Some(observed.sequence);
                 }
-                let sample = display_photo_sample(frame, area);
+                let sample = display_photo_sample(&frame.rgba, area);
                 if let Some((prior, pixels)) = &pre {
                     let pair_delta = delta(pixels, &sample);
                     pre_frames.last_delta = Some(pair_delta);
-                    if observed.stable_with(*prior) && pair_delta <= 1.0 {
-                        break (area, sample);
+                    if observed.stable_with(*prior) && pair_delta <= MAX_STABILITY_DELTA {
+                        break (
+                            area,
+                            sample,
+                            self.diagnostic
+                                .as_ref()
+                                .map(|_| frame.diagnostic(baseline_started, None)),
+                        );
                     }
                 }
                 pre = Some((observed, sample));
@@ -664,7 +823,7 @@ impl Probe<'_> {
             "[template.frames] display_id={} stage=pre elapsed_ms={baseline_ms} {pre_frames:?}",
             self.target.0
         );
-        self.tap_navigation(
+        let command_sent = self.tap_navigation(
             "Применить шаблон",
             Control {
                 bounds: latest.bounds,
@@ -675,24 +834,47 @@ impl Probe<'_> {
         // the exact re-resolved card, never selected text or an adjacent card.
         let marker_ms = self.wait_for_applied_marker(title, latest.bounds)?;
         let post_started = Instant::now();
+        let mut evidence = diagnostic_baseline.map(|baseline| EffectEvidence {
+            baseline,
+            first: None,
+            last: None,
+            samples: Vec::new(),
+            command_sent_us: command_sent.duration_since(baseline_started).as_micros(),
+            marker_confirmed_us: post_started.duration_since(baseline_started).as_micros(),
+        });
         // Check the marker first, then verify the latest post-tap image.
         let mut post_frames = FrameEvidence::default();
         let mut changed_sample: Option<(FrameObservation, PhotoSample)> = None;
         let mean_delta = loop {
             if post_started.elapsed() >= STAGE_TIMEOUT {
-                return Err(format!(
+                let error = format!(
                     "Маркер подтверждён ({marker_ms} мс), но стабильное изменение эталона не подтверждено (cursor={before_tap}; {post_frames:?}). Экспорт не запущен"
-                ));
+                );
+                return Err(match (&self.diagnostic, evidence) {
+                    (Some(job), Some(evidence)) => {
+                        let path = job.directory.display();
+                        match self.save_effect_failure(job, title, baseline_roi, &evidence, &error)
+                        {
+                            Ok(()) => format!("{error} Диагностика: {path}"),
+                            Err(failure) => format!("{error} Диагностика ({path}): {failure}"),
+                        }
+                    }
+                    _ => error,
+                });
             }
             if let Some((observed, frame)) =
                 self.observe_frame(before_tap, &mut post_frames, &mut cache)?
             {
-                let sample = display_photo_sample(frame, baseline.0);
-                let change = delta(&baseline.1, &sample);
+                let sample = display_photo_sample(&frame.rgba, baseline_roi);
+                let change = delta(&baseline_sample, &sample);
                 post_frames.last_delta = Some(change);
-                if material_photo_change(&baseline.1, &sample) {
+                if let Some(evidence) = &mut evidence {
+                    evidence.record(frame, baseline_started, change);
+                }
+                if material_photo_change(&baseline_sample, &sample) {
                     if changed_sample.as_ref().is_some_and(|(prior, pixels)| {
-                        observed.stable_with(*prior) && delta(pixels, &sample) <= 1.0
+                        observed.stable_with(*prior)
+                            && delta(pixels, &sample) <= MAX_STABILITY_DELTA
                     }) {
                         break change;
                     }
@@ -712,7 +894,7 @@ impl Probe<'_> {
             baseline_ms,
             settled_ms,
             marker_ms,
-            roi: baseline.0,
+            roi: baseline_roi,
             mean_delta,
         })
     }
@@ -817,10 +999,12 @@ fn valid_template_target(
 /// Save and export use the separate benchmark pipeline.
 #[tauri::command]
 pub async fn inspect_meitu_template(
+    app: tauri::AppHandle,
     template_name: String,
     run_id: String,
     apply: bool,
     worker_id: Option<usize>,
+    job_id: Option<usize>,
 ) -> Result<MeituTemplateProbe, String> {
     if template_name.trim().is_empty() || template_name.len() > MAX_TITLE_BYTES {
         return Err("Meitu: недопустимое имя шаблона".into());
@@ -852,6 +1036,15 @@ pub async fn inspect_meitu_template(
                 None
             }
         };
+        let diagnostic = match job_id.filter(|_| apply) {
+            Some(job_id) => {
+                let directory = crate::commands::benchmark::run_directory(&app, &run_id)?
+                    .join("diagnostics")
+                    .join(format!("job_{job_id}_worker_{}", worker::index()));
+                Some(DiagnosticJob { directory, run_id: run_id.clone(), job_id })
+            }
+            None => None,
+        };
         let replay = ActiveReplay::start(Some(run_id))?;
         // Decode in parallel with navigation. The first baseline joins via LazyLock.
         if apply && binding.is_none() && std::sync::LazyLock::get(&REFERENCE).is_none() {
@@ -859,7 +1052,7 @@ pub async fn inspect_meitu_template(
                 std::sync::LazyLock::force(&REFERENCE);
             }));
         }
-        let probe = Probe { adb: &adb, target, replay: &replay };
+        let probe = Probe { adb: &adb, target, replay: &replay, diagnostic };
         let _observation = if apply {
             let guard = ProjectObservation::start(&probe.target)?;
             eprintln!("[template.frames] display_id={} observation_started acquired={}", probe.target.0, guard.cursor);
@@ -919,6 +1112,18 @@ pub async fn inspect_meitu_template(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn diagnostic_png_preserves_the_full_comparison_frame() {
+        let rgba: Vec<u8> = (0..WIDTH * HEIGHT * 4).map(|i| (i % 251) as u8).collect();
+        let path =
+            std::env::temp_dir().join(format!("apricot-template-frame-{}.png", std::process::id()));
+        save_diagnostic_png(&path, &rgba).unwrap();
+        let loaded = image::open(&path).unwrap().into_rgba8();
+        std::fs::remove_file(path).unwrap();
+        assert_eq!(loaded.dimensions(), (WIDTH, HEIGHT));
+        assert_eq!(loaded.into_raw(), rgba);
+    }
 
     #[test]
     fn template_probe_requires_own_virtual_display() {

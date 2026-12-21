@@ -168,13 +168,15 @@ export const inspectMeituTemplate = (
   templateName: string,
   runId: string,
   apply = false,
-  workerId = 0
+  workerId = 0,
+  jobId?: number
 ) =>
   loggedInvoke<MeituTemplateProbe>("inspect_meitu_template", {
     templateName,
     runId,
     apply,
     workerId,
+    jobId,
   });
 
 export async function saveMeituPhoto(

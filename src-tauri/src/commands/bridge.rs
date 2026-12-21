@@ -4068,6 +4068,19 @@ fn save_project_scenario_photo(
     logs: &mut Vec<String>,
     project: bool,
 ) -> Result<String, String> {
+    export_scenario_photo(adb, logs, project, None)
+}
+
+fn export_template_diagnostic(adb: &Path, target: &Path) -> Result<(), String> {
+    export_scenario_photo(adb, &mut Vec::new(), true, Some(target)).map(|_| ())
+}
+
+fn export_scenario_photo(
+    adb: &Path,
+    logs: &mut Vec<String>,
+    project: bool,
+    diagnostic: Option<&Path>,
+) -> Result<String, String> {
     if project {
         let batch = project_batch().lock().map_err(|e| e.to_string())?;
         if batch.export_blocked() {
@@ -4076,7 +4089,10 @@ fn save_project_scenario_photo(
         if batch.phase != ProjectEditorPhase::EditorActive {
             return Err("Meitu: editor opening has not completed".into());
         }
-        if let Some(binding) = &batch.benchmark_photo
+        // The probe has already checked the run, worker and active input.
+        // Only its diagnostic destination can bypass the template proof.
+        if diagnostic.is_none()
+            && let Some(binding) = &batch.benchmark_photo
             && !hierarchy_target()
                 .as_ref()
                 .is_some_and(|target| binding.can_export(worker::index(), target))
@@ -4223,6 +4239,45 @@ fn save_project_scenario_photo(
                         pull_started.elapsed().as_millis(),
                         export_all.elapsed().as_millis()
                     );
+                    if let Some(target) = diagnostic {
+                        let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
+                        batch.export = Some(remote.to_owned());
+                        if !extension.eq_ignore_ascii_case("jpg")
+                            && !extension.eq_ignore_ascii_case("jpeg")
+                        {
+                            return Err(format!("Meitu exported {extension}, expected JPEG"));
+                        }
+                        super::benchmark::store_output(&local, target)?;
+                        let host_path = target.to_string_lossy().into_owned();
+                        let root = crate::commands::projects::root()?;
+                        let verified = storage_hygiene::mark_export_journal_host_verified(
+                            &root,
+                            worker::index(),
+                            worker::user(),
+                            remote,
+                            Some(&host_path),
+                            true,
+                        )?;
+                        if !verified
+                            || !storage_hygiene::mark_export_journal_cleanup_deferred(
+                                &root,
+                                worker::index(),
+                                worker::user(),
+                                remote,
+                            )?
+                        {
+                            return Err(
+                                "Diagnostic JPEG saved, but the cleanup journal entry is missing"
+                                    .into(),
+                            );
+                        }
+                        // The normal batch teardown owns deletion. Retire only
+                        // the pending export; the editor and success count
+                        // must not advance as they would on confirmation.
+                        batch.export = None;
+                        batch.export_pending = false;
+                        return Ok(host_path);
+                    }
                     let local = local.to_string_lossy().into_owned();
                     diag(&format!("Экспорт сценария получен из Android: {local}"));
                     logs.push(format!("Сохранено: {local}"));
