@@ -2305,14 +2305,26 @@ fn transition_diag(
     ));
 }
 
-fn transition_previous_editor_to_launch_screen(adb: &Path) -> Result<(), String> {
+fn post_transition_window(
+    completed: Option<CalibrationWindowState>,
+    inspect: impl FnOnce() -> Result<CalibrationWindowState, String>,
+) -> Result<CalibrationWindowState, String> {
+    match completed {
+        Some(state) if meitu_launch_screen(&state).is_some() => Ok(state),
+        _ => inspect(),
+    }
+}
+
+fn transition_previous_editor_to_launch_screen(
+    adb: &Path,
+) -> Result<Option<CalibrationWindowState>, String> {
     {
         let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
         if batch.export_blocked() {
             return Err("Meitu: an unconfirmed export remains for recovery".into());
         }
         if batch.phase == ProjectEditorPhase::Home {
-            return Ok(());
+            return Ok(None);
         }
         if batch.confirmed_exports == 0 {
             return Err("Meitu: export confirmation is required before leaving the editor".into());
@@ -2479,7 +2491,7 @@ fn transition_previous_editor_to_launch_screen(adb: &Path) -> Result<(), String>
                     worker_context(),
                     started.elapsed().as_millis()
                 ));
-                return Ok(());
+                return Ok(Some(state));
             }
             HomeTransitionAction::StartHome => {
                 // A finished editor can leave a retained project display
@@ -2895,11 +2907,14 @@ fn inspect_macro_editor_ui(
     }
 }
 
-fn save_editor_ui_sample(xml: String, status: &str) {
+fn save_editor_ui_sample(
+    xml: String,
+    status: &str,
+    frame: Option<meitu_live_capture::TimedPixels>,
+) {
     let worker_id = worker::index();
     let user_id = worker::user();
     let display = display_id().ok();
-    let frame = meitu_live_capture::timed_pixels();
     let (save, effects, retouch) = macro_editor_controls(&xml);
     let save_any = macro_has_control(&xml, &["Сохранить", "Save"], false);
     let stamp = std::time::SystemTime::now()
@@ -4091,29 +4106,26 @@ pub async fn open_photo_in_meitu(
         let phase = Instant::now();
 
         emit_open_stage("Открытие редактора Meitu...", 40, 8);
-        if project_scenario {
-            // A confirmed export does not imply Meitu left the previous
-            // editor. Wait for the Meitu home screen or album, keeping
-            // the profile, process, virtual display and ImageReader channel;
-            // the freshness baseline below is taken after this transition.
-            transition_previous_editor_to_launch_screen(&adb)?;
-        }
         let previous_editor = if project_scenario {
+            // Complete proves a visible launch screen on this worker/display.
+            // A batch already in Home has no such proof and still queries WMS.
+            let transition = transition_previous_editor_to_launch_screen(&adb)?;
+            let reused = transition.as_ref().is_some_and(|state| meitu_launch_screen(state).is_some());
             let snapshot_started = Instant::now();
             let snapshot_timeout = Duration::from_secs(COMMAND_TIMEOUT_SECS);
-            let snapshot = inspect_calibration_window(&adb, snapshot_timeout, project_scenario);
-            if let Ok(state) = &snapshot {
-                diag(&format!(
-                    "{} stage=post_transition_snapshot elapsed_ms={} command_timeout_ms={} command_elapsed_ms={} editor_window={:?} blocking_dialog={:?}",
-                    worker_context(),
-                    open_started.elapsed().as_millis(),
-                    snapshot_timeout.as_millis(),
-                    snapshot_started.elapsed().as_millis(),
-                    state.editor_window.as_deref(),
-                    state.blocking_dialog.as_deref()
-                ));
-            }
-            snapshot?.editor_window
+            let state = post_transition_window(transition, || {
+                inspect_calibration_window(&adb, snapshot_timeout, project_scenario)
+            })?;
+            diag(&format!(
+                "{} stage=post_transition_snapshot elapsed_ms={} reused={reused} command_timeout_ms={} command_elapsed_ms={} editor_window={:?} blocking_dialog={:?}",
+                worker_context(),
+                open_started.elapsed().as_millis(),
+                if reused { 0 } else { snapshot_timeout.as_millis() },
+                snapshot_started.elapsed().as_millis(),
+                state.editor_window.as_deref(),
+                state.blocking_dialog.as_deref()
+            ));
+            state.editor_window
         } else { None };
         let frame_baseline = if project_scenario {
             Some(meitu_live_capture::project_frame_baseline()?)
@@ -4329,11 +4341,13 @@ pub async fn open_photo_in_meitu(
                                 ));
                                 emit_open_stage("Проверка готовности редактора...", 65, 6);
                                 emit_open_stage("Стабилизация кадра фото...", 78, 4);
-                                let capture_sample = || {
+                                let mut diagnostic_frame = None;
+                                let mut capture_sample = || {
                                 if project_scenario {
                                     // Projects need the same editor-ready barrier without a live canvas.
                                     let snapshot = meitu_live_capture::timed_pixels();
-                                    if let Some((w, h, buf, sequence, received)) = snapshot {
+                                    let sample = if let Some((w, h, buf, sequence, received)) = snapshot.as_ref() {
+                                        let (w, h, sequence, received) = (*w, *h, *sequence, *received);
                                         let now = Instant::now();
                                         eprintln!(
                                             "[readiness] {} frame_seq={sequence} received_since_intent_ms={:?} received_after_intent={} age_ms={:?} remaining_ms={}",
@@ -4344,14 +4358,16 @@ pub async fn open_photo_in_meitu(
                                             deadline.saturating_duration_since(now).as_millis(),
                                         );
                                         if frame_is_newer(frame_baseline.unwrap_or(0), intent_started, sequence, received) {
-                                            center_patch(w, h, &buf, f).map(|patch| (sequence, patch))
+                                            center_patch(w, h, buf, f).map(|patch| (sequence, patch))
                                         } else {
                                             None
                                         }
                                     } else {
                                         eprintln!("[readiness] {} frame_snapshot=unavailable", worker_context());
                                         None
-                                    }
+                                    };
+                                    diagnostic_frame = snapshot;
+                                    sample
                                 } else {
                                     capture_session_id.as_deref().zip(checkpoint).and_then(|(id, sequence)| {
                                         meitu_live_capture::macro_capture_center_patch(id, intent_started, sequence)
@@ -4406,7 +4422,9 @@ pub async fn open_photo_in_meitu(
                                         // Sample persistent Loading after the initial transition.
                                         if !captured_ui_states[index] && (index != 0 || consecutive_loading >= 3) {
                                             captured_ui_states[index] = true;
-                                            save_editor_ui_sample(xml, label);
+                                            // Preserve the actual sampled frame, not a second
+                                            // synchronous ImageReader request for diagnostics.
+                                            save_editor_ui_sample(xml, label, diagnostic_frame.take());
                                         }
                                     }
                                     if project_scenario {
@@ -6465,6 +6483,36 @@ mod meitu_window_tests {
         let blocked_album =
             calibration_window_from_dump(&format!("{dialog}\n{album}"), 4, 10, true);
         assert_eq!(meitu_launch_screen(&blocked_album), None);
+    }
+
+    #[test]
+    fn post_transition_window_reuses_only_proven_worker_launch_screen() {
+        let album = scoped_window(
+            0,
+            10,
+            4,
+            "com.mt.mtxx.mtxx/com.meitu.album.album2.ui.AlbumActivity",
+            "BASE_APPLICATION",
+            "0,0,374,805",
+        );
+        let complete = calibration_window_from_dump(&album, 4, 10, true);
+        let reused = post_transition_window(Some(complete), || panic!("duplicate WMS query"))
+            .expect("the matching visible album is the terminal snapshot");
+        assert_eq!(meitu_launch_screen(&reused), Some("AlbumActivity"));
+        let wrong_display = calibration_window_from_dump(&album, 9, 10, true);
+        let absent_surface = album.replace("mHasSurface=true", "mHasSurface=false");
+        let transitional = calibration_window_from_dump(&absent_surface, 4, 10, true);
+        for fallback in [None, Some(wrong_display), Some(transitional)] {
+            let next_editor = scoped_window(0, 10, 4, ACTIVITY, "BASE_APPLICATION", "0,0,374,805");
+            let fresh = post_transition_window(fallback, || {
+                Ok(calibration_window_from_dump(&next_editor, 4, 10, true))
+            })
+            .unwrap();
+            assert!(
+                fresh.editor_window.is_some(),
+                "unproven state requires a fresh query"
+            );
+        }
     }
 
     #[test]
