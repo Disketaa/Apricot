@@ -4,6 +4,7 @@ import {
   resolveBenchmarkInputs,
   sourceForJob,
   summarizeInputAssignment,
+  validTemplateBatch,
 } from "../src/features/benchmark/benchmarkInputs.ts";
 import { createWorkerQueue, runQueuedWorker } from "../src/features/project-macros/workerQueue.ts";
 import { enabledSteps } from "../src/features/meitu/macroModel.ts";
@@ -12,6 +13,12 @@ import { enabledSteps } from "../src/features/meitu/macroModel.ts";
 const a = "C:\\photos\\a.jpg";
 const b = "C:\\photos\\b.jpg";
 const c = "C:\\photos\\c.jpg";
+assert.equal(validTemplateBatch(true, 1, 3, 1), true);
+assert.equal(validTemplateBatch(false, 1, 1, 1), true);
+assert.equal(validTemplateBatch(false, 1, 3, 1), false);
+assert.equal(validTemplateBatch(true, 2, 3, 1), false);
+assert.equal(validTemplateBatch(true, 1, 3, 2), false);
+for (const count of [0, 1.5, 101]) assert.equal(validTemplateBatch(true, 1, count, 1), false);
 assert.deepEqual(resolveBenchmarkInputs(a, [b, c, b, a]), [a, b, c]);
 assert.deepEqual(resolveBenchmarkInputs(a, []), [a]);
 

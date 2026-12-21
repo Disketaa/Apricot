@@ -1,4 +1,4 @@
-import { sourceForJob } from "@features/benchmark/benchmarkInputs";
+import { sourceForJob, validTemplateBatch } from "@features/benchmark/benchmarkInputs";
 import { timingSummary } from "@features/benchmark/benchmarkStats";
 import { enabledSteps, type NamedMacro } from "@features/meitu/macroModel";
 import { classifyExportJobFailure } from "@features/project-macros/exportOutcome";
@@ -109,11 +109,11 @@ export async function runBenchmark(
     templateName !== undefined &&
     (!templateName.trim() ||
       new TextEncoder().encode(templateName).length > 1024 ||
-      workerCount !== 1 ||
-      photoCount !== 1 ||
-      referencePaths.length !== 1)
+      !validTemplateBatch(applyTemplate, workerCount, photoCount, referencePaths.length))
   ) {
-    throw new Error("Проверка шаблона требует один профиль, одно эталонное фото и полное имя.");
+    throw new Error(
+      "Нужны один профиль, одно эталонное фото и полное имя шаблона. Поиск выполняется один раз."
+    );
   }
   const steps = scenario ? enabledSteps(scenario) : [];
   if (scenario && (!steps.length || steps.length > 200)) {
@@ -138,6 +138,7 @@ export async function runBenchmark(
   const runId = `run-${Date.now().toString(36)}`;
   const snapshot = { steps, width: scenario?.width ?? 0, height: scenario?.height ?? 0 };
   const templateProbes: MeituTemplateProbe[] = [];
+  const jobTimings: string[] = [];
   const runStarted = performance.now();
   const timings = new Map<number, Record<string, number[]>>();
   const actionStarts = new Map<string, number>();
@@ -296,6 +297,12 @@ export async function runBenchmark(
     );
 
     const processJob = async (worker: number, job: number): Promise<boolean> => {
+      const jobStarted = performance.now();
+      const phases: string[] = [];
+      const phase = (stage: string, elapsed: number) => {
+        phases.push(`${stage}=${Math.round(elapsed)}`);
+        record(worker, stage, elapsed);
+      };
       reportActiveWorkers(++activeWorkers);
       let activeStage = "opening including readiness";
       let activeStageStarted = performance.now();
@@ -344,9 +351,8 @@ export async function runBenchmark(
           recoveryOutcomes[i].succeeded = true;
         const openingKind = warm && !restarted ? "warm" : "cold";
         if (openingKind === "warm") warmOpenings++;
-        record(worker, `${openingKind} opening`, performance.now() - openingStarted);
-        if (opened.readinessMs !== null)
-          record(worker, `${openingKind} readiness`, opened.readinessMs);
+        phase(`${openingKind} opening`, performance.now() - openingStarted);
+        if (opened.readinessMs !== null) phase(`${openingKind} readiness`, opened.readinessMs);
         opened.logs.forEach(addLog);
         if (signal.aborted) {
           markCancelled(worker);
@@ -363,7 +369,17 @@ export async function runBenchmark(
             return false;
           }
           templateProbes.push(probe);
-          record(worker, activeStage, performance.now() - activeStageStarted);
+          const probeMs = performance.now() - activeStageStarted;
+          phase(activeStage, probeMs);
+          if (probe.application) {
+            const { baselineMs, markerMs, settledMs } = probe.application;
+            phases.push(
+              `baseline=${baselineMs}`,
+              `marker=${markerMs}`,
+              `settle=${settledMs}`,
+              `navigation and overhead=${Math.max(0, Math.round(probeMs - baselineMs - markerMs - settledMs))}`
+            );
+          }
           if (!applyTemplate) {
             setWorkerState(worker, { stage: "diagnosed", finishedAt: Date.now() });
             return false;
@@ -429,7 +445,7 @@ export async function runBenchmark(
               });
             },
           });
-          record(worker, "replay", performance.now() - replayStarted);
+          phase("replay", performance.now() - replayStarted);
         }
         if (signal.aborted) {
           markCancelled(worker);
@@ -440,6 +456,7 @@ export async function runBenchmark(
         activeStage = "export";
         activeStageStarted = exportStarted;
         const exported = await saveMeituPhoto(true, worker);
+        phases.push(`save and transfer=${Math.round(performance.now() - exportStarted)}`);
         exported.logs.forEach(addLog);
         if (!exported.processedPath) throw new Error("Meitu не вернула сохранённое фото.");
         // Once export produced a photo, always finish storing and confirming
@@ -447,7 +464,9 @@ export async function runBenchmark(
         // discarded or left unconfirmed on the Android side. From the store
         // onwards the photo counts as a success exactly once, regardless of
         // what Android cleanup does.
+        const storeStarted = performance.now();
         const stored = await storeBenchmarkExport(exported.processedPath, runId, worker, job + 1);
+        phases.push(`store=${Math.round(performance.now() - storeStarted)}`);
         resultPaths.push(stored);
         hostStored = true;
         completed++;
@@ -461,7 +480,7 @@ export async function runBenchmark(
           resultPath: stored,
           error: null,
         });
-        record(worker, "export", performance.now() - exportStarted);
+        phase("export", performance.now() - exportStarted);
         activeStage = "export confirmation";
         activeStageStarted = performance.now();
         setWorkerState(worker, { stage: "confirming" });
@@ -469,11 +488,11 @@ export async function runBenchmark(
         // successful cleanup after ADB reconnection; hostPath lets the
         // backend verify the stored copy against the recovery journal.
         await confirmMeituProjectExport(worker, true, stored);
-        record(worker, "export confirmation", performance.now() - activeStageStarted);
+        phase("export confirmation", performance.now() - activeStageStarted);
         setWorkerState(worker, { stage: "completed", finishedAt: Date.now(), error: null });
         return true;
       } catch (error) {
-        record(worker, activeStage, performance.now() - activeStageStarted);
+        phase(activeStage, performance.now() - activeStageStarted);
         const outcome = classifyExportJobFailure(activeStage, hostStored, signal.aborted);
         if (outcome.failedExport) failedExports++;
         if (outcome.countedFailed) failedPhotos++;
@@ -510,6 +529,8 @@ export async function runBenchmark(
         // next job.
         return false;
       } finally {
+        jobTimings[job] =
+          `Job ${job + 1}, worker ${worker + 1}: total=${Math.round(performance.now() - jobStarted)}, ${phases.join(", ")}`;
         reportActiveWorkers(--activeWorkers);
       }
     };
@@ -643,6 +664,8 @@ export async function runBenchmark(
         : "CPU/RAM: unavailable",
       "Opening/readiness (ms, min/avg/max):",
       ...openingSummary,
+      "Job timings (ms; opening includes readiness, application includes baseline/marker/settle, export includes save/transfer/store):",
+      ...jobTimings.filter(Boolean),
       "Worker timings (ms; opening includes readiness):",
       ...Array.from(
         timings,

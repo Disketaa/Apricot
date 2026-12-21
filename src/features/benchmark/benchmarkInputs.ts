@@ -11,6 +11,21 @@ export interface BenchmarkSourceInput {
   jobs: number[];
 }
 
+export function validTemplateBatch(
+  apply: boolean,
+  workers: number,
+  photos: number,
+  sources: number
+): boolean {
+  return (
+    workers === 1 &&
+    sources === 1 &&
+    Number.isInteger(photos) &&
+    photos >= 1 &&
+    photos <= (apply ? 100 : 1)
+  );
+}
+
 // The bundled macro reference always participates; extra photos must be
 // distinct from it and from each other. Order is stable: reference first,
 // then extras in selection order.

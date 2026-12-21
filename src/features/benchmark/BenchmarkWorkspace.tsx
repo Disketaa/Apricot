@@ -155,7 +155,7 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
       target,
       inputPaths,
       templateMode ? 1 : workerCount,
-      templateMode ? 1 : photoCount,
+      templateMode && !applyTemplate ? 1 : photoCount,
       controller.signal,
       setActiveWorkers,
       setWorkerStates,
@@ -164,7 +164,7 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
       setReport
     )
       .then((result) => {
-        if (!templateMode) {
+        if (!templateMode || (applyTemplate && result.photos > 1)) {
           setSummary(formatSummary(result));
         } else if (applyTemplate && result.resultPaths[0]) {
           const warning = result.failures.length ? " Подробности в логе." : "";
@@ -276,12 +276,12 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
     modeSummary ||
     (templateMode
       ? running
-        ? "Проверяем ленту шаблонов на виртуальном дисплее…"
+        ? `Фото обработано: ${workerStates[0]?.completedPhotos ?? 0}`
         : !referencePath
           ? referenceError
             ? "Нет эталонного фото. Добавьте его в «Сценариях»."
             : "Загрузка эталонного фото…"
-          : "Одно эталонное фото. Подтверждённый результат сохраняется в кэш бенчмарка."
+          : "Каждый запуск использует одно и то же эталонное фото. «Только найти» выполняется один раз."
       : running
         ? `Фото: ${workerStates.reduce((sum, state) => sum + state.completedPhotos, 0)} / ${photoCount} · активных воркеров ${activeWorkers} из ${workerCount}`
         : "Ожидание запуска");
@@ -315,7 +315,7 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
             </h1>
             <p className="mt-2 text-sm text-white/45">
               {templateMode
-                ? "Проверьте, видит ли Apricot карточку шаблона в основном профиле Meitu."
+                ? "Примените шаблон к серии фото в основном профиле Meitu."
                 : "Выберите сценарий и запустите замер на эталонном фото с несколькими профилями Meitu."}
             </p>
           </div>
@@ -467,11 +467,11 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
               <div className="px-1">
                 <StudioKnob
                   label="Фото"
-                  value={templateMode ? 1 : photoCount}
+                  value={photoCount}
                   min={1}
                   max={100}
                   step={1}
-                  disabled={controlsDisabled || templateMode}
+                  disabled={controlsDisabled}
                   inline={{
                     icon: (
                       <Images
@@ -481,7 +481,7 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
                         aria-hidden="true"
                       />
                     ),
-                    text: String(templateMode ? 1 : photoCount),
+                    text: String(photoCount),
                     title: "Фото: тяните вверх или вниз",
                   }}
                   onChange={setPhotoCount}

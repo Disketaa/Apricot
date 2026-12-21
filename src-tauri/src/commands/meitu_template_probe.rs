@@ -424,7 +424,11 @@ struct ObservationFrame {
     rgba: Vec<u8>,
 }
 
-fn reference_pose(frame: &[u8], bottom: usize) -> Result<([usize; 4], f64), String> {
+// Only the embedded JPEG is invariant. Locate it again in each fresh display frame.
+static REFERENCE: std::sync::LazyLock<Result<(usize, usize, PhotoSample), String>> =
+    std::sync::LazyLock::new(load_reference);
+
+fn load_reference() -> Result<(usize, usize, PhotoSample), String> {
     // This first Benchmark mode intentionally uses the bundled test image,
     // never a project photo. Derive the aspect ratio from the actual asset.
     let thumbnail = image::load_from_memory(include_bytes!("../../resources/macro-reference.jpg"))
@@ -435,6 +439,11 @@ fn reference_pose(frame: &[u8], bottom: usize) -> Result<([usize; 4], f64), Stri
     let reference = sample_photo([0, 0, source_w, source_h], |x, y| {
         thumbnail.get_pixel(x as u32, y as u32).0
     });
+    Ok((source_w, source_h, reference))
+}
+
+fn reference_pose(frame: &[u8], bottom: usize) -> Result<([usize; 4], f64), String> {
+    let &(source_w, source_h, ref reference) = REFERENCE.as_ref().map_err(Clone::clone)?;
     let width = EDITOR_FRAME[2] as usize;
     let mut plausible = Vec::new();
     let mut top_score = f64::INFINITY;
@@ -443,7 +452,7 @@ fn reference_pose(frame: &[u8], bottom: usize) -> Result<([usize; 4], f64), Stri
         let photo_height = (photo_width * source_h + source_w / 2) / source_w;
         for top in (20..=bottom.saturating_sub(photo_height)).step_by(4) {
             let roi = [x, top, width - x, top + photo_height];
-            let error = delta(&reference, &display_photo_sample(frame, roi));
+            let error = delta(reference, &display_photo_sample(frame, roi));
             top_score = top_score.min(error);
             if error <= 13.0 {
                 plausible.push((roi, error));
@@ -513,12 +522,12 @@ impl Probe<'_> {
     ) -> Result<TemplateApplication, String> {
         let find = |xml: &str| find_template_card_for_apply(xml, title);
         let matching = |card: &TemplateCard, candidate: &TemplateCard| {
-            card.bounds == candidate.bounds && !candidate.applied
+            card.bounds == candidate.bounds && !candidate.applied && !candidate.processing
         };
-        // Prove no other viewport before even collecting the baseline.
-        let current = self.wait_for("Безопасность карточки шаблона", find)?;
-        if !matching(card, &current) {
-            return Err("Карточка сместилась или шаблон уже применён. Экспорт не запущен".into());
+        // The carousel snapshot already passed the strict apply selector.
+        // Revalidate against a fresh hierarchy after measuring the baseline.
+        if card.applied || card.processing {
+            return Err("Шаблон уже применяется или применён. Экспорт не запущен".into());
         }
         let baseline_started = Instant::now();
         let mut cache = ObservationFrame::default();
@@ -733,6 +742,12 @@ pub async fn inspect_meitu_template(
             return Err("Meitu: дерево не относится к виртуальному дисплею u0".into());
         }
         let replay = ActiveReplay::start(Some(run_id))?;
+        // Decode in parallel with navigation. The first baseline joins via LazyLock.
+        if apply && std::sync::LazyLock::get(&REFERENCE).is_none() {
+            drop(tauri::async_runtime::spawn_blocking(|| {
+                std::sync::LazyLock::force(&REFERENCE);
+            }));
+        }
         let probe = Probe { adb: &adb, target, replay: &replay };
         let _observation = if apply { Some(TemplateObservation::start(&probe.target)?) } else { None };
         let navigation = probe.wait_for("Вход в ретушь", |xml| discover(xml, &template_name))?;
@@ -749,7 +764,8 @@ pub async fn inspect_meitu_template(
         // Once the supported carousel exists, a missing card is a final
         // visible-viewport result, not a reason to guess a scrolling gesture.
         let card = probe.wait_for("Лента шаблонов", |xml| {
-            match find_template_card(xml, &template_name) {
+            let select = if apply { find_template_card_for_apply } else { find_template_card };
+            match select(xml, &template_name) {
                 Err(MatchError::Missing) => Ok(None),
                 other => other.map(Some),
             }
