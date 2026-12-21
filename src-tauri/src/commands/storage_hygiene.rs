@@ -130,33 +130,46 @@ pub fn plan_orphan_sweep(
     (candidates, skipped)
 }
 
-/// Extract the MediaStore `_id` of an image whose exact `_data` equals
-/// `canonical_path`, from `content query --projection _id:_data` output.
-/// Display names are ambiguous (duplicate file names in different
-/// directories); only the exact canonical path identifies the row.
-pub fn extract_media_id_for_path(query_output: &str, canonical_path: &str) -> Option<String> {
-    for row in query_output.lines() {
-        let id = row
-            .split("_id=")
-            .nth(1)
-            .map(|rest| {
-                rest.chars()
-                    .take_while(|c| c.is_ascii_digit())
-                    .collect::<String>()
-            })
-            .filter(|id| !id.is_empty());
-        let data = row
-            .split("_data=")
-            .nth(1)
-            .map(str::trim)
-            .filter(|data| !data.is_empty());
-        if let (Some(id), Some(data)) = (id, data)
-            && data == canonical_path
-        {
-            return Some(id);
-        }
+fn media_inventory_row(line: &str) -> Option<(usize, &str, &str)> {
+    let (index, fields) = line.strip_prefix("Row: ")?.split_once(" _id=")?;
+    let (id, path) = fields.split_once(", _data=")?;
+    if !valid_media_row_id(id)
+        || !path.starts_with('/')
+        || path.chars().any(|c| c.is_control() || c == '\u{fffd}')
+    {
+        return None;
     }
-    None
+    Some((index.parse().ok()?, id, path))
+}
+
+pub(super) fn valid_media_row_id(id: &str) -> bool {
+    id.bytes().all(|byte| byte.is_ascii_digit()) && id.parse::<i64>().is_ok_and(|value| value > 0)
+}
+
+/// The cleanup query has a fixed projection. Treat unrecognized or partial
+/// records as unknown, not as proof that an exact tracked path is absent.
+pub(super) fn valid_media_inventory(output: &str) -> bool {
+    if output.trim() == "No result found." {
+        return true;
+    }
+    if output.is_empty() || !output.ends_with('\n') {
+        return false;
+    }
+    let mut ids = std::collections::HashSet::new();
+    let mut paths = std::collections::HashSet::new();
+    output.lines().enumerate().all(|(expected, line)| {
+        media_inventory_row(line).is_some_and(|(index, id, path)| {
+            index == expected && ids.insert(id) && paths.insert(path)
+        })
+    })
+}
+
+/// Match only the full canonical path, never a basename or truncated field.
+pub fn extract_media_id_for_path(query_output: &str, canonical_path: &str) -> Option<String> {
+    query_output
+        .lines()
+        .filter_map(media_inventory_row)
+        .find_map(|(_, id, path)| (path == canonical_path).then(|| id.to_owned()))
 }
 
 /// `du -sk` telemetry script for one profile's Apricot-owned locations.
@@ -608,11 +621,13 @@ pub enum MediaRetryOutcome {
 /// absent": only a successful query without a match proves the row is gone.
 pub fn classify_media_retry(query_output: Option<&str>, canonical_path: &str) -> MediaRetryOutcome {
     match query_output {
-        None => MediaRetryOutcome::QueryFailed,
-        Some(output) => match extract_media_id_for_path(output, canonical_path) {
-            Some(id) => MediaRetryOutcome::DeleteRow(id),
-            None => MediaRetryOutcome::RowAbsent,
-        },
+        Some(output) if valid_media_inventory(output) => {
+            match extract_media_id_for_path(output, canonical_path) {
+                Some(id) => MediaRetryOutcome::DeleteRow(id),
+                None => MediaRetryOutcome::RowAbsent,
+            }
+        }
+        _ => MediaRetryOutcome::QueryFailed,
     }
 }
 
@@ -1359,6 +1374,39 @@ Row: 1 _id=1000009000, _data=/storage/emulated/10/DCIM/Camera/dup.jpg
     }
 
     #[test]
+    fn mediastore_inventory_requires_recognized_complete_exact_rows() {
+        let path = "/storage/emulated/0/Pictures/Apricot/a, _data=b.jpg";
+        let normal = format!(
+            "Row: 0 _id=42, _data={path}\r\nRow: 1 _id=43, _data=/storage/emulated/0/DCIM/x.jpg\r\n"
+        );
+        assert!(valid_media_inventory(&normal));
+        assert_eq!(
+            extract_media_id_for_path(&normal, path).as_deref(),
+            Some("42")
+        );
+        assert_eq!(
+            extract_media_id_for_path(&normal, "/storage/emulated/0/Pictures/Apricot/a,"),
+            None
+        );
+        for bad in [
+            "",
+            "No result found.\nUnexpected response\n",
+            "Row: 0 _id=42, _data=NULL\n",
+            "Row: 0 _id=42, _data=/truncated",
+            "Row: 0 _id=42x, _data=/bad\n",
+            "Row: 1 _id=42, _data=/missing-initial-row\n",
+            "Row: 0 _id=42, _data=/a\nRow: 1 _id=42, _data=/b\n",
+            "Row: 0 _id=42, _data=/a\nRow: 1 _id=43, _data=/a\n",
+        ] {
+            assert!(!valid_media_inventory(bad), "{bad:?}");
+            assert_eq!(
+                classify_media_retry(Some(bad), path),
+                MediaRetryOutcome::QueryFailed
+            );
+        }
+    }
+
+    #[test]
     fn mediastore_retry_distinguishes_missing_rows_from_failures() {
         let canonical = "/storage/emulated/10/DCIM/Camera/MEITU_1.jpg";
         let output = "Row: 0 _id=42, _data=/storage/emulated/10/DCIM/Camera/MEITU_1.jpg\n";
@@ -1368,7 +1416,7 @@ Row: 1 _id=1000009000, _data=/storage/emulated/10/DCIM/Camera/dup.jpg
         );
         // A successful query without a match proves the row is gone.
         assert_eq!(
-            classify_media_retry(Some(""), canonical),
+            classify_media_retry(Some("No result found.\n"), canonical),
             MediaRetryOutcome::RowAbsent
         );
         // A failed query is unresolved, never "row absent".

@@ -10,8 +10,9 @@ use std::time::{Duration, Instant};
 use tauri::Emitter;
 
 use crate::commands::adb_connection::{
-    ADB_TARGET, COMMAND_TIMEOUT_SECS, adb_cmd, adb_connect_probe, adb_path, app_shutting_down,
-    describe_result, ensure_adb_connected, is_adb_device_ready, run_command, wsa_running,
+    ADB_TARGET, AdbCommandResult, COMMAND_TIMEOUT_SECS, adb_cmd, adb_connect_probe, adb_path,
+    app_shutting_down, describe_result, ensure_adb_connected, is_adb_device_ready, run_command,
+    wsa_running,
 };
 
 #[derive(Clone, Serialize)]
@@ -274,7 +275,7 @@ pub struct DeferredCleanupReport {
 
 #[derive(Clone, Copy)]
 enum CleanupMediaOutcome {
-    RowDeleteSucceeded,
+    RowDeleteCommandAccepted,
     RowDeleteFailed,
     RowAbsent,
     InventoryUnavailable,
@@ -290,7 +291,7 @@ fn account_cleanup_media(
             persist_retry()?;
             report.media_pending += 1;
         }
-        CleanupMediaOutcome::RowDeleteSucceeded | CleanupMediaOutcome::RowAbsent => {}
+        CleanupMediaOutcome::RowDeleteCommandAccepted | CleanupMediaOutcome::RowAbsent => {}
     }
     Ok(())
 }
@@ -315,6 +316,83 @@ impl CleanupStageTiming {
         let result = operation();
         self.record(started);
         result
+    }
+}
+
+// AOSP's content utility can print a provider failure yet exit zero.
+fn cleanup_media_stdout(result: &AdbCommandResult) -> Result<&str, String> {
+    if !result.success
+        || result.timed_out
+        || result.exit_code != Some(0)
+        || !result.stderr.trim().is_empty()
+    {
+        return Err(format!(
+            "MediaStore content failed (exit={:?}, timeout={}, stderr={})",
+            result.exit_code,
+            result.timed_out,
+            !result.stderr.trim().is_empty()
+        ));
+    }
+    Ok(&result.stdout)
+}
+
+fn cleanup_media_inventory(result: &AdbCommandResult) -> Result<&str, String> {
+    let output = cleanup_media_stdout(result)?;
+    if !storage_hygiene::valid_media_inventory(output) {
+        return Err("unrecognized MediaStore cleanup inventory".into());
+    }
+    Ok(output)
+}
+
+fn cleanup_media_delete_result(result: &AdbCommandResult) -> Result<(), String> {
+    if !cleanup_media_stdout(result)?.trim().is_empty() {
+        return Err("unrecognized MediaStore cleanup delete response".into());
+    }
+    // A clean CLI response is not a provider row-count acknowledgment.
+    Ok(())
+}
+
+fn run_cleanup_media(adb: &Path, user: u32, script: &str) -> Result<AdbCommandResult, String> {
+    if user != worker::user() || (worker::index() == 0) != (user == 0) {
+        return Err("MediaStore cleanup profile mismatch".into());
+    }
+    let mut command = adb_cmd(adb);
+    command.arg("shell");
+    if user == 0 {
+        command.arg(script);
+    } else {
+        command.arg(format!("su -c {}", worker::quote(script)));
+    }
+    Ok(run_command(&mut command, Duration::from_secs(30)))
+}
+
+fn query_cleanup_media(adb: &Path, user: u32) -> Result<String, String> {
+    let query = format!(
+        "content query --user {user} --uri content://media/external/images/media --projection _id:_data"
+    );
+    let result = run_cleanup_media(adb, user, &query)?;
+    cleanup_media_inventory(&result)?;
+    Ok(result.stdout)
+}
+
+fn request_cleanup_media_delete(adb: &Path, user: u32, id: &str) -> Result<(), String> {
+    if !storage_hygiene::valid_media_row_id(id) {
+        return Err("invalid MediaStore cleanup row ID".into());
+    }
+    let delete =
+        format!("content delete --user {user} --uri content://media/external/images/media/{id}");
+    cleanup_media_delete_result(&run_cleanup_media(adb, user, &delete)?)
+}
+
+fn retry_media_accepted(
+    inventory: Option<&str>,
+    canonical_path: &str,
+    delete: impl FnOnce(&str) -> Result<(), String>,
+) -> Result<bool, String> {
+    match storage_hygiene::classify_media_retry(inventory, canonical_path) {
+        storage_hygiene::MediaRetryOutcome::DeleteRow(id) => delete(&id).map(|()| true),
+        storage_hygiene::MediaRetryOutcome::RowAbsent => Ok(true),
+        storage_hygiene::MediaRetryOutcome::QueryFailed => Ok(false),
     }
 }
 
@@ -352,21 +430,18 @@ fn run_batch_storage_cleanup(adb: &Path) -> Result<DeferredCleanupReport, String
         (tracked, exports, retire)
     };
     // ONE MediaStore inventory query per profile, reused for every deletion.
-    let query = format!(
-        "content query --user {user} --uri content://media/external/images/media --projection _id:_data"
-    );
     let mut inventory_timing = CleanupStageTiming::default();
     let mut filesystem_timing = CleanupStageTiming::default();
     let mut row_timing = CleanupStageTiming::default();
     let mut retry_timing = CleanupStageTiming::default();
     let mut journal_timing = CleanupStageTiming::default();
-    let query_result = inventory_timing.measure(|| {
-        if worker::index() == 0 {
-            worker::command(adb, &["shell", &query])
-        } else {
-            worker::root(adb, &query)
-        }
-    });
+    let query_result = inventory_timing.measure(|| query_cleanup_media(adb, user));
+    if let Err(error) = &query_result {
+        eprintln!(
+            "[storage] {} MediaStore inventory failed: {error}",
+            worker_context()
+        );
+    }
     let query_output = query_result.ok();
     let plan = storage_hygiene::plan_batch_cleanup(
         user,
@@ -386,16 +461,8 @@ fn run_batch_storage_cleanup(adb: &Path) -> Result<DeferredCleanupReport, String
                 let reconcile_media = || -> Result<(), String> {
                     let outcome = match deletion.media_row.as_deref() {
                         Some(id) => {
-                            let delete = format!(
-                                "content delete --user {user} --uri content://media/external/images/media/{id}"
-                            );
-                            let delete_result = row_timing.measure(|| {
-                                if worker::index() == 0 {
-                                    worker::command(adb, &["shell", &delete])
-                                } else {
-                                    worker::root(adb, &delete)
-                                }
-                            });
+                            let delete_result =
+                                row_timing.measure(|| request_cleanup_media_delete(adb, user, id));
                             if let Err(error) = delete_result {
                                 eprintln!(
                                     "[storage] {} MediaStore delete failed for {}: {error}",
@@ -404,7 +471,7 @@ fn run_batch_storage_cleanup(adb: &Path) -> Result<DeferredCleanupReport, String
                                 );
                                 CleanupMediaOutcome::RowDeleteFailed
                             } else {
-                                CleanupMediaOutcome::RowDeleteSucceeded
+                                CleanupMediaOutcome::RowDeleteCommandAccepted
                             }
                         }
                         // A failed inventory cannot establish that the row is absent.
@@ -504,47 +571,27 @@ fn remove_android_file_media_aware(adb: &Path, path: &str) -> Result<(), String>
         );
         return remove_android_file(adb, path);
     };
-    let query = format!(
-        "content query --user {user} --uri content://media/external/images/media --projection _id:_data"
-    );
-    let run = |script: String| -> Result<String, String> {
-        if user == 0 {
-            worker::command(adb, &["shell", &script])
-        } else {
-            worker::root(adb, &script)
-        }
-    };
-    let query_output = run(query);
-    let row = match &query_output {
-        Err(error) => {
-            eprintln!(
-                "[storage] {} MediaStore query failed for {canonical}: {error}",
-                worker_context()
-            );
-            None
-        }
-        Ok(output) => storage_hygiene::extract_media_id_for_path(output, &canonical),
-    };
-    match (query_output, row) {
-        (Ok(_), Some(id)) => {
-            let delete = format!(
-                "content delete --user {user} --uri content://media/external/images/media/{id}"
-            );
-            if let Err(error) = run(delete) {
+    let query_result = query_cleanup_media(adb, user);
+    let row_result = retry_media_accepted(query_result.as_deref().ok(), &canonical, |id| {
+        request_cleanup_media_delete(adb, user, id)
+    });
+    match row_result {
+        Ok(true) => {}
+        Ok(false) => {
+            if let Err(error) = query_result {
                 eprintln!(
-                    "[storage] {} MediaStore delete failed for {canonical}: {error}",
+                    "[storage] {} MediaStore query failed for {canonical}: {error}",
                     worker_context()
                 );
-                if let Err(journal_error) = record_pending_media_cleanup(&canonical, user) {
-                    eprintln!("[storage] {} {journal_error}", worker_context());
-                }
             }
+            record_pending_media_cleanup(&canonical, user)?;
         }
-        (Ok(_), None) => {}
-        (Err(_), _) => {
-            if let Err(journal_error) = record_pending_media_cleanup(&canonical, user) {
-                eprintln!("[storage] {} {journal_error}", worker_context());
-            }
+        Err(error) => {
+            eprintln!(
+                "[storage] {} MediaStore delete failed for {canonical}: {error}",
+                worker_context()
+            );
+            record_pending_media_cleanup(&canonical, user)?;
         }
     }
     remove_android_file(adb, path)
@@ -568,48 +615,25 @@ fn retry_pending_media_cleanups(adb: &Path) -> Result<(), String> {
         if entry.android_user != user {
             continue;
         }
-        let query = format!(
-            "content query --user {user} --uri content://media/external/images/media --projection _id:_data"
-        );
-        let query_result = if user == 0 {
-            worker::command(adb, &["shell", &query])
-        } else {
-            worker::root(adb, &query)
-        };
-        let query_output = query_result.as_deref().ok();
-        match storage_hygiene::classify_media_retry(query_output, &entry.canonical_path) {
-            storage_hygiene::MediaRetryOutcome::DeleteRow(id) => {
-                let delete = format!(
-                    "content delete --user {user} --uri content://media/external/images/media/{id}"
-                );
-                let delete_result = if user == 0 {
-                    worker::command(adb, &["shell", &delete])
-                } else {
-                    worker::root(adb, &delete)
-                };
-                match delete_result {
-                    Ok(_) => storage_hygiene::remove_pending_media_cleanup(
-                        &root,
-                        user,
-                        &entry.canonical_path,
-                    )?,
-                    Err(error) => eprintln!(
-                        "[storage] {} MediaStore retry delete failed for {}: {error}",
-                        worker_context(),
-                        entry.canonical_path
-                    ),
-                }
-            }
-            storage_hygiene::MediaRetryOutcome::RowAbsent => {
+        let query_result = query_cleanup_media(adb, user);
+        match retry_media_accepted(query_result.as_deref().ok(), &entry.canonical_path, |id| {
+            request_cleanup_media_delete(adb, user, id)
+        }) {
+            Ok(true) => {
                 storage_hygiene::remove_pending_media_cleanup(&root, user, &entry.canonical_path)?
             }
-            storage_hygiene::MediaRetryOutcome::QueryFailed => {
+            Ok(false) => {
                 eprintln!(
                     "[storage] {} MediaStore retry query failed for {}",
                     worker_context(),
-                    entry.canonical_path
+                    entry.canonical_path,
                 );
             }
+            Err(error) => eprintln!(
+                "[storage] {} MediaStore retry delete failed for {}: {error}",
+                worker_context(),
+                entry.canonical_path,
+            ),
         }
     }
     Ok(())
@@ -5828,10 +5852,76 @@ mod meitu_window_tests {
     use super::*;
 
     #[test]
+    fn mediastore_exit_zero_provider_error_keeps_cleanup_unresolved() {
+        let response = |stdout: &str, stderr: &str, exit_code, timed_out| AdbCommandResult {
+            success: true,
+            exit_code,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            duration_ms: 0,
+            timed_out,
+        };
+        let observed = response(
+            "",
+            "Error while accessing provider:com.disketaa.apricot.contractprobe.neverinstalled\njava.lang.IllegalStateException: Could not find provider",
+            Some(0),
+            false,
+        );
+        let canonical = "/storage/emulated/0/Pictures/Apricot/apricot_0_1.jpg";
+        assert!(cleanup_media_delete_result(&observed).is_err());
+        let inventory = cleanup_media_inventory(&observed);
+        assert!(inventory.is_err());
+        assert!(
+            !retry_media_accepted(inventory.ok(), canonical, |_| panic!(
+                "no deletion on unrecognized inventory"
+            ))
+            .unwrap()
+        );
+
+        let valid = format!("Row: 0 _id=42, _data={canonical}\n");
+        let clean = response(&valid, "", Some(0), false);
+        assert_eq!(cleanup_media_inventory(&clean).unwrap(), valid);
+        assert!(
+            retry_media_accepted(Some(&valid), canonical, |id| {
+                assert_eq!(id, "42");
+                cleanup_media_delete_result(&observed)
+            })
+            .is_err(),
+            "pending duty is not retired on a provider failure"
+        );
+        let mut report = DeferredCleanupReport::default();
+        assert!(
+            account_cleanup_media(CleanupMediaOutcome::RowDeleteFailed, &mut report, || Err(
+                "ledger unavailable".into()
+            ))
+            .is_err()
+        );
+        assert_eq!(report.media_pending, 0, "could not claim durable pending");
+        let empty = response("No result found.\n", "", Some(0), false);
+        assert!(
+            retry_media_accepted(cleanup_media_inventory(&empty).ok(), canonical, |_| panic!(
+                "no row to delete"
+            ))
+            .unwrap()
+        );
+        assert!(cleanup_media_inventory(&response("", "", Some(0), false)).is_err());
+        assert!(
+            cleanup_media_inventory(&response(&valid, "provider failed", Some(0), false)).is_err()
+        );
+        assert!(cleanup_media_inventory(&response(&valid, "", Some(1), false)).is_err());
+        assert!(cleanup_media_delete_result(&response("", "", Some(0), true)).is_err());
+        assert!(
+            cleanup_media_delete_result(&response("unexpected output", "", Some(0), false))
+                .is_err()
+        );
+        assert!(cleanup_media_delete_result(&response("", "", Some(0), false)).is_ok());
+    }
+
+    #[test]
     fn batch_cleanup_media_reporting_requires_durable_retry() {
         let mut report = DeferredCleanupReport::default();
         for outcome in [
-            CleanupMediaOutcome::RowDeleteSucceeded,
+            CleanupMediaOutcome::RowDeleteCommandAccepted,
             CleanupMediaOutcome::RowAbsent,
         ] {
             account_cleanup_media(outcome, &mut report, || {
