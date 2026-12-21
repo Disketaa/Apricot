@@ -8,8 +8,10 @@
 
 use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
+use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Serializes every journal load-modify-write cycle within this process so
 /// concurrent workers can never overwrite each other's entry updates.
@@ -552,6 +554,52 @@ fn pending_media_path(project_root: &Path) -> PathBuf {
         .join("pending-media-cleanup.json")
 }
 
+// Pending-ledger mutations are serialized by the bridge's exclusive system
+// operation lock. The atomic replacement also lets readers see a whole file.
+static PENDING_MEDIA_TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+fn pending_media_temp_name() -> String {
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_nanos();
+    let sequence = PENDING_MEDIA_TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed);
+    format!(
+        "pending-media-cleanup.{}.{nonce}.{sequence}.tmp",
+        std::process::id()
+    )
+}
+
+fn write_pending_media_cleanup(
+    path: &Path,
+    pending: &[PendingMediaCleanup],
+    replace: impl FnOnce(&Path, &Path) -> io::Result<()>,
+) -> Result<(), String> {
+    let json = serde_json::to_vec_pretty(pending).map_err(|error| error.to_string())?;
+    let directory = path
+        .parent()
+        .ok_or("Pending MediaStore ledger has no parent")?;
+    std::fs::create_dir_all(directory).map_err(|error| error.to_string())?;
+    let temporary = directory.join(pending_media_temp_name());
+    let mut file = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&temporary)
+        .map_err(|error| error.to_string())?;
+    let written = file
+        .write_all(&json)
+        .and_then(|()| file.flush())
+        .and_then(|()| file.sync_all());
+    // Drop the file handle before Windows attempts the replacement.
+    drop(file);
+    if let Err(error) = written.and_then(|()| replace(&temporary, path)) {
+        // Only remove the file this write created. Never truncate or unlink the ledger.
+        let _ = std::fs::remove_file(&temporary);
+        return Err(error.to_string());
+    }
+    Ok(())
+}
+
 /// Record an unresolved MediaStore cleanup (deduplicated). Filesystem removal
 /// failures must NOT reach this function: they are retried through the batch
 /// input list or export confirmation instead.
@@ -560,22 +608,18 @@ pub fn record_pending_media_cleanup(
     android_user: u32,
     canonical_path: &str,
 ) -> Result<(), String> {
-    let directory = project_root.join(".meitu-temp");
-    std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
-    let mut pending = match std::fs::read_to_string(pending_media_path(project_root)) {
-        Ok(text) => serde_json::from_str::<Vec<PendingMediaCleanup>>(&text)
-            .map_err(|error| error.to_string())?,
-        Err(_) => Vec::new(),
-    };
+    let mut pending = load_pending_media_cleanup(project_root)?;
     let entry = PendingMediaCleanup {
         android_user,
         canonical_path: canonical_path.to_owned(),
     };
-    if !pending.contains(&entry) {
-        pending.push(entry);
+    if pending.contains(&entry) {
+        return Ok(());
     }
-    let json = serde_json::to_string_pretty(&pending).map_err(|error| error.to_string())?;
-    std::fs::write(pending_media_path(project_root), json).map_err(|error| error.to_string())
+    pending.push(entry);
+    write_pending_media_cleanup(&pending_media_path(project_root), &pending, |from, to| {
+        std::fs::rename(from, to)
+    })
 }
 
 /// Load pending MediaStore cleanups. Read/parse failures are reported as
@@ -584,7 +628,7 @@ pub fn record_pending_media_cleanup(
 pub fn load_pending_media_cleanup(project_root: &Path) -> Result<Vec<PendingMediaCleanup>, String> {
     match std::fs::read_to_string(pending_media_path(project_root)) {
         Ok(text) => serde_json::from_str(&text).map_err(|error| error.to_string()),
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(Vec::new()),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(Vec::new()),
         Err(error) => Err(error.to_string()),
     }
 }
@@ -595,15 +639,17 @@ pub fn remove_pending_media_cleanup(
     android_user: u32,
     canonical_path: &str,
 ) -> Result<(), String> {
-    let pending = load_pending_media_cleanup(project_root)?;
-    let remaining: Vec<PendingMediaCleanup> = pending
-        .into_iter()
-        .filter(|entry| {
-            entry.android_user != android_user || entry.canonical_path != canonical_path
-        })
-        .collect();
-    let json = serde_json::to_string_pretty(&remaining).map_err(|error| error.to_string())?;
-    std::fs::write(pending_media_path(project_root), json).map_err(|error| error.to_string())
+    let mut pending = load_pending_media_cleanup(project_root)?;
+    let previous_count = pending.len();
+    pending.retain(|entry| {
+        entry.android_user != android_user || entry.canonical_path != canonical_path
+    });
+    if pending.len() == previous_count {
+        return Ok(());
+    }
+    write_pending_media_cleanup(&pending_media_path(project_root), &pending, |from, to| {
+        std::fs::rename(from, to)
+    })
 }
 
 /// Outcome of one MediaStore retry attempt against a fresh query result.
@@ -1446,6 +1492,83 @@ Row: 1 _id=1000009000, _data=/storage/emulated/10/DCIM/Camera/dup.jpg
             }]
         );
         let _ = std::fs::remove_dir_all(root.join(".meitu-temp"));
+    }
+
+    fn pending_fixture_root() -> PathBuf {
+        let root = std::env::temp_dir().join(pending_media_temp_name());
+        std::fs::create_dir(&root).expect("unique pending ledger fixture directory");
+        root
+    }
+
+    #[test]
+    fn pending_media_cleanup_failed_replace_preserves_previous_ledger() {
+        let root = pending_fixture_root();
+        let ledger = pending_media_path(&root);
+        let canonical = "/storage/emulated/0/DCIM/old.jpg";
+        record_pending_media_cleanup(&root, 0, canonical).unwrap();
+        let previous = std::fs::read(&ledger).unwrap();
+        let unrelated = ledger.with_file_name("pending-media-cleanup.other.tmp");
+        std::fs::write(&unrelated, b"not ours").unwrap();
+        let next = [PendingMediaCleanup {
+            android_user: 0,
+            canonical_path: "/storage/emulated/0/DCIM/new.jpg".into(),
+        }];
+        let mut attempted = None;
+        let failure = write_pending_media_cleanup(&ledger, &next, |temporary, target| {
+            assert_eq!(target, ledger);
+            assert_eq!(temporary.parent(), ledger.parent());
+            assert_eq!(std::fs::read(target).unwrap(), previous);
+            let fresh: Vec<PendingMediaCleanup> =
+                serde_json::from_slice(&std::fs::read(temporary).unwrap()).unwrap();
+            assert_eq!(fresh, next);
+            attempted = Some(temporary.to_owned());
+            Err(io::Error::other("injected replacement failure"))
+        });
+        assert!(
+            failure
+                .unwrap_err()
+                .contains("injected replacement failure")
+        );
+        assert!(!attempted.unwrap().exists());
+        assert_eq!(std::fs::read(&ledger).unwrap(), previous);
+        assert_eq!(std::fs::read(&unrelated).unwrap(), b"not ours");
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pending_media_cleanup_preserves_malformed_or_unreadable_existing_ledger() {
+        let root = pending_fixture_root();
+        let ledger = pending_media_path(&root);
+        let canonical = "/storage/emulated/0/DCIM/a.jpg";
+        std::fs::create_dir_all(ledger.parent().unwrap()).unwrap();
+        for bad in [b"[{".as_slice(), b"\xff"] {
+            std::fs::write(&ledger, bad).unwrap();
+            assert!(load_pending_media_cleanup(&root).is_err());
+            assert!(record_pending_media_cleanup(&root, 0, canonical).is_err());
+            assert!(remove_pending_media_cleanup(&root, 0, canonical).is_err());
+            assert_eq!(std::fs::read(&ledger).unwrap(), bad);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn pending_media_cleanup_noop_leaves_existing_bytes_or_missing_file_unchanged() {
+        let root = pending_fixture_root();
+        let ledger = pending_media_path(&root);
+        let canonical = "/storage/emulated/0/DCIM/a.jpg";
+        remove_pending_media_cleanup(&root, 0, canonical).unwrap();
+        assert!(!ledger.parent().unwrap().exists());
+
+        record_pending_media_cleanup(&root, 0, canonical).unwrap();
+        let compact = serde_json::to_vec(&load_pending_media_cleanup(&root).unwrap()).unwrap();
+        std::fs::write(&ledger, &compact).unwrap();
+        record_pending_media_cleanup(&root, 0, canonical).unwrap();
+        remove_pending_media_cleanup(&root, 10, canonical).unwrap();
+        assert_eq!(std::fs::read(&ledger).unwrap(), compact);
+
+        remove_pending_media_cleanup(&root, 0, canonical).unwrap();
+        assert_eq!(std::fs::read(&ledger).unwrap(), b"[]");
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]
