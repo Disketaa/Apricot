@@ -397,9 +397,17 @@ export async function runBenchmark(
                 warnings.push(
                   `Воркер ${worker + 1}: восстановление после ошибки открытия: ${reason}`
                 );
-                addLog(detail);
+                addLog(
+                  isTemplateProbe && applyTemplate && workerLimit === 1 && worker === 0
+                    ? `[benchmark.open] job_id=${job + 1} recovery=${reason}: ${detail}`
+                    : detail
+                );
               },
               {
+                benchmarkJobId:
+                  isTemplateProbe && applyTemplate && workerLimit === 1 && worker === 0
+                    ? job + 1
+                    : undefined,
                 benchmarkWarmObservation:
                   isTemplateProbe && applyTemplate && workerLimit === 1 && worker === 0 && warm,
                 benchmarkColdObservation:

@@ -16,6 +16,7 @@ export async function openProjectPhotoWithRecovery(
     recover?: boolean;
     benchmarkWarmObservation?: boolean;
     benchmarkColdObservation?: boolean;
+    benchmarkJobId?: number;
   } = {}
 ) {
   return openWithRecovery(
@@ -24,7 +25,8 @@ export async function openProjectPhotoWithRecovery(
         path,
         worker,
         options.benchmarkWarmObservation,
-        options.benchmarkColdObservation
+        options.benchmarkColdObservation,
+        options.benchmarkJobId
       ),
     () => recoverMeituProjectOpen(worker),
     (reason) =>

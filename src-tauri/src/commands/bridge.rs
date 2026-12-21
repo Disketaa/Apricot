@@ -2704,8 +2704,16 @@ fn post_transition_window(
     }
 }
 
+#[derive(Debug, Default)]
+struct OpenTransitionTrace {
+    initial_window: Option<(EditorState, bool, bool)>,
+    restored_home: bool,
+    launch_screen: Option<&'static str>,
+}
+
 fn transition_previous_editor_to_launch_screen(
     adb: &Path,
+    mut trace: Option<&mut OpenTransitionTrace>,
 ) -> Result<Option<CalibrationWindowState>, String> {
     {
         let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
@@ -2762,6 +2770,13 @@ fn transition_previous_editor_to_launch_screen(
                 return Err(project_command_error(error));
             }
         };
+        if let Some(trace) = trace.as_deref_mut() {
+            trace.initial_window.get_or_insert((
+                state.state,
+                state.editor_exiting,
+                state.blocking_dialog.is_some(),
+            ));
+        }
         transition_diag(
             started,
             deadline,
@@ -2886,6 +2901,9 @@ fn transition_previous_editor_to_launch_screen(
         );
         match action {
             HomeTransitionAction::Complete => {
+                if let Some(trace) = trace.as_deref_mut() {
+                    trace.launch_screen = launch_screen;
+                }
                 project_batch().lock().map_err(|e| e.to_string())?.phase = ProjectEditorPhase::Home;
                 diag(&format!(
                     "{} предыдущий редактор закрыт, экран Meitu {launch_screen:?} достигнут за {} мс",
@@ -2895,6 +2913,9 @@ fn transition_previous_editor_to_launch_screen(
                 return Ok(Some(state));
             }
             HomeTransitionAction::StartHome => {
+                if let Some(trace) = trace.as_deref_mut() {
+                    trace.restored_home = true;
+                }
                 // A finished editor can leave a retained project display
                 // without a launch activity. Restore the ordinary Meitu
                 // entry point once, without restarting its process, then
@@ -4627,6 +4648,29 @@ fn exact_benchmark_media_row(
     Ok(storage_hygiene::extract_media_id_for_path(output, path))
 }
 
+fn meitu_primary_pid(output: &str) -> Option<u32> {
+    output.lines().find_map(|line| {
+        let mut fields = line.split_whitespace();
+        let user = fields.next()?;
+        let pid = fields.next()?;
+        (user.starts_with("u0_a") && fields.next()? == "com.mt.mtxx.mtxx")
+            .then(|| pid.parse().ok())
+            .flatten()
+    })
+}
+
+fn sample_meitu_primary_pid(adb: &Path) -> String {
+    let result = run_command(
+        adb_cmd(adb).args(["shell", "ps", "-A", "-o", "USER,PID,NAME"]),
+        Duration::from_secs(1),
+    );
+    if result.success {
+        meitu_primary_pid(&result.stdout).map_or_else(|| "absent".into(), |pid| pid.to_string())
+    } else {
+        "unavailable".into()
+    }
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // Keep the existing IPC argument shape.
 pub async fn open_photo_in_meitu(
@@ -4640,6 +4684,7 @@ pub async fn open_photo_in_meitu(
     benchmark_warm_observation: Option<bool>,
     benchmark_input: Option<meitu_benchmark_inputs::BenchmarkInputRequest>,
     benchmark_cold_observation: Option<bool>,
+    benchmark_job_id: Option<usize>,
 ) -> Result<MeituProcessResult, String> {
     let project_scenario = project_scenario.unwrap_or(false);
     let small = calibration.unwrap_or(false) || project_scenario;
@@ -4706,6 +4751,9 @@ pub async fn open_photo_in_meitu(
         });
         let mut logs = Vec::new();
         let adb = adb_path()?;
+        let benchmark_job = (project_scenario && worker::index() == 0 && worker::user() == 0)
+            .then(|| benchmark_job_id.or_else(|| selected_benchmark.as_ref().map(|(req, _, _)| req.job + 1)))
+            .flatten();
         diag(&format!(
             "▶ open_photo_in_meitu: path={path:?} calibration={small} adb={adb:?}"
         ));
@@ -4723,6 +4771,14 @@ pub async fn open_photo_in_meitu(
             ensure_adb_connected(&adb)?;
         }
         eprintln!("[audit] photo.adb_ms={}", phase.elapsed().as_millis());
+        if let Some(job) = benchmark_job {
+            let transport_ms = phase.elapsed().as_millis();
+            let started = Instant::now();
+            let pid = sample_meitu_primary_pid(&adb);
+            let pid_query_ms = started.elapsed().as_millis();
+            let phase = project_batch().lock().map_err(|e| e.to_string())?.phase;
+            eprintln!("[benchmark.open] job_id={job} begin batch_phase={phase:?} pid_before={pid} transport_ms={transport_ms} pid_query_ms={pid_query_ms}");
+        }
         diag("этап: ADB подключён");
         if small && !project_scenario {
             emit_open_stage("Очистка временных данных сессии...", 14, 13);
@@ -4802,7 +4858,8 @@ pub async fn open_photo_in_meitu(
             return Err(format!("ADB push: {}", describe_result(&result)));
         }        logs.push(format!("Файл отправлен: {remote_path}"));
         diag(&format!("этап: файл отправлен {remote_path}"));
-        eprintln!("[audit] photo.push_ms={} bytes={}", phase.elapsed().as_millis(), std::fs::metadata(src_path).map(|m| m.len()).unwrap_or(0));
+        let push_ms = phase.elapsed().as_millis();
+        eprintln!("[audit] photo.push_ms={push_ms} bytes={}", std::fs::metadata(src_path).map(|m| m.len()).unwrap_or(0));
         let phase = Instant::now();
 
         let user = worker::user();
@@ -4883,18 +4940,30 @@ pub async fn open_photo_in_meitu(
         let content_uri = format!("content://media/external/images/media/{id}");
         diag(&format!("{} MediaStore uri={content_uri}", worker_context()));
         diag(&format!("этап: MediaStore id={id}, uri={content_uri}"));
-        eprintln!("[audit] photo.media_index_ms={}", phase.elapsed().as_millis());
+        let index_ms = phase.elapsed().as_millis();
+        eprintln!("[audit] photo.media_index_ms={index_ms}");
         let phase = Instant::now();
 
         emit_open_stage("Открытие редактора Meitu...", 40, 8);
         let mut scoped_album = None;
         let album_experiment = selected_benchmark.is_some() && benchmark_album_experiment();
         let mut empty_initial_window = false;
+        let mut transition_trace = OpenTransitionTrace::default();
+        let transition_started = Instant::now();
         let (previous_editor, proven_warm_home) = if project_scenario {
             // Complete proves a visible launch screen on this worker/display.
             // A batch already in Home has no such proof and still queries WMS.
             let transition_owner = album_experiment.then(hierarchy_target).flatten();
-            let transition = transition_previous_editor_to_launch_screen(&adb)?;
+            let transition = transition_previous_editor_to_launch_screen(
+                &adb,
+                benchmark_job.map(|_| &mut transition_trace),
+            );
+            if let Some(job) = benchmark_job {
+                let elapsed = transition_started.elapsed().as_millis();
+                let error = transition.as_ref().err();
+                eprintln!("[benchmark.open] job_id={job} transition_ms={elapsed} state={transition_trace:?} error={error:?}");
+            }
+            let transition = transition?;
             if transition.as_ref().and_then(meitu_launch_screen) == Some("AlbumActivity")
                 && let Some(owner) = transition_owner
             {
@@ -4945,10 +5014,14 @@ pub async fn open_photo_in_meitu(
         });
         let cold_pilot = warm_target.is_none() && cold_target.is_some();
         let observation_target = warm_target.or(cold_target);
+        let mut fallback = None;
         let mut warm_observation = match observation_target.as_ref() {
             Some(target) => match ProjectObservation::start(target) {
                 Ok(guard) => Some(guard),
-                Err(error) if error == "unsupported command" => None,
+                Err(error) if error == "unsupported command" => {
+                    fallback = Some("observation_unsupported");
+                    None
+                }
                 Err(error) => {
                     // Start may have reached Android before the reply was lost.
                     // Continue only after a new positively acknowledged stop.
@@ -4958,12 +5031,20 @@ pub async fn open_photo_in_meitu(
                     ) {
                         return Err(error);
                     }
+                    fallback = Some("observation_start_failed");
                     None
                 }
             },
             None => None,
         };
         let observe_until = Instant::now() + Duration::from_secs(12);
+        let observation_path = if warm_observation.is_none() {
+            "capture"
+        } else if cold_pilot {
+            "cold_observation"
+        } else {
+            "warm_observation"
+        };
         if let Some(observation) = warm_observation.as_ref() {
             if cold_pilot {
                 eprintln!("[readiness.observation] cold-benchmark initial display");
@@ -5017,6 +5098,10 @@ pub async fn open_photo_in_meitu(
                 ));
             }
         }
+        if let Some(job) = benchmark_job {
+            let setup_ms = phase.elapsed().as_millis();
+            eprintln!("[benchmark.open] job_id={job} edit_flags={edit_flags} readiness_path={observation_path} push_ms={push_ms} media_index_ms={index_ms} setup_ms={setup_ms} fallback={fallback:?}");
+        }
         diag(&format!(
             "{} Activity start uri={content_uri}", worker_context()
         ));
@@ -5064,6 +5149,7 @@ pub async fn open_photo_in_meitu(
         ));
 
 
+        let intent_ms = intent_started.elapsed().as_millis();
         eprintln!("[audit] photo.editor_start_ms={}", phase.elapsed().as_millis());
         let phase = Instant::now();
         if small {
@@ -5122,6 +5208,11 @@ pub async fn open_photo_in_meitu(
                             && state.blocking_dialog.is_none()
                     })
                 })) && let Some(mut observation) = warm_observation.take() {
+                    fallback = Some(if Instant::now() >= observe_until {
+                        "observation_budget"
+                    } else {
+                        "window_or_dialog_changed"
+                    });
                     observation.stop()?;
                     eprintln!("[readiness.observation] fallback_window_or_budget");
                 }
@@ -5262,6 +5353,7 @@ pub async fn open_photo_in_meitu(
                                                 }
                                             }
                                             Err(error) => {
+                                                fallback = Some("observation_snapshot_failed");
                                                 eprintln!("[readiness.observation] snapshot_uncertain={error}");
                                             }
                                             _ => {}
@@ -5273,6 +5365,7 @@ pub async fn open_photo_in_meitu(
                                     }
                                     observation.stop()?;
                                     warm_observation = None;
+                                    fallback.get_or_insert("editor_or_frame_evidence_rejected");
                                     eprintln!("[readiness.observation] fallback");
                                 }
                                 let result = if project_scenario {
@@ -5621,6 +5714,14 @@ pub async fn open_photo_in_meitu(
                 }
             }
             eprintln!("[audit] photo.previous_cleanup_ms={} photo.open_total_ms={}", phase.elapsed().as_millis(), open_started.elapsed().as_millis());
+            if let Some(job) = benchmark_job {
+                let total_before_final_pid_ms = open_started.elapsed().as_millis();
+                let started = Instant::now();
+                let pid = sample_meitu_primary_pid(&adb);
+                let pid_query_ms = started.elapsed().as_millis();
+                let resize_count = resized_tasks.len();
+                eprintln!("[benchmark.open] job_id={job} ready pid_after={pid} intent_ms={intent_ms} readiness_ms={readiness_ms} resize_count={resize_count} fallback={fallback:?} total_before_final_pid_ms={total_before_final_pid_ms} pid_query_ms={pid_query_ms}");
+            }
             return Ok(MeituProcessResult { processed_path: None, logs, readiness_ms: Some(readiness_ms) });
         }
 
@@ -6569,6 +6670,21 @@ mod meitu_window_tests {
                 exact_benchmark_media_row(&result(&malformed, "", Some(0), false), path).is_err()
             );
         }
+    }
+
+    #[test]
+    fn benchmark_pid_uses_only_the_primary_user_and_main_meitu_process() {
+        let output = concat!(
+            "USER PID NAME\n",
+            "u10_a84 123 com.mt.mtxx.mtxx\n",
+            "u0_a84 456 com.mt.mtxx.mtxx:service\n",
+            "u0_a84 789 com.mt.mtxx.mtxx\n",
+        );
+        assert_eq!(meitu_primary_pid(output), Some(789));
+        assert_eq!(
+            meitu_primary_pid("u10_a84 123 com.mt.mtxx.mtxx\nu0_a84 456 com.mt.mtxx.mtxx:service"),
+            None
+        );
     }
 
     #[test]
