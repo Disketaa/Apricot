@@ -363,6 +363,14 @@ export async function runBenchmark(
               {
                 benchmarkWarmObservation:
                   applyTemplate && workerLimit === 1 && worker === 0 && warm,
+                benchmarkColdObservation:
+                  applyTemplate &&
+                  workerLimit === 1 &&
+                  worker === 0 &&
+                  job === 0 &&
+                  !warm &&
+                  monitoring &&
+                  referencePaths.length === 1,
               }
             );
         // The open (possibly retried after recovery) completed successfully.

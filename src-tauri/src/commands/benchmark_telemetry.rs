@@ -578,6 +578,14 @@ struct SampleBaseline {
 static SAMPLER: Mutex<Option<(std::sync::Arc<Sampler>, std::thread::JoinHandle<()>)>> =
     Mutex::new(None);
 
+pub(super) fn monitored_single_worker_active() -> bool {
+    SAMPLER.try_lock().is_ok_and(|guard| {
+        guard
+            .as_ref()
+            .is_some_and(|(sampler, _)| sampler.workers == 1 && sampler.monitoring)
+    })
+}
+
 #[tauri::command]
 pub fn benchmark_telemetry_start(workers: u32, monitoring: bool) -> Result<(), String> {
     let mut slot = SAMPLER.lock().map_err(|error| error.to_string())?;

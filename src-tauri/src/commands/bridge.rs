@@ -763,6 +763,8 @@ struct ProjectBatch {
     benchmark_photo: Option<meitu_benchmark_inputs::BenchmarkPhotoBinding>,
     // One-use evidence for an experimentally retained Album task, never durable.
     benchmark_confirmed: Option<meitu_benchmark_inputs::BenchmarkPhotoKey>,
+    // One-use lease for the first cold bundled Benchmark open on a freshly created display.
+    benchmark_initial_display: Option<(u32, u32, String)>,
     inputs: Vec<String>,
     /// Staged inputs of previous photos of this batch whose Android deletion
     /// is deferred to the coordinated batch teardown. They remain tracked so
@@ -822,9 +824,22 @@ impl ProjectBatch {
         }
     }
 
+    fn take_benchmark_initial_display(&mut self) -> Option<(u32, u32, String)> {
+        let marker = self.benchmark_initial_display.take();
+        if self.phase == ProjectEditorPhase::Home
+            && self.confirmed_exports == 0
+            && !self.recovery_used
+        {
+            marker
+        } else {
+            None
+        }
+    }
+
     fn begin_open(&mut self) -> Result<(), String> {
         self.ensure_open_allowed()?;
         self.benchmark_confirmed = None;
+        self.benchmark_initial_display = None;
         self.phase = ProjectEditorPhase::NewEditorOpening;
         Ok(())
     }
@@ -844,6 +859,7 @@ impl ProjectBatch {
         self.phase = ProjectEditorPhase::PreviousEditor;
         self.benchmark_photo = None;
         self.benchmark_confirmed = None;
+        self.benchmark_initial_display = None;
         self.confirmed_exports += 1;
         self.recovery_used = false;
     }
@@ -860,6 +876,7 @@ impl ProjectBatch {
             return Err("Meitu: cold recovery is not safe for this worker".into());
         }
         self.benchmark_confirmed = None;
+        self.benchmark_initial_display = None;
         self.recovery_used = true;
         Ok(())
     }
@@ -873,6 +890,7 @@ impl ProjectBatch {
             return Err("Meitu: cold recovery is not safe for this worker".into());
         }
         self.benchmark_confirmed = None;
+        self.benchmark_initial_display = None;
         self.recovery_used = true;
         Ok(())
     }
@@ -882,6 +900,7 @@ const fn empty_batch() -> std::sync::Mutex<ProjectBatch> {
     std::sync::Mutex::new(ProjectBatch {
         benchmark_photo: None,
         benchmark_confirmed: None,
+        benchmark_initial_display: None,
         inputs: Vec::new(),
         deferred_inputs: Vec::new(),
         export: None,
@@ -1061,6 +1080,7 @@ fn prepare_project_session(adb: &Path) -> Result<String, String> {
         batch.confirmed_exports = 0;
         batch.benchmark_photo = None;
         batch.benchmark_confirmed = None;
+        batch.benchmark_initial_display = None;
         batch.recovery_used = false;
     }
     eprintln!("[audit] batch.clear_ms={}", phase.elapsed().as_millis());
@@ -1176,6 +1196,10 @@ pub async fn prepare_meitu_project_batch(
         ensure_adb_connected(&adb).map_err(|error| project_preparation_error("ADB", error))?;
         *PROJECT_RUNTIME_ERROR.lock().map_err(|e| e.to_string())? = None;
         let partial = allow_partial.unwrap_or(false);
+        let prepare_cold_probe = workers.as_slice() == [0]
+            && !partial
+            && cold_observation_opted_in()
+            && super::benchmark_telemetry::monitored_single_worker_active();
         prepare_worker_phase(&mut workers, &mut messages, partial, |id| {
             project_worker_phase(id, "profile", || {
                 worker::ensure_profile(&adb)?;
@@ -1208,6 +1232,14 @@ pub async fn prepare_meitu_project_batch(
             project_worker_phase(id, "display", || {
                 let (display, created) = prepare_project_display(&adb)?;
                 check_project_runtime()?;
+                if prepare_cold_probe
+                    && created
+                    && let Some(owner) = hierarchy_target()
+                        .filter(|target| target.0 != 0 && target.0 == display && target.1 == 0)
+                    && let Ok(mut batch) = project_batch().lock()
+                {
+                    batch.benchmark_initial_display = Some(owner);
+                }
                 Ok(format!(
                     "worker_id={} user_id={} display_id={display} created={created}",
                     worker::index(),
@@ -2315,9 +2347,19 @@ fn calibration_window_from_dump(
 
 fn inspect_calibration_window(
     adb: &Path,
-    timeout: std::time::Duration,
+    timeout: Duration,
     project_scenario: bool,
 ) -> Result<CalibrationWindowState, String> {
+    inspect_calibration_window_with_initial_proof(adb, timeout, project_scenario, None)
+        .map(|(state, _)| state)
+}
+
+fn inspect_calibration_window_with_initial_proof(
+    adb: &Path,
+    timeout: Duration,
+    project_scenario: bool,
+    initial_display: Option<u32>,
+) -> Result<(CalibrationWindowState, bool), String> {
     let mut cmd = adb_cmd(adb);
     cmd.args(["shell", "dumpsys", "window", "windows"]);
     let result = run_command(&mut cmd, timeout);
@@ -2328,11 +2370,12 @@ fn inspect_calibration_window(
             describe_result(&result)
         ));
     }
-    Ok(calibration_window_from_dump(
-        &result.stdout,
-        display_id()?,
-        worker::user(),
-        project_scenario,
+    let id = display_id()?;
+    let empty =
+        initial_display == Some(id) && native_window_table_proves_empty_display(&result.stdout, id);
+    Ok((
+        calibration_window_from_dump(&result.stdout, id, worker::user(), project_scenario),
+        empty,
     ))
 }
 
@@ -3166,6 +3209,117 @@ fn editor_sample_allowed(
         return false;
     }
     hierarchy_was_ready || hierarchy_error.is_some()
+}
+
+// This is an opt-in gate, not a second WMS request or a weaker EditorMissing test.
+fn native_window_table_proves_empty_display(dump: &str, display: u32) -> bool {
+    if display == 0 {
+        return false;
+    }
+    let mut windows = dump.split("Window #");
+    let Some(header) = windows.next() else {
+        return false;
+    };
+    if header.trim() != "WINDOW MANAGER WINDOWS (dumpsys window windows)" {
+        return false;
+    }
+    let mut saw_window = false;
+    let mut global_footer = false;
+    let mut booted_footer = false;
+    for (expected, window) in windows.enumerate() {
+        // Exactly the observed WSA top-level row grammar. An unknown row
+        // might be on the owned display; never turn that into proof of absence.
+        if global_footer {
+            return false;
+        }
+        let mut lines = window.lines();
+        let Some((index, _)) = lines.next().and_then(|line| line.split_once(" Window{")) else {
+            return false;
+        };
+        if index.parse::<usize>().ok() != Some(expected) || window_user_id(window).is_none() {
+            return false;
+        }
+        let Some(display_line) = lines.next().map(str::trim) else {
+            return false;
+        };
+        let mut assignments = display_line
+            .split_whitespace()
+            .filter_map(|field| field.strip_prefix("mDisplayId="));
+        let row_id = assignments
+            .next()
+            .and_then(|value| value.parse::<u32>().ok());
+        if !display_line.starts_with("mDisplayId=")
+            || row_id.is_none()
+            || row_id == Some(display)
+            || assignments.next().is_some()
+        {
+            return false;
+        }
+        for line in lines.map(str::trim) {
+            if line.starts_with("mGlobalConfiguration=") {
+                if global_footer {
+                    return false;
+                }
+                global_footer = true;
+            }
+            if !global_footer
+                && line
+                    .split_whitespace()
+                    .any(|field| field.starts_with("mDisplayId="))
+            {
+                return false;
+            }
+            if line.starts_with("mSystemBooted=") {
+                if !global_footer
+                    || booted_footer
+                    || line != "mSystemBooted=true mDisplayEnabled=true"
+                {
+                    return false;
+                }
+                booted_footer = true;
+            }
+        }
+        saw_window = true;
+    }
+    saw_window && booted_footer
+}
+
+fn cold_observation_flag(value: Option<&OsStr>) -> bool {
+    value == Some(OsStr::new("1"))
+}
+
+fn cold_observation_opted_in() -> bool {
+    cold_observation_flag(std::env::var_os("APRICOT_BENCH_COLD_OBSERVATION").as_deref())
+}
+
+fn cold_generation_matches(
+    prepared: &(u32, u32, String),
+    current: Option<&(u32, u32, String)>,
+    empty_initial_window: bool,
+    proven_warm_home: bool,
+) -> bool {
+    empty_initial_window && !proven_warm_home && current == Some(prepared)
+}
+
+fn is_bundled_cold_probe_reference(app: &tauri::AppHandle, path: &Path) -> bool {
+    use std::io::Read as _;
+    use tauri::Manager as _;
+    const REFERENCE: &[u8] = include_bytes!("../../resources/macro-reference.jpg");
+    if !app
+        .path()
+        .app_cache_dir()
+        .is_ok_and(|cache| cache.join("macro-reference.jpg").as_path() == path)
+    {
+        return false;
+    }
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut actual = Vec::new();
+    file.take((REFERENCE.len() + 1) as u64)
+        .read_to_end(&mut actual)
+        .is_ok()
+        && actual.as_slice() == REFERENCE
 }
 
 fn keep_warm_observation_during_loading(status: Option<&MacroEditorUi>, verified: bool) -> bool {
@@ -4340,6 +4494,7 @@ pub async fn open_photo_in_meitu(
     project_worker: Option<usize>,
     benchmark_warm_observation: Option<bool>,
     benchmark_input: Option<meitu_benchmark_inputs::BenchmarkInputRequest>,
+    benchmark_cold_observation: Option<bool>,
 ) -> Result<MeituProcessResult, String> {
     let project_scenario = project_scenario.unwrap_or(false);
     let small = calibration.unwrap_or(false) || project_scenario;
@@ -4362,9 +4517,14 @@ pub async fn open_photo_in_meitu(
         // exclusive write side.
         let _system = lock_system_operation(!project_scenario)?;
         worker::require_profile()?;
-        if project_scenario {
-            project_batch().lock().map_err(|e| e.to_string())?.ensure_open_allowed()?;
-        }
+        let prepared_initial_display = if project_scenario {
+            let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
+            batch.ensure_open_allowed()?;
+            // Consume even on failure or an ineligible first request.
+            batch.take_benchmark_initial_display()
+        } else {
+            None
+        };
         if small && !project_scenario {
             meitu_live_capture::reset_preview(capture_session_id.as_deref().ok_or(
                 "Для сценария требуется активная сессия захвата Meitu",
@@ -4387,6 +4547,18 @@ pub async fn open_photo_in_meitu(
             |(_, stage, _)| stage.path.to_string_lossy().into_owned(),
         );
         let open_started = Instant::now();
+        let cold_owner = prepared_initial_display.filter(|owner| {
+            benchmark_cold_observation == Some(true)
+                && benchmark_warm_observation != Some(true)
+                && selected_benchmark.is_none()
+                && worker::index() == 0
+                && worker::user() == 0
+                && owner.0 != 0
+                && owner.1 == 0
+                && cold_observation_opted_in()
+                && super::benchmark_telemetry::monitored_single_worker_active()
+                && is_bundled_cold_probe_reference(&app, Path::new(&path))
+        });
         let mut logs = Vec::new();
         let adb = adb_path()?;
         diag(&format!(
@@ -4572,6 +4744,7 @@ pub async fn open_photo_in_meitu(
         emit_open_stage("Открытие редактора Meitu...", 40, 8);
         let mut scoped_album = None;
         let album_experiment = selected_benchmark.is_some() && benchmark_album_experiment();
+        let mut empty_initial_window = false;
         let (previous_editor, proven_warm_home) = if project_scenario {
             // Complete proves a visible launch screen on this worker/display.
             // A batch already in Home has no such proof and still queries WMS.
@@ -4586,7 +4759,17 @@ pub async fn open_photo_in_meitu(
             let snapshot_started = Instant::now();
             let snapshot_timeout = Duration::from_secs(COMMAND_TIMEOUT_SECS);
             let state = post_transition_window(transition, || {
-                inspect_calibration_window(&adb, snapshot_timeout, project_scenario)
+                let (state, empty) = inspect_calibration_window_with_initial_proof(
+                    &adb,
+                    snapshot_timeout,
+                    project_scenario,
+                    cold_owner.as_ref().map(|target| target.0),
+                )?;
+                empty_initial_window = empty
+                    && state.state == EditorState::EditorMissing
+                    && state.editor_window.is_none()
+                    && state.blocking_dialog.is_none();
+                Ok(state)
             })?;
             diag(&format!(
                 "{} stage=post_transition_snapshot elapsed_ms={} reused={reused} command_timeout_ms={} command_elapsed_ms={} editor_window={:?} blocking_dialog={:?}",
@@ -4599,13 +4782,24 @@ pub async fn open_photo_in_meitu(
             ));
             (state.editor_window, reused)
         } else { (None, false) };
-        let observation_target = warm_readiness_enabled(
+        let warm_target = warm_readiness_enabled(
             benchmark_warm_observation == Some(true),
             proven_warm_home,
             worker::index(),
             worker::user(),
             std::env::var_os("APRICOT_BENCH_WARM_OBSERVATION").as_deref(),
         ).then(hierarchy_target).flatten();
+        let cold_target = cold_owner.filter(|owner| {
+            empty_initial_window
+                && cold_generation_matches(
+                    owner,
+                    hierarchy_target().as_ref(),
+                    empty_initial_window,
+                    proven_warm_home,
+                )
+        });
+        let cold_pilot = warm_target.is_none() && cold_target.is_some();
+        let observation_target = warm_target.or(cold_target);
         let mut warm_observation = match observation_target.as_ref() {
             Some(target) => match ProjectObservation::start(target) {
                 Ok(guard) => Some(guard),
@@ -4626,6 +4820,9 @@ pub async fn open_photo_in_meitu(
         };
         let observe_until = Instant::now() + Duration::from_secs(12);
         if let Some(observation) = warm_observation.as_ref() {
+            if cold_pilot {
+                eprintln!("[readiness.observation] cold-benchmark initial display");
+            }
             eprintln!("[readiness.observation] started acquired={}", observation.cursor);
         }
         let mut warm_evidence = WarmReadyEvidence::default();
@@ -7517,6 +7714,98 @@ mod meitu_window_tests {
         let blocked_album =
             calibration_window_from_dump(&format!("{dialog}\n{album}"), 4, 10, true);
         assert_eq!(meitu_launch_screen(&blocked_album), None);
+    }
+
+    #[test]
+    fn cold_observation_opt_in_is_exact_and_default_off() {
+        assert!(cold_observation_flag(Some(OsStr::new("1"))));
+        for value in [
+            None,
+            Some(OsStr::new("")),
+            Some(OsStr::new("0")),
+            Some(OsStr::new("true")),
+        ] {
+            assert!(!cold_observation_flag(value));
+        }
+    }
+
+    #[test]
+    fn cold_observation_initial_generation_is_one_use_and_not_a_recovery() {
+        let owner = (6, 0, "generation-A".to_owned());
+        let mut batch = ProjectBatch {
+            benchmark_initial_display: Some(owner.clone()),
+            ..Default::default()
+        };
+        assert_eq!(batch.take_benchmark_initial_display(), Some(owner.clone()));
+        assert!(batch.take_benchmark_initial_display().is_none());
+
+        batch.benchmark_initial_display = Some(owner.clone());
+        batch.recovery_used = true;
+        assert!(batch.take_benchmark_initial_display().is_none());
+        assert!(batch.benchmark_initial_display.is_none());
+
+        batch.benchmark_initial_display = Some(owner);
+        batch.recovery_used = false;
+        batch.confirmed_exports = 1;
+        assert!(batch.take_benchmark_initial_display().is_none());
+    }
+
+    #[test]
+    fn cold_observation_rejects_replaced_display_and_unproven_preopen_window() {
+        let owner = (6, 0, "generation-A".to_owned());
+        let replaced = (6, 0, "generation-B".to_owned());
+        let foreign = (6, 10, "generation-A".to_owned());
+        assert!(cold_generation_matches(&owner, Some(&owner), true, false));
+        assert!(!cold_generation_matches(
+            &owner,
+            Some(&replaced),
+            true,
+            false
+        ));
+        assert!(!cold_generation_matches(
+            &owner,
+            Some(&foreign),
+            true,
+            false
+        ));
+        assert!(!cold_generation_matches(&owner, None, true, false));
+        assert!(!cold_generation_matches(&owner, Some(&owner), false, false));
+        assert!(!cold_generation_matches(&owner, Some(&owner), true, true));
+    }
+
+    #[test]
+    fn cold_observation_requires_complete_window_scope_and_no_window_on_owned_display() {
+        let header = "WINDOW MANAGER WINDOWS (dumpsys window windows)";
+        let home = "Window #0 Window{11 u0 com.android.launcher/.Launcher}:\n  mDisplayId=0 rootTaskId=3 mSession=Session{11 x}\n";
+        let other = "Window #1 Window{12 u10 Panel}:\n  mDisplayId=9 mSession=Session{12 x}\n";
+        let footer = "  mGlobalConfiguration={fixture}\n  mSystemBooted=true mDisplayEnabled=true";
+        let dump = format!("{header}\n{home}{other}{footer}\n");
+        assert!(native_window_table_proves_empty_display(&dump, 6));
+        assert!(native_window_table_proves_empty_display(
+            &dump.replace('\n', "\r\n"),
+            6
+        ));
+        assert!(!native_window_table_proves_empty_display(&dump, 0));
+        assert!(!native_window_table_proves_empty_display(&dump, 9));
+        for invalid in [
+            format!("{header}\n{footer}"),
+            format!("{header} truncated\n{home}{other}{footer}"),
+            format!("{header}\n{home}{other}"),
+            format!("{header}\n{home}{other}  mSystemBooted=false mDisplayEnabled=true"),
+            dump.replace("mDisplayId=9", "mDisplayId=6"),
+            dump.replace("mDisplayId=9", "displayId=9"),
+            dump.replace("mDisplayId=9", "mDisplayId=?"),
+            dump.replace("mDisplayId=9", "mDisplayId=9\n  mDisplayId=1"),
+            dump.replace("mDisplayId=9", "mDisplayId=9 mDisplayId=6"),
+            dump.replace("mGlobalConfiguration={fixture}\n", ""),
+            dump.replace("12 u10", "12 user-unknown"),
+            dump.replace("Window #1", "Window #0"),
+        ] {
+            assert!(
+                !native_window_table_proves_empty_display(&invalid, 6),
+                "{invalid}"
+            );
+        }
     }
 
     #[test]

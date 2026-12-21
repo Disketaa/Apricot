@@ -12,10 +12,20 @@ export async function openProjectPhotoWithRecovery(
   warm: boolean,
   signal: AbortSignal,
   recovered: (reason: string, detail: string) => void,
-  options: { recover?: boolean; benchmarkWarmObservation?: boolean } = {}
+  options: {
+    recover?: boolean;
+    benchmarkWarmObservation?: boolean;
+    benchmarkColdObservation?: boolean;
+  } = {}
 ) {
   return openWithRecovery(
-    () => openProjectPhotoInMeitu(path, worker, options.benchmarkWarmObservation),
+    () =>
+      openProjectPhotoInMeitu(
+        path,
+        worker,
+        options.benchmarkWarmObservation,
+        options.benchmarkColdObservation
+      ),
     () => recoverMeituProjectOpen(worker),
     (reason) =>
       options.recover !== false &&

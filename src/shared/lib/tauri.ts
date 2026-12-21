@@ -134,13 +134,15 @@ export const cleanupMeituProjectStorage = (projectWorkers: number[]) =>
 export const openProjectPhotoInMeitu = (
   path: string,
   projectWorker: number,
-  benchmarkWarmObservation?: boolean
+  benchmarkWarmObservation?: boolean,
+  benchmarkColdObservation?: boolean
 ) =>
   loggedInvoke<MeituProcessResult>("open_photo_in_meitu", {
     path,
     projectScenario: true,
     projectWorker,
     benchmarkWarmObservation,
+    ...(benchmarkColdObservation ? { benchmarkColdObservation } : {}),
   });
 
 export async function applyMeituAuto(params: MeituAutoParams): Promise<MeituProcessResult> {
