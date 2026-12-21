@@ -314,6 +314,7 @@ export const replayMeituMacro = (
     projectProgress?: ProjectReplayProgress;
     projectWorker?: number;
     runId?: string;
+    templateResultStep?: number;
     onStep?: (progress: ReplayStepProgress) => void;
   } = {}
 ) => {
@@ -326,6 +327,7 @@ export const replayMeituMacro = (
     projectProgress: options.projectProgress,
     projectWorker: options.projectWorker,
     runId: options.runId,
+    templateResultStep: options.templateResultStep,
     stepProgress,
   });
 };

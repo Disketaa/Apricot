@@ -5,6 +5,7 @@ import {
 import { MAX_TEMPLATE_WORKERS, resolveBenchmarkInputs } from "@features/benchmark/benchmarkInputs";
 import {
   type BenchmarkRunResult,
+  type BenchmarkTarget,
   type BenchmarkWorkerState,
   runBenchmark,
 } from "@features/benchmark/runBenchmark";
@@ -43,10 +44,11 @@ import { useEditorStore } from "@/store/useEditorStore";
 const WORKERS_STORAGE_KEY = "apricot.benchmarkWorkers";
 const MODE_ENTRY =
   "motion-safe:animate-[screen-enter_180ms_ease-out_both] motion-safe:translate-y-0 motion-safe:transition-[translate] motion-safe:duration-180 motion-safe:ease-out motion-safe:starting:translate-y-1";
-type BenchmarkMode = "scenarios" | "templates";
+type BenchmarkMode = "scenarios" | "templates" | "templateMacro";
 const BENCHMARK_MODES: { value: BenchmarkMode; label: string }[] = [
   { value: "scenarios", label: "Сценарии" },
   { value: "templates", label: "Шаблоны" },
+  { value: "templateMacro", label: "Шаблон через сценарий (параллельно)" },
 ];
 // Actual Android frame aspect ratio of the Meitu worker display.
 const FRAME_ASPECT = "aspect-[374/806]";
@@ -105,17 +107,24 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
   const [distinctInputs, setDistinctInputs] = useState<MeituBenchmarkInputs | null>(null);
   const [pickingDistinct, setPickingDistinct] = useState(false);
   const templateMode = mode === "templates";
+  const templateMacroMode = mode === "templateMacro";
   const selectedTemplate = templates.find((item) => item.id === templateId);
   const [runMode, setRunMode] = useState<BenchmarkMode>("scenarios");
   const showingRun = runMode === mode;
   const [scenarios] = useState(loadMacros);
   const [scenarioId, setScenarioId] = useState<string | null>(null);
+  const selectedScenario = scenarios.find((item) => item.id === scenarioId);
   const [referencePath, setReferencePath] = useState<string | null>(null);
   const [extraSourcePaths, setExtraSourcePaths] = useState<string[]>([]);
   const [referenceError, setReferenceError] = useState("");
   const [scenarioWorkers, setScenarioWorkers] = useState(loadWorkerCount);
   const [templateWorkers, setTemplateWorkers] = useState(1);
-  const workerCount = templateMode ? templateWorkers : scenarioWorkers;
+  const [templateMacroWorkers, setTemplateMacroWorkers] = useState(1);
+  const workerCount = templateMode
+    ? templateWorkers
+    : templateMacroMode
+      ? templateMacroWorkers
+      : scenarioWorkers;
   const [photoCount, setPhotoCount] = useState(1);
   const [running, setRunning] = useState(false);
   const [activeWorkers, setActiveWorkers] = useState(0);
@@ -135,16 +144,25 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
   const start = (applyTemplate = false, distinct?: MeituBenchmarkInputs) => {
     if (processing || (!distinct && !referencePath) || abortRef.current) return;
     if (distinct && (!templateMode || !applyTemplate)) return;
-    const scenario = scenarios.find((item) => item.id === scenarioId);
-    const target = templateMode
-      ? selectedTemplate && {
-          kind: "templateProbe" as const,
-          meituName: selectedTemplate.meituName,
-          apply: applyTemplate,
-          distinct,
-        }
-      : scenario && { kind: "scenario" as const, scenario };
-    if (!target) return;
+    let target: BenchmarkTarget;
+    if (templateMode && selectedTemplate) {
+      target = {
+        kind: "templateProbe",
+        meituName: selectedTemplate.meituName,
+        apply: applyTemplate,
+        distinct,
+      };
+    } else if (templateMacroMode && selectedTemplate && selectedScenario) {
+      target = {
+        kind: "templateMacro",
+        meituName: selectedTemplate.meituName,
+        scenario: selectedScenario,
+      };
+    } else if (mode === "scenarios" && selectedScenario) {
+      target = { kind: "scenario", scenario: selectedScenario };
+    } else {
+      return;
+    }
     const inputPaths = distinct
       ? distinct.inputs.map((input, job) => `${job + 1}. ${input.name}`)
       : templateMode
@@ -279,7 +297,11 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
   }, [scenarios, scenarioId]);
 
   const canStart =
-    Boolean((templateMode ? selectedTemplate : scenarioId) && referencePath) &&
+    Boolean(
+      referencePath &&
+      (templateMode || selectedScenario) &&
+      (!(templateMode || templateMacroMode) || selectedTemplate)
+    ) &&
     !processing &&
     !running;
   const previewWorkerCount = workerCount;
@@ -307,17 +329,31 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
   const copyText = fullReport || modeSummary || referenceError || (running ? statusText : "");
   const workerAnimal = WORKER_ANIMALS[previewWorkerCount - 1] ?? WORKER_ANIMALS[0];
   const WorkerIcon = workerAnimal.icon;
-  const choices: BenchmarkChoice[] = templateMode
-    ? templates.map((template) => ({ id: template.id, name: template.meituName, icon: Layers }))
-    : scenarios.map((scenario) => {
-        const appearance = resolveMacroAppearance(scenario.appearance);
-        return {
-          id: scenario.id,
-          name: scenario.name,
-          icon: MACRO_ICONS[appearance.icon].icon,
-          accent: appearance.color,
-        };
-      });
+  const templateChoices: BenchmarkChoice[] = templates.map((template) => ({
+    id: template.id,
+    name: template.meituName,
+    icon: Layers,
+  }));
+  const scenarioChoices: BenchmarkChoice[] = scenarios.map((scenario) => {
+    const appearance = resolveMacroAppearance(scenario.appearance);
+    return {
+      id: scenario.id,
+      name: scenario.name,
+      icon: MACRO_ICONS[appearance.icon].icon,
+      accent: appearance.color,
+    };
+  });
+  const templatePicker = (
+    <BenchmarkChoicePicker
+      choices={templateChoices}
+      selectedId={templateId}
+      disabled={controlsDisabled}
+      dialogTitle="Все шаблоны"
+      emptyText="Добавьте привязку на вкладке «Шаблоны»."
+      onSelect={setTemplateId}
+      tiles
+    />
+  );
 
   return (
     <div className="@container mx-auto max-w-4xl">
@@ -326,12 +362,14 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
           <p className="text-xs font-medium tracking-wide text-white/35">APRICOT / БЕНЧМАРК</p>
           <div key={mode} className={MODE_ENTRY}>
             <h1 className="mt-4 text-3xl font-semibold tracking-tight">
-              {templateMode ? "Замер шаблона" : "Замер сценария"}
+              {templateMode || templateMacroMode ? "Замер шаблона" : "Замер сценария"}
             </h1>
             <p className="mt-2 text-sm text-white/45">
               {templateMode
                 ? "Примените шаблон к серии фото в нескольких профилях Meitu."
-                : "Выберите сценарий и запустите замер на эталонном фото с несколькими профилями Meitu."}
+                : templateMacroMode
+                  ? "На тапе выбора шаблона задайте «До результата» и выделите область внутри фото."
+                  : "Выберите сценарий и запустите замер на эталонном фото с несколькими профилями Meitu."}
             </p>
           </div>
         </div>
@@ -357,19 +395,24 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
             <h2 className="text-sm font-medium text-white/90">
               {templateMode ? "Шаблон" : "Сценарий"}
             </h2>
-            <BenchmarkChoicePicker
-              choices={choices}
-              selectedId={templateMode ? templateId : scenarioId}
-              disabled={controlsDisabled}
-              dialogTitle={templateMode ? "Все шаблоны" : "Все сценарии"}
-              emptyText={
-                templateMode
-                  ? "Добавьте привязку на вкладке «Шаблоны»."
-                  : "Сохранённых сценариев нет."
-              }
-              onSelect={templateMode ? setTemplateId : setScenarioId}
-              tiles={templateMode}
-            />
+            {templateMode ? (
+              templatePicker
+            ) : (
+              <BenchmarkChoicePicker
+                choices={scenarioChoices}
+                selectedId={scenarioId}
+                disabled={controlsDisabled}
+                dialogTitle="Все сценарии"
+                emptyText="Сохранённых сценариев нет."
+                onSelect={setScenarioId}
+              />
+            )}
+            {templateMacroMode && (
+              <>
+                <h2 className="mt-2 text-sm font-medium text-white/90">Шаблон</h2>
+                {templatePicker}
+              </>
+            )}
             {templateMode && (
               <div className="flex flex-wrap gap-2">
                 <StudioButton
@@ -485,7 +528,9 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
                   label="Воркеры"
                   value={previewWorkerCount}
                   min={1}
-                  max={templateMode ? MAX_TEMPLATE_WORKERS : MAX_MEITU_WORKERS}
+                  max={
+                    templateMode ? MAX_TEMPLATE_WORKERS : templateMacroMode ? 2 : MAX_MEITU_WORKERS
+                  }
                   step={1}
                   disabled={controlsDisabled}
                   inline={{
@@ -500,7 +545,13 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
                     text: String(previewWorkerCount),
                     title: "Воркеры: тяните вверх или вниз",
                   }}
-                  onChange={templateMode ? setTemplateWorkers : setScenarioWorkers}
+                  onChange={
+                    templateMode
+                      ? setTemplateWorkers
+                      : templateMacroMode
+                        ? setTemplateMacroWorkers
+                        : setScenarioWorkers
+                  }
                 />
               </div>
             </div>

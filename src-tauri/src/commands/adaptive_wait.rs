@@ -28,6 +28,8 @@ pub struct Wait {
     pub retry_count: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub retry_interval_ms: Option<u64>,
+    #[serde(skip)]
+    pub(super) require_changed_result: bool,
 }
 
 pub type Sample = Vec<[u8; 3]>;
@@ -131,6 +133,10 @@ impl Detector {
                 self.changed = Some(now);
                 self.since = now;
                 self.anchor = s.clone();
+            } else if wait.require_changed_result && diff(&self.base, &s) < CHANGE {
+                self.changed = None;
+                self.candidate = false;
+                return Ok(false);
             } else if diff(&self.last, &s) >= MOTION || diff(&self.anchor, &s) >= MOTION {
                 self.resets += 1;
                 self.since = now;
@@ -191,7 +197,10 @@ pub fn replay<T: Into<Observation>>(
         let current = matches!(&sample, Ok(Observation::Frame(_) | Observation::Unchanged));
         let result = sample.and_then(|s| match s {
             Observation::Frame(pixels) => state.observe(w, now, Some(pixels)),
-            Observation::Unchanged | Observation::Missing => state.observe(w, now, None),
+            Observation::Unchanged => state.observe(w, now, None),
+            Observation::Missing => state
+                .observe(w, now, None)
+                .map(|done| done && !w.require_changed_result),
         });
         if !matches!(result, Ok(false)) {
             eprintln!(
@@ -237,6 +246,36 @@ mod tests {
     }
     fn image(v: u8) -> Sample {
         vec![[v; 3]; 1000]
+    }
+
+    #[test]
+    fn template_result_times_out_after_return_to_baseline() {
+        let w = Wait {
+            require_changed_result: true,
+            ..wait()
+        };
+        let mut detector = Detector::new(image(0));
+        assert!(!detector.observe(w, 100, Some(image(100))).unwrap());
+        assert!(!detector.observe(w, 200, Some(image(100))).unwrap());
+        assert!(!detector.observe(w, 300, Some(image(0))).unwrap());
+        assert!(!detector.observe(w, 2000, None).unwrap());
+        assert_eq!(
+            detector.observe(w, 15000, None),
+            Err("область не изменилась".into())
+        );
+    }
+
+    #[test]
+    fn template_result_requires_change_and_stability() {
+        let w = Wait {
+            require_changed_result: true,
+            ..wait()
+        };
+        let mut detector = Detector::new(image(0));
+        assert!(!detector.observe(w, 100, Some(image(100))).unwrap());
+        assert!(!detector.observe(w, 200, Some(image(100))).unwrap());
+        assert!(!detector.observe(w, 1699, None).unwrap());
+        assert!(detector.observe(w, 1700, None).unwrap());
     }
     #[test]
     fn retry_configuration_round_trip() {

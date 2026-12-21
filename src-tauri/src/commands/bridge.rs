@@ -6157,6 +6157,7 @@ pub async fn replay_meitu_macro(
     step_progress: tauri::ipc::Channel<ReplayStepProgress>,
     project_worker: Option<usize>,
     run_id: Option<String>,
+    template_result_step: Option<usize>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _scope = if project_worker.is_some() {
@@ -6176,6 +6177,17 @@ pub async fn replay_meitu_macro(
             .map_err(|error| error.to_string())?;
         if steps.is_empty() || steps.len() > 200 {
             return Err("Макрос должен содержать от 1 до 200 шагов".into());
+        }
+        use super::adaptive_wait::{Mode, replay as run_step};
+        if let Some(index) = template_result_step
+            && (project_worker.is_none()
+                || index == 0
+                || !steps.get(index).is_some_and(|step| {
+                    matches!(step.step_type.as_deref(), None | Some("tap"))
+                        && step.wait.is_some_and(|wait| wait.mode == Mode::Result && wait.region.is_some())
+                }))
+        {
+            return Err("На тапе выбора шаблона требуется ожидание «До результата»".into());
         }
         let adb = adb_path()?;
         if project_worker.is_some() {
@@ -6289,8 +6301,11 @@ pub async fn replay_meitu_macro(
                     step.step_type.as_deref().unwrap_or("tap"),
                 );
             }
-            use super::adaptive_wait::{Mode,replay as run_step};
-            let adaptive = step.wait.filter(|w| matches!(w.mode, Mode::Change | Mode::Result));
+            let adaptive = step.wait.filter(|w| matches!(w.mode, Mode::Change | Mode::Result))
+                .map(|mut wait| {
+                    wait.require_changed_result = template_result_step == Some(index);
+                    wait
+                });
             let mut sequence = 0;
             let clock = Instant::now();
             if replay.cancelled() { return Ok(()) }
