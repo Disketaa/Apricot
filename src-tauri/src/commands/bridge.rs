@@ -2387,12 +2387,23 @@ fn calibration_window_from_dump(
     user_id: u32,
     project_scenario: bool,
 ) -> CalibrationWindowState {
-    let display_windows = windows_for_worker(dump, display_id, user_id);
+    calibration_window_from_scoped_dump(
+        windows_for_worker(dump, display_id, user_id),
+        project_scenario,
+        false,
+    )
+}
+
+fn calibration_window_from_scoped_dump(
+    display_windows: String,
+    project_scenario: bool,
+    ignore_pending_album: bool,
+) -> CalibrationWindowState {
     let (editor_index, editor) = select_editor_window(&display_windows)
         .map(|(index, info)| (Some(index), Some(info)))
         .unwrap_or((None, None));
     let dialog = blocking_dialogs(&display_windows, editor_index)
-        .next()
+        .find(|(section, _, _)| !(ignore_pending_album && pending_album_window(section)))
         .map(|(_, title, frame)| (title, frame));
     let state = editor_state_from_window(editor.as_ref(), dialog.is_some(), project_scenario);
     CalibrationWindowState {
@@ -2446,6 +2457,35 @@ const LEGACY_EDIT_FLAGS: &str = "0x10008000";
 const ALBUM_EDIT_FLAGS: &str = "0x10000000";
 const ALBUM_PROOF_MAX_AGE: Duration = Duration::from_millis(750);
 
+fn template_benchmark_edit_plan(
+    warm_requested: bool,
+    batch: &ProjectBatch,
+    completed_launch_task: Option<u32>,
+) -> (&'static str, &'static str) {
+    if batch.recovery_used {
+        (LEGACY_EDIT_FLAGS, "cold_recovery")
+    } else if !warm_requested
+        || batch.phase != ProjectEditorPhase::Home
+        || batch.confirmed_exports == 0
+        || batch.export_blocked()
+    {
+        (LEGACY_EDIT_FLAGS, "no_confirmed_warm_export")
+    } else if completed_launch_task.is_none() {
+        (LEGACY_EDIT_FLAGS, "no_completed_launch_task")
+    } else {
+        (ALBUM_EDIT_FLAGS, "confirmed_export_and_completed_transition")
+    }
+}
+
+fn edit_start_reported_warning_or_error(output: &str) -> bool {
+    // ActivityManager can report a reused activity or a start error with exit 0.
+    // Neither proves that a new editor has consumed the explicit input URI.
+    output.lines().any(|line| {
+        let line = line.trim_start();
+        line.starts_with("Warning:") || line.starts_with("Error:")
+    })
+}
+
 fn benchmark_album_experiment() -> bool {
     benchmark_album_flag(std::env::var_os("APRICOT_BENCH_RETAIN_ALBUM").as_deref())
 }
@@ -2490,6 +2530,10 @@ fn benchmark_edit_flags(
 
 // The explicit EDIT Intent can start from either Meitu's home or its album.
 fn meitu_launch_screen(state: &CalibrationWindowState) -> Option<&'static str> {
+    meitu_launch_window(state).map(|(activity, _)| activity)
+}
+
+fn meitu_launch_window(state: &CalibrationWindowState) -> Option<(&'static str, Option<u32>)> {
     if state.editor_window.is_some() || state.blocking_dialog.is_some() {
         return None;
     }
@@ -2506,14 +2550,10 @@ fn meitu_launch_screen(state: &CalibrationWindowState) -> Option<&'static str> {
                 return None;
             }
             if meitu_home_activity_section(section) {
-                return Some("MainActivity");
+                return Some(("MainActivity", root_task_from_section(section)));
             }
-            if title.split_whitespace().any(|part| {
-                part.trim_end_matches("}:")
-                    == "com.mt.mtxx.mtxx/com.meitu.album.album2.ui.AlbumActivity"
-            }) && section.contains("ty=BASE_APPLICATION")
-            {
-                return Some("AlbumActivity");
+            if album_window_title(title) && section.contains("ty=BASE_APPLICATION") {
+                return Some(("AlbumActivity", root_task_from_section(section)));
             }
             None
         })
@@ -2531,6 +2571,32 @@ enum HomeTransitionAction {
 }
 
 const MEITU_ALBUM_ACTIVITY: &str = "com.mt.mtxx.mtxx/com.meitu.album.album2.ui.AlbumActivity";
+
+fn album_window_title(title: &str) -> bool {
+    title
+        .split_whitespace()
+        .any(|part| part.trim_end_matches("}:") == MEITU_ALBUM_ACTIVITY)
+}
+
+fn pending_album_window(section: &str) -> bool {
+    section
+        .lines()
+        .next()
+        .is_some_and(|title| album_window_title(title) && !title.contains(" EXITING"))
+        && section.lines().any(|line| {
+            line.trim_start()
+                .strip_prefix("Surface:")
+                .is_some_and(|surface| {
+                    surface.split_whitespace().any(|field| field == "shown=false")
+                })
+        })
+        && section
+            .split_whitespace()
+            .any(|field| field == "mDrawState=DRAW_PENDING")
+        && section
+            .split_whitespace()
+            .any(|field| field == "isReadyForDisplay()=false")
+}
 
 // These fields share the first body line of each real WMS Window section.
 // Compare the whole session identity, not only the owner UID or activity name.
@@ -2655,7 +2721,7 @@ impl WarmHomePreflight {
     fn observe(
         &mut self,
         state: &CalibrationWindowState,
-        launch_visible: bool,
+        launch_present: bool,
         backs_sent: usize,
     ) -> bool {
         self.saw_editor_exiting |= backs_sent != 0 && state.editor_exiting;
@@ -2663,7 +2729,7 @@ impl WarmHomePreflight {
             && self.saw_editor_exiting
             && state.editor_window.is_none()
             && state.blocking_dialog.is_none()
-            && !launch_visible;
+            && !launch_present;
         self.vacant_samples = if vacant { self.vacant_samples + 1 } else { 0 };
         if self.vacant_samples == 2 {
             self.started_home = true;
@@ -2709,11 +2775,15 @@ struct OpenTransitionTrace {
     initial_window: Option<(EditorState, bool, bool)>,
     restored_home: bool,
     launch_screen: Option<&'static str>,
+    previous_editor_window: Option<String>,
+    previous_task_id: Option<u32>,
+    launch_task_id: Option<u32>,
 }
 
 fn transition_previous_editor_to_launch_screen(
     adb: &Path,
     mut trace: Option<&mut OpenTransitionTrace>,
+    retain_task: bool,
 ) -> Result<Option<CalibrationWindowState>, String> {
     {
         let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
@@ -2756,7 +2826,7 @@ fn transition_previous_editor_to_launch_screen(
         }
         let timeout = remaining.min(Duration::from_secs(COMMAND_TIMEOUT_SECS));
         let snapshot_started = Instant::now();
-        let state = match inspect_calibration_window(adb, timeout, true) {
+        let mut state = match inspect_calibration_window(adb, timeout, true) {
             Ok(state) => state,
             Err(error) => {
                 transition_diag(
@@ -2770,12 +2840,21 @@ fn transition_previous_editor_to_launch_screen(
                 return Err(project_command_error(error));
             }
         };
+        let album_loading = retain_task
+            && state.scoped_dump.split("Window #").any(pending_album_window);
+        if album_loading && state.blocking_dialog.is_some() {
+            state = calibration_window_from_scoped_dump(state.scoped_dump, true, true);
+        }
         if let Some(trace) = trace.as_deref_mut() {
             trace.initial_window.get_or_insert((
                 state.state,
                 state.editor_exiting,
                 state.blocking_dialog.is_some(),
             ));
+            trace.previous_task_id = trace.previous_task_id.or(state.editor_root_task);
+            if trace.previous_editor_window.is_none() {
+                trace.previous_editor_window.clone_from(&state.editor_window);
+            }
         }
         transition_diag(
             started,
@@ -2876,8 +2955,9 @@ fn transition_previous_editor_to_launch_screen(
             );
         }
 
-        let launch_screen = meitu_launch_screen(&state);
-        let action = if home_preflight.observe(&state, launch_screen.is_some(), backs_sent) {
+        let launch_window = meitu_launch_window(&state);
+        let launch_screen = launch_window.map(|(activity, _)| activity);
+        let action = if home_preflight.observe(&state, launch_window.is_some() || album_loading, backs_sent) {
             HomeTransitionAction::StartHome
         } else {
             home_transition_action(
@@ -2903,6 +2983,7 @@ fn transition_previous_editor_to_launch_screen(
             HomeTransitionAction::Complete => {
                 if let Some(trace) = trace.as_deref_mut() {
                     trace.launch_screen = launch_screen;
+                    trace.launch_task_id = launch_window.and_then(|(_, task)| task);
                 }
                 project_batch().lock().map_err(|e| e.to_string())?.phase = ProjectEditorPhase::Home;
                 diag(&format!(
@@ -4754,6 +4835,8 @@ pub async fn open_photo_in_meitu(
         let benchmark_job = (project_scenario && worker::index() == 0 && worker::user() == 0)
             .then(|| benchmark_job_id.or_else(|| selected_benchmark.as_ref().map(|(req, _, _)| req.job + 1)))
             .flatten();
+        let template_benchmark = benchmark_job.is_some() && selected_benchmark.is_none();
+        let retain_template_task = template_benchmark && benchmark_warm_observation == Some(true);
         diag(&format!(
             "▶ open_photo_in_meitu: path={path:?} calibration={small} adb={adb:?}"
         ));
@@ -4957,6 +5040,7 @@ pub async fn open_photo_in_meitu(
             let transition = transition_previous_editor_to_launch_screen(
                 &adb,
                 benchmark_job.map(|_| &mut transition_trace),
+                retain_template_task,
             );
             if let Some(job) = benchmark_job {
                 let elapsed = transition_started.elapsed().as_millis();
@@ -5065,9 +5149,17 @@ pub async fn open_photo_in_meitu(
         };
         let intent_started = std::time::Instant::now();
         let mut edit_flags = LEGACY_EDIT_FLAGS;
+        let mut edit_reason = "standard";
         if project_scenario {
             let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
             let predecessor = batch.benchmark_confirmed.take();
+            if template_benchmark {
+                (edit_flags, edit_reason) = template_benchmark_edit_plan(
+                    retain_template_task,
+                    &batch,
+                    transition_trace.launch_task_id,
+                );
+            }
             batch.begin_open()?;
             if let Some((request, _, reference)) = &selected_benchmark {
                 let display = hierarchy_target().ok_or("Meitu: no benchmark display lease")?;
@@ -5078,6 +5170,11 @@ pub async fn open_photo_in_meitu(
                     album_experiment, request, predecessor.as_ref(), worker::index(), &display,
                     scoped_album.as_ref(),
                 );
+                edit_reason = if edit_flags == ALBUM_EDIT_FLAGS {
+                    "distinct_confirmed_album"
+                } else {
+                    "distinct_legacy"
+                };
                 if album_experiment {
                     eprintln!(
                         "[benchmark.album_edit] {} job={} proof_album={} prior_confirmed={} flags={edit_flags}",
@@ -5100,7 +5197,7 @@ pub async fn open_photo_in_meitu(
         }
         if let Some(job) = benchmark_job {
             let setup_ms = phase.elapsed().as_millis();
-            eprintln!("[benchmark.open] job_id={job} edit_flags={edit_flags} readiness_path={observation_path} push_ms={push_ms} media_index_ms={index_ms} setup_ms={setup_ms} fallback={fallback:?}");
+            eprintln!("[benchmark.open] job_id={job} edit_flags={edit_flags} edit_reason={edit_reason} readiness_path={observation_path} push_ms={push_ms} media_index_ms={index_ms} setup_ms={setup_ms} fallback={fallback:?}");
         }
         diag(&format!(
             "{} Activity start uri={content_uri}", worker_context()
@@ -5142,6 +5239,16 @@ pub async fn open_photo_in_meitu(
                 "Failed to open photo in Meitu: {}",
                 String::from_utf8_lossy(&start.stderr)
             ));
+        }
+        let retained_template_task = template_benchmark && edit_flags == ALBUM_EDIT_FLAGS;
+        if retained_template_task
+            && (edit_start_reported_warning_or_error(&String::from_utf8_lossy(&start.stdout))
+                || edit_start_reported_warning_or_error(&String::from_utf8_lossy(&start.stderr)))
+        {
+            if let Some(job) = benchmark_job {
+                eprintln!("[benchmark.open] job_id={job} fallback=edit_start_not_confirmed");
+            }
+            return Err("Meitu: retained task did not confirm a new editor for the input URI".into());
         }
         diag(&format!(
             "этап: activity запущена, stdout={:?}",
@@ -5227,6 +5334,16 @@ pub async fn open_photo_in_meitu(
                 }
                 match window_result {
                     Ok(state) => {
+                        if retained_template_task
+                            && state.state == EditorState::EditorReady
+                            && state.editor_window.is_some()
+                            && state.editor_window == transition_trace.previous_editor_window
+                        {
+                            if let Some(job) = benchmark_job {
+                                eprintln!("[benchmark.open] job_id={job} fallback=previous_editor_reappeared");
+                            }
+                            return Err("Meitu: retained task returned the previous editor window".into());
+                        }
                         last_confirmed_state = state.state;
                         log_editor_state(
                             state.state,
@@ -5550,7 +5667,7 @@ pub async fn open_photo_in_meitu(
                                         if let Some(mut observation) = warm_observation.take() {
                                             observation.stop()?;
                                         }
-                                        stable_frame = Some((f, sequence));
+                                        stable_frame = Some((f, sequence, state.editor_root_task));
                                         break;
                                     }
                                     continue;
@@ -5578,7 +5695,7 @@ pub async fn open_photo_in_meitu(
                                         && (project_scenario || sequence > *old_sequence)
                                         && patch_changed == Some(false)
                                 }) {
-                                    stable_frame = Some((f, sequence));
+                                    stable_frame = Some((f, sequence, state.editor_root_task));
                                     break;
                                 }
                                 if hierarchy_error.is_none() {
@@ -5659,7 +5776,7 @@ pub async fn open_photo_in_meitu(
             if project_scenario {
                 check_project_runtime()?;
             }
-            let (frame, sequence) = match stable_frame {
+            let (frame, sequence, new_task_id) = match stable_frame {
                 Some(value) => value,
                 None => {
                     let actual = match last_actual {
@@ -5720,7 +5837,8 @@ pub async fn open_photo_in_meitu(
                 let pid = sample_meitu_primary_pid(&adb);
                 let pid_query_ms = started.elapsed().as_millis();
                 let resize_count = resized_tasks.len();
-                eprintln!("[benchmark.open] job_id={job} ready pid_after={pid} intent_ms={intent_ms} readiness_ms={readiness_ms} resize_count={resize_count} fallback={fallback:?} total_before_final_pid_ms={total_before_final_pid_ms} pid_query_ms={pid_query_ms}");
+                let OpenTransitionTrace { previous_task_id, launch_task_id, .. } = transition_trace;
+                eprintln!("[benchmark.open] job_id={job} ready pid_after={pid} previous_task_id={previous_task_id:?} launch_task_id={launch_task_id:?} new_task_id={new_task_id:?} intent_ms={intent_ms} readiness_ms={readiness_ms} resize_count={resize_count} fallback={fallback:?} total_before_final_pid_ms={total_before_final_pid_ms} pid_query_ms={pid_query_ms}");
             }
             return Ok(MeituProcessResult { processed_path: None, logs, readiness_ms: Some(readiness_ms) });
         }
@@ -8307,6 +8425,124 @@ mod meitu_window_tests {
             home_transition_action(&home_state, None, false, true, 1),
             HomeTransitionAction::Complete
         );
+    }
+
+    #[test]
+    fn template_benchmark_retains_task_after_confirmed_export_and_completed_transition() {
+        let batch = ProjectBatch {
+            confirmed_exports: 1,
+            ..empty_batch().into_inner().unwrap()
+        };
+        assert_eq!(
+            template_benchmark_edit_plan(true, &batch, Some(392)),
+            (ALBUM_EDIT_FLAGS, "confirmed_export_and_completed_transition")
+        );
+        assert_eq!(
+            template_benchmark_edit_plan(true, &batch, None).0,
+            LEGACY_EDIT_FLAGS
+        );
+        for batch in [
+            ProjectBatch {
+                phase: ProjectEditorPhase::PreviousEditor,
+                confirmed_exports: 1,
+                ..empty_batch().into_inner().unwrap()
+            },
+            ProjectBatch {
+                export_pending: true,
+                confirmed_exports: 1,
+                ..empty_batch().into_inner().unwrap()
+            },
+        ] {
+            assert_eq!(
+                template_benchmark_edit_plan(true, &batch, Some(392)).0,
+                LEGACY_EDIT_FLAGS
+            );
+        }
+    }
+
+    #[test]
+    fn template_benchmark_keeps_cold_and_recovery_edit_flags() {
+        let batch = empty_batch().into_inner().unwrap();
+        assert_eq!(
+            template_benchmark_edit_plan(false, &batch, None).0,
+            LEGACY_EDIT_FLAGS
+        );
+        assert_eq!(
+            template_benchmark_edit_plan(true, &batch, Some(392)).0,
+            LEGACY_EDIT_FLAGS
+        );
+        let recovery = ProjectBatch {
+            confirmed_exports: 1,
+            recovery_used: true,
+            ..batch
+        };
+        assert_eq!(
+            template_benchmark_edit_plan(true, &recovery, Some(392)),
+            (LEGACY_EDIT_FLAGS, "cold_recovery")
+        );
+    }
+
+    #[test]
+    fn retained_edit_rejects_activity_manager_warnings_and_errors() {
+        assert!(!edit_start_reported_warning_or_error(
+            "Starting: Intent { act=android.intent.action.EDIT }"
+        ));
+        for output in [
+            "Starting: Intent {}\nWarning: Activity not started, its current task has been brought to the front",
+            "Warning: Activity not started, intent has been delivered to currently running top-most instance.",
+            "Error: Activity not started, unable to resolve Intent",
+        ] {
+            assert!(edit_start_reported_warning_or_error(output));
+        }
+    }
+
+    #[test]
+    fn pending_album_is_not_a_dialog_and_visible_gallery_completes_transition() {
+        let pending = scoped_window(
+            0, 0, 41, MEITU_ALBUM_ACTIVITY, "APPLICATION", "151,354,223,450",
+        ) + "Surface: shown=false\nmDrawState=DRAW_PENDING\nisReadyForDisplay()=false\n";
+        assert!(pending_album_window(&pending));
+        let album = scoped_window(
+            1, 0, 41, MEITU_ALBUM_ACTIVITY, "BASE_APPLICATION", "0,0,374,805",
+        );
+        let parse = |dump: &str| {
+            calibration_window_from_scoped_dump(windows_for_worker(dump, 41, 0), true, true)
+        };
+        let state = parse(&format!("{pending}{album}"));
+        assert!(state.blocking_dialog.is_none());
+        assert!(!warm_discard_needs_hierarchy(&state, None));
+        assert_eq!(
+            meitu_launch_window(&state),
+            Some(("AlbumActivity", Some(392)))
+        );
+        let mut preflight = WarmHomePreflight {
+            saw_editor_exiting: true,
+            vacant_samples: 1,
+            ..Default::default()
+        };
+        assert!(!preflight.observe(&state, true, 1));
+        assert_eq!(
+            home_transition_action(&state, None, false, true, 1),
+            HomeTransitionAction::Complete
+        );
+        let loading = parse(&pending);
+        assert!(meitu_launch_window(&loading).is_none());
+        assert!(!preflight.observe(&loading, true, 1));
+
+        let dialog = pending
+            .replace("shown=false", "shown=true")
+            .replace("DRAW_PENDING", "HAS_DRAWN")
+            .replace("isReadyForDisplay()=false", "isReadyForDisplay()=true");
+        for dump in [format!("{dialog}{album}"), format!("{pending}{dialog}{album}")] {
+            let state = parse(&dump);
+            assert!(state.blocking_dialog.is_some());
+            assert!(warm_discard_needs_hierarchy(&state, None));
+            assert_eq!(meitu_launch_window(&state), None);
+            assert_eq!(
+                home_transition_action(&state, None, false, false, 1),
+                HomeTransitionAction::WaitForHome
+            );
+        }
     }
 
     fn warm_closing_album_fixture() -> (String, String) {
