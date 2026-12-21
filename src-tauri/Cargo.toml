@@ -33,6 +33,10 @@ yuv = "0.8.23"
 [profile.dev.package.yuv]
 opt-level = 3
 
+# Speed up full JPEG validation in development without changing its checks.
+[profile.dev.package.zune-jpeg]
+opt-level = 1
+
 # Read the optimization guideline for more details: https://tauri.app/concept/size/#cargo-configuration
 [profile.release]
 codegen-units = 1
