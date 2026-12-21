@@ -5,6 +5,7 @@ use super::meitu_display::{ObservationRequest, ObservationResponse};
 use meitu_template_probe::ProjectObservation;
 
 use serde::{Deserialize, Serialize};
+use std::ffi::OsStr;
 use std::path::Path;
 use std::time::{Duration, Instant};
 use tauri::Emitter;
@@ -3092,9 +3093,15 @@ fn warm_readiness_enabled(
     proven_warm: bool,
     worker: usize,
     user: u32,
-    preference: Option<&str>,
+    preference: Option<&OsStr>,
 ) -> bool {
-    requested && proven_warm && worker == 0 && user == 0 && matches!(preference, Some("1"))
+    // Default only within the existing template Benchmark scope. Set
+    // APRICOT_BENCH_WARM_OBSERVATION=0 on the process for an emergency rollback.
+    requested
+        && proven_warm
+        && worker == 0
+        && user == 0
+        && preference.is_none_or(|value| value == "1")
 }
 
 struct WarmReadySample {
@@ -4455,7 +4462,7 @@ pub async fn open_photo_in_meitu(
             proven_warm_home,
             worker::index(),
             worker::user(),
-            std::env::var("APRICOT_BENCH_WARM_OBSERVATION").ok().as_deref(),
+            std::env::var_os("APRICOT_BENCH_WARM_OBSERVATION").as_deref(),
         ).then(hierarchy_target).flatten();
         let mut warm_observation = match observation_target.as_ref() {
             Some(target) => match ProjectObservation::start(target) {
@@ -7025,15 +7032,39 @@ mod meitu_window_tests {
     }
 
     #[test]
-    fn warm_readiness_only_applies_to_explicit_proven_primary_benchmark_opens() {
-        assert!(warm_readiness_enabled(true, true, 0, 0, Some("1")));
-        assert!(!warm_readiness_enabled(true, true, 0, 0, None));
-        assert!(!warm_readiness_enabled(true, true, 0, 0, Some("0")));
-        assert!(!warm_readiness_enabled(true, true, 0, 0, Some("other")));
-        assert!(!warm_readiness_enabled(false, true, 0, 0, Some("1")));
-        assert!(!warm_readiness_enabled(true, false, 0, 0, Some("1")));
-        assert!(!warm_readiness_enabled(true, true, 1, 0, Some("1")));
-        assert!(!warm_readiness_enabled(true, true, 0, 11, Some("1")));
+    fn warm_readiness_only_defaults_on_for_proven_primary_template_benchmark_opens() {
+        for preference in [None, Some(OsStr::new("1"))] {
+            assert!(warm_readiness_enabled(true, true, 0, 0, preference));
+            // Projects and scenario benchmarks never request this mode.
+            assert!(!warm_readiness_enabled(false, true, 0, 0, preference));
+            assert!(!warm_readiness_enabled(true, false, 0, 0, preference));
+            assert!(!warm_readiness_enabled(true, true, 1, 0, preference));
+            assert!(!warm_readiness_enabled(true, true, 0, 11, preference));
+        }
+        for preference in ["0", "", "other"] {
+            assert!(!warm_readiness_enabled(
+                true,
+                true,
+                0,
+                0,
+                Some(OsStr::new(preference))
+            ));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn warm_readiness_rejects_a_non_unicode_preference() {
+        use std::{ffi::OsString, os::windows::ffi::OsStringExt};
+        // var_os must distinguish an invalid value from an absent override.
+        let invalid = OsString::from_wide(&[0xD800]);
+        assert!(!warm_readiness_enabled(
+            true,
+            true,
+            0,
+            0,
+            Some(invalid.as_os_str())
+        ));
     }
 
     #[test]
