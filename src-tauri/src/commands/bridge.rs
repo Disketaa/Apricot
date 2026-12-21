@@ -3281,77 +3281,23 @@ fn read_macro_editor_ui_for_target(
 }
 
 fn read_worker_hierarchy(
-    adb: &Path,
+    _adb: &Path,
     timeout: Duration,
     worker_id: usize,
-    (id, user_id, path): (u32, u32, String),
+    target: (u32, u32, String),
     timed: bool,
 ) -> Result<String, String> {
-    // Android registers UiAutomation system-wide, even across virtual displays.
-    static UI_AUTOMATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let started = Instant::now();
-    let lease = UI_AUTOMATION.lock().map_err(|e| e.to_string())?;
-    let timeout = timeout.saturating_sub(started.elapsed());
-    if timeout.is_zero() {
-        return Err(format!(
-            "worker_id={worker_id} display_id={id} UiAutomation queue timed out"
-        ));
-    }
-    let mut cmd = adb_cmd(adb);
-    cmd.args([
-        "shell",
-        &format!("CLASSPATH={path}"),
-        "app_process",
-        "/",
-        super::meitu_display::HIERARCHY_CLASS,
-        &id.to_string(),
-        &worker_id.to_string(),
-        &user_id.to_string(),
-    ]);
-    if timed {
-        cmd.arg("timed");
-    }
-    let result = run_command(&mut cmd, timeout);
-    drop(lease);
-    if timed
-        && let Some(split) = result
-            .stderr
-            .lines()
-            .find(|line| line.starts_with("[hierarchy.split] "))
-    {
-        eprintln!("{split} host_us={}", started.elapsed().as_micros());
-    }
-    if !result.success {
-        eprintln!(
-            "[hierarchy.error] worker_id={worker_id} user_id={user_id} display_id={id} stage=process elapsed_ms={} timed_out={} exit={:?} stderr={:?}",
-            started.elapsed().as_millis(),
-            result.timed_out,
-            result.exit_code,
-            result.stderr
-        );
-    }
-    if !result.success {
-        let error = format!(
-            "worker_id={} user_id={user_id} display_id={id} hierarchy timed_out={} duration_ms={} exit={:?}: {}",
-            worker_id,
-            result.timed_out,
-            result.duration_ms,
-            result.exit_code,
-            describe_result(&result)
-        );
-        diag(&error);
-        return Err(error);
-    }
-    if !result.stdout.contains("</hierarchy>") {
-        diag(&format!(
-            "worker_id={} user_id={user_id} display_id={id} hierarchy incomplete duration_ms={} bytes={}",
-            worker_id,
-            result.duration_ms,
-            result.stdout.len()
-        ));
-        return Err("hierarchy unavailable or timed out".into());
-    }
-    Ok(result.stdout)
+    let deadline = started + timeout;
+    let (id, user_id, _) = &target;
+    meitu_live_capture::hierarchy_session(worker_id,&target,deadline)
+        .and_then(|session|session.dump(started,deadline,timed))
+        .map_err(|error| {
+            let timed_out = error.kind() == std::io::ErrorKind::TimedOut;
+            let message = format!("worker_id={worker_id} user_id={user_id} display_id={id} hierarchy timed_out={timed_out} duration_ms={}: {error}",started.elapsed().as_millis());
+            diag(&message);
+            message
+        })
 }
 
 fn hierarchy_ui_status(xml: Option<&str>) -> Result<MacroEditorUi, String> {

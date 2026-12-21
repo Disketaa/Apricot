@@ -217,6 +217,25 @@ fn project_video_error_for(
     display_video_error(slots.get(worker_id)?, worker_id, true)
 }
 
+pub(super) fn hierarchy_session(
+    worker: usize,
+    target: &(u32, u32, String),
+    deadline: Instant,
+) -> std::io::Result<std::sync::Arc<super::meitu_hierarchy::HierarchySession>> {
+    if worker != super::meitu_worker::index() || target.1 != super::meitu_worker::user() {
+        return Err(std::io::Error::other("hierarchy worker or profile changed"));
+    }
+    let slot = super::meitu_hierarchy::lock_until(display_slot(), deadline)?;
+    slot.as_ref()
+        .filter(|display| {
+            display.id == target.0
+                && display.user_id == target.1
+                && display.hierarchy_path() == target.2
+        })
+        .and_then(|display| display.hierarchy.clone())
+        .ok_or_else(|| std::io::Error::other("hierarchy display session changed"))
+}
+
 pub(super) fn hierarchy_target() -> Option<(u32, u32, String)> {
     let slot = display_slot().lock().ok()?;
     let display = slot.as_ref()?;

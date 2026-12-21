@@ -15,7 +15,7 @@ use super::{
     meitu_video::{self, LatestFrame},
 };
 
-pub(super) const HIERARCHY_CLASS: &str = "ApricotHierarchy";
+use super::meitu_hierarchy::HierarchySession;
 const STAY_AWAKE_SETTING: &str = "stay_on_while_plugged_in";
 static STAY_AWAKE: Mutex<Option<(usize, String)>> = Mutex::new(None);
 
@@ -520,6 +520,7 @@ pub(super) struct AndroidDisplay {
     drop_reason: &'static str,
     project: bool,
     project_channel: Option<Mutex<ProjectChannel>>,
+    pub(super) hierarchy: Option<Arc<HierarchySession>>,
 }
 
 impl AndroidDisplay {
@@ -544,6 +545,7 @@ impl AndroidDisplay {
             worker_id: crate::commands::meitu_worker::index(),
             project: true,
             project_channel: None,
+            hierarchy: None,
         }
     }
 
@@ -571,6 +573,7 @@ impl AndroidDisplay {
             worker_id: crate::commands::meitu_worker::index(),
             project: false,
             project_channel: None,
+            hierarchy: None,
         };
         let initialized: Result<(), String> = (|| {
             let resource = std::env::temp_dir().join(format!("apricot-scrcpy-{scid}.jar"));
@@ -691,6 +694,13 @@ impl AndroidDisplay {
             display.threads.push(thread::spawn(move || {
                 meitu_video::receive(socket, latest, id)
             }));
+            display.hierarchy = Some(HierarchySession::start(
+                adb,
+                display.hierarchy_path(),
+                display.worker_id,
+                user_id,
+                display.id,
+            )?);
             display.keep_awake()?;
             Ok(())
         })();
@@ -730,6 +740,7 @@ impl AndroidDisplay {
             worker_id: crate::commands::meitu_worker::index(),
             project: true,
             project_channel: None,
+            hierarchy: None,
         };
         let initialized: Result<(), String> = (|| {
             let resource = std::env::temp_dir().join(format!("apricot-scrcpy-{scid}.jar"));
@@ -821,6 +832,13 @@ impl AndroidDisplay {
                 broken: false,
                 pending_response: false,
             }));
+            display.hierarchy = Some(HierarchySession::start(
+                adb,
+                display.hierarchy_path(),
+                display.worker_id,
+                user_id,
+                display.id,
+            )?);
             display.keep_awake()?;
             Ok(())
         })();
@@ -1072,6 +1090,9 @@ impl Drop for AndroidDisplay {
                 .as_millis(),
             std::thread::panicking()
         );
+        if let Some(hierarchy) = self.hierarchy.take() {
+            hierarchy.close();
+        }
         if let Some(channel) = self.project_channel.take()
             && let Ok(channel) = channel.into_inner()
         {
@@ -1160,6 +1181,7 @@ mod tests {
             drop_reason: "test",
             worker_id: crate::commands::meitu_worker::index(),
             project: true,
+            hierarchy: None,
             project_channel: Some(Mutex::new(ProjectChannel {
                 reader: BufReader::new(client.try_clone().unwrap()),
                 writer: client,
@@ -1549,6 +1571,7 @@ mod tests {
             drop_reason: "test",
             worker_id: crate::commands::meitu_worker::index(),
             project: true,
+            hierarchy: None,
             project_channel: Some(Mutex::new(ProjectChannel {
                 reader: BufReader::new(client.try_clone().unwrap()),
                 writer: client,
@@ -1643,6 +1666,7 @@ mod tests {
             drop_reason: "test",
             worker_id: crate::commands::meitu_worker::index(),
             project: true,
+            hierarchy: None,
             project_channel: Some(Mutex::new(ProjectChannel {
                 reader: BufReader::new(client.try_clone().unwrap()),
                 writer: client,
@@ -1677,6 +1701,7 @@ mod tests {
             worker_id: crate::commands::meitu_worker::index(),
             project: false,
             project_channel: None,
+            hierarchy: None,
         });
         assert!(display.project_counters().is_none());
     }
