@@ -2186,14 +2186,14 @@ fn select_editor_window(dump: &str) -> Option<(usize, EditorWindowInfo)> {
     selected.map(|(index, info, _)| (index, info))
 }
 
-fn blocking_dialog_info(
+fn blocking_dialogs(
     dump: &str,
     editor_index: Option<usize>,
-) -> Option<(String, Option<[i32; 4]>)> {
+) -> impl Iterator<Item = (&str, String, Option<[i32; 4]>)> {
     dump.split("Window #")
         .enumerate()
         .skip(1)
-        .find_map(|(index, section)| {
+        .filter_map(move |(index, section)| {
             if Some(index) == editor_index {
                 return None;
             }
@@ -2207,12 +2207,13 @@ fn blocking_dialog_info(
                 && section.contains("mHasSurface=true")
             {
                 return Some((
+                    section,
                     section.lines().next()?.trim().to_owned(),
                     parse_window_frame(section),
                 ));
             }
             match classify_meitu_window(section) {
-                Some(MeituWindow::Dialog { title, frame }) => Some((title, frame)),
+                Some(MeituWindow::Dialog { title, frame }) => Some((section, title, frame)),
                 _ => None,
             }
         })
@@ -2256,7 +2257,9 @@ fn calibration_window_from_dump(
     let (editor_index, editor) = select_editor_window(&display_windows)
         .map(|(index, info)| (Some(index), Some(info)))
         .unwrap_or((None, None));
-    let dialog = blocking_dialog_info(&display_windows, editor_index);
+    let dialog = blocking_dialogs(&display_windows, editor_index)
+        .next()
+        .map(|(_, title, frame)| (title, frame));
     let state = editor_state_from_window(editor.as_ref(), dialog.is_some(), project_scenario);
     CalibrationWindowState {
         state,
@@ -2334,6 +2337,92 @@ enum HomeTransitionAction {
     StartHome,
     WaitForHome,
     Complete,
+}
+
+const MEITU_ALBUM_ACTIVITY: &str = "com.mt.mtxx.mtxx/com.meitu.album.album2.ui.AlbumActivity";
+
+// These fields share the first body line of each real WMS Window section.
+// Compare the whole session identity, not only the owner UID or activity name.
+fn warm_window_session(section: &str) -> Option<(u32, &str)> {
+    let mut display_lines = section
+        .lines()
+        .skip(1)
+        .filter_map(|line| line.trim().strip_prefix("mDisplayId="));
+    let line = display_lines.next()?;
+    if display_lines.next().is_some() {
+        return None;
+    }
+    let display = line.split_whitespace().next()?.parse().ok()?;
+    let (_, session) = line.split_once(" mSession=Session{")?;
+    let (session, tail) = session.split_once('}')?;
+    if session.split_whitespace().count() != 2 || tail.contains("mSession=") {
+        return None;
+    }
+    Some((display, session))
+}
+
+fn known_closing_album(section: &str) -> bool {
+    let Some(header) = section
+        .lines()
+        .next()
+        .and_then(|line| line.split_once(" Window{"))
+        .and_then(|(_, window)| window.trim_end().strip_suffix("}:"))
+    else {
+        return false;
+    };
+    let mut fields = header.split_whitespace();
+    let mut visible = section
+        .lines()
+        .map(str::trim)
+        .filter(|line| line.starts_with("isVisible="));
+    let exact_flag = |key: &str, expected: &str| {
+        let mut values = section
+            .split_whitespace()
+            .filter_map(|word| word.strip_prefix(key));
+        values.next() == Some(expected) && values.next().is_none()
+    };
+    fields.next().is_some()
+        && fields.next().is_some()
+        && fields.next() == Some(MEITU_ALBUM_ACTIVITY)
+        && fields.next() == Some("EXITING")
+        && fields.next().is_none()
+        && visible.next() == Some("isVisible=false")
+        && visible.next().is_none()
+        && exact_flag("mWindowRemovalAllowed=", "true")
+        && exact_flag("mAnimatingExit=", "true")
+        && exact_flag("mRemoveOnExit=", "true")
+        && !section.contains("DIM_BEHIND")
+}
+
+fn warm_discard_needs_hierarchy(
+    state: &CalibrationWindowState,
+    last_back_editor: Option<&str>,
+) -> bool {
+    let Some(blocking_title) = state.blocking_dialog.as_deref() else {
+        return false;
+    };
+    if last_back_editor.is_none() || state.editor_window.as_deref() != last_back_editor {
+        return true;
+    }
+    // The existing worker scope already removed other displays and users.
+    // Only the same session and still-selected editor after our Back qualify.
+    let Some((editor_index, _)) = select_editor_window(&state.scoped_dump) else {
+        return true;
+    };
+    let Some(editor) = state.scoped_dump.split("Window #").nth(editor_index) else {
+        return true;
+    };
+    let mut blockers = blocking_dialogs(&state.scoped_dump, Some(editor_index));
+    let Some((section, title, _)) = blockers.next() else {
+        return true;
+    };
+    !(title == blocking_title
+        && known_closing_album(section)
+        && warm_window_session(editor).is_some_and(|session| {
+            warm_window_session(section) == Some(session)
+                && window_user_id(section) == window_user_id(editor)
+        })
+        && blockers.next().is_none())
 }
 
 fn home_transition_action(
@@ -2446,6 +2535,7 @@ fn transition_previous_editor_to_launch_screen(
     let mut backs_sent = 0usize;
     let mut discard_sent = false;
     let mut last_back: Option<Instant> = None;
+    let mut last_back_editor = None;
     let mut last_note: Option<String> = None;
     let mut last_window_dump: Option<String> = None;
     let mut last_hierarchy_xml: Option<String> = None;
@@ -2522,7 +2612,7 @@ fn transition_previous_editor_to_launch_screen(
         }
 
         let mut discard_point = None;
-        if state.blocking_dialog.is_some() {
+        if warm_discard_needs_hierarchy(&state, last_back_editor.as_deref()) {
             let hierarchy_deadline = deadline.saturating_duration_since(Instant::now());
             if hierarchy_deadline.is_zero() {
                 return Err(project_command_error(format!(
@@ -2567,6 +2657,17 @@ fn transition_previous_editor_to_launch_screen(
                     ));
                 }
             }
+        } else if state.blocking_dialog.is_some() {
+            // Keep the blocking state: neither Back nor Home/EDIT is allowed
+            // until a separate scoped WMS sample proves the transition.
+            transition_diag(
+                started,
+                deadline,
+                "closing_album_wait",
+                Instant::now(),
+                Duration::ZERO,
+                "confirmed exiting Album; skipped discard hierarchy",
+            );
         }
 
         let launch_screen = meitu_launch_screen(&state);
@@ -2691,6 +2792,7 @@ fn transition_previous_editor_to_launch_screen(
                 }
                 backs_sent += 1;
                 last_back = Some(Instant::now());
+                last_back_editor = state.editor_window.clone();
             }
             HomeTransitionAction::ConfirmDiscard((x, y)) => {
                 let input_deadline = deadline.saturating_duration_since(Instant::now());
@@ -7109,6 +7211,143 @@ mod meitu_window_tests {
             home_transition_action(&home_state, None, false, true, 1),
             HomeTransitionAction::Complete
         );
+    }
+
+    fn warm_closing_album_fixture() -> (String, String) {
+        let album = format!(
+            "Window #0 Window{{21eaad1 u0 {MEITU_ALBUM_ACTIVITY} EXITING}}:\n\
+                mDisplayId=41 rootTaskId=282 mSession=Session{{402e5cb 2383:u0a10084}} mClient=BinderProxy@123\n\
+                mAttrs={{(0,0)(wrapxwrap) gr=CENTER ty=APPLICATION fmt=TRANSPARENT\n\
+                    fl=ALT_FOCUSABLE_IM SPLIT_TOUCH HARDWARE_ACCELERATED\n\
+                mViewVisibility=0x0 mHaveFrame=true mObscured=false\n\
+                mHasSurface=true isReadyForDisplay()=true mWindowRemovalAllowed=true\n\
+                Frames: parent=[0,0][374,805] display=[0,0][374,805] frame=[151,354][223,450] last=[151,354][223,450]\n\
+                mAnimatingExit=true mRemoveOnExit=true mDestroying=false mRemoved=false\n\
+                mForceSeamlesslyRotate=false seamlesslyRotate: pending=null    isOnScreen=true\n\
+                isVisible=false\n"
+        );
+        let editor = scoped_window(2, 0, 41, ACTIVITY, "BASE_APPLICATION", "0,0,374,805").replace(
+            "rootTaskId=392",
+            "rootTaskId=282 mSession=Session{402e5cb 2383:u0a10084} mClient=BinderProxy@456",
+        );
+        (album, editor)
+    }
+
+    #[test]
+    fn warm_closing_album_skips_only_discard_probe_and_still_waits_for_home() {
+        let (closing, editor) = warm_closing_album_fixture();
+        let launch = scoped_window(
+            1,
+            0,
+            41,
+            MEITU_ALBUM_ACTIVITY,
+            "BASE_APPLICATION",
+            "0,0,374,805",
+        );
+        let parse = |dump: &str| calibration_window_from_dump(dump, 41, 0, true);
+        let closing = parse(&format!("{closing}{launch}{editor}"));
+        let previous = closing.editor_window.as_deref().unwrap();
+        assert_eq!(closing.state, EditorState::EditorBlockedByDialog);
+        assert!(closing.blocking_dialog.is_some());
+        assert!(!warm_discard_needs_hierarchy(&closing, Some(previous)));
+        assert!(warm_discard_needs_hierarchy(&closing, None));
+        assert!(warm_discard_needs_hierarchy(
+            &closing,
+            Some("different-editor")
+        ));
+        assert_eq!(meitu_launch_screen(&closing), None);
+        let mut preflight = WarmHomePreflight {
+            saw_editor_exiting: true,
+            vacant_samples: 1,
+            started_home: false,
+        };
+        assert!(!preflight.observe(&closing, false, 1));
+        assert_eq!(preflight.vacant_samples, 0);
+        assert_eq!(
+            home_transition_action(&closing, None, false, false, 1),
+            HomeTransitionAction::WaitForHome,
+        );
+        let launch = parse(&launch);
+        assert_eq!(meitu_launch_screen(&launch), Some("AlbumActivity"));
+        assert_eq!(
+            home_transition_action(&launch, None, false, true, 1),
+            HomeTransitionAction::Complete,
+        );
+    }
+
+    #[test]
+    fn warm_closing_album_requires_exact_unambiguous_scoped_evidence() {
+        let (album, editor) = warm_closing_album_fixture();
+        let parse = |dump: &str| calibration_window_from_dump(dump, 41, 0, true);
+        let previous = parse(&editor).editor_window.unwrap();
+        for (from, to) in [
+            (" EXITING}:", "}:"),
+            (" EXITING}:", " EXITING_OTHER}:"),
+            (
+                MEITU_ALBUM_ACTIVITY,
+                "com.mt.mtxx.mtxx/test.OtherAlbumActivity",
+            ),
+            ("isVisible=false", "isVisible=true"),
+            ("isVisible=false", "isVisible=falseish"),
+            ("isVisible=false", "isVisible=false\nisVisible=true"),
+            ("isVisible=false", ""),
+            ("mWindowRemovalAllowed=true", "mWindowRemovalAllowed=false"),
+            (
+                "mWindowRemovalAllowed=true",
+                "mWindowRemovalAllowed=true mWindowRemovalAllowed=false",
+            ),
+            ("mRemoveOnExit=true", "mRemoveOnExit=false"),
+            ("mAnimatingExit=true", "mAnimatingExit=false"),
+            ("fl=ALT_FOCUSABLE_IM", "fl=DIM_BEHIND ALT_FOCUSABLE_IM"),
+            (" mSession=Session{402e5cb 2383:u0a10084}", ""),
+            (
+                "Session{402e5cb 2383:u0a10084}",
+                "Session{otherwise 2383:u0a10084}",
+            ),
+            ("mDisplayId=41", "mDisplayId=41\nmDisplayId=42"),
+        ] {
+            let modified = album.replace(from, to);
+            assert_ne!(modified, album);
+            let state = parse(&format!("{modified}{editor}"));
+            assert!(
+                warm_discard_needs_hierarchy(&state, Some(&previous)),
+                "{from} -> {to}"
+            );
+        }
+
+        let restore = scoped_window(
+            3,
+            0,
+            41,
+            "com.mt.mtxx.mtxx/com.meitu.mtxx.img.RestoreDialog",
+            "APPLICATION",
+            "100,100,300,300",
+        );
+        for dump in [
+            format!("{album}{restore}{editor}"),
+            format!("{restore}{album}{editor}"),
+        ] {
+            let state = parse(&dump);
+            assert!(warm_discard_needs_hierarchy(&state, Some(&previous)));
+        }
+        let no_editor = parse(&album);
+        assert!(warm_discard_needs_hierarchy(&no_editor, Some(&previous)));
+
+        // A mistaken global match must not hide a genuine modal on this worker.
+        for foreign in [
+            album.replace("mDisplayId=41", "mDisplayId=42"),
+            album.replace(" u0 com.mt", " u10 com.mt"),
+        ] {
+            let state = parse(&format!("{foreign}{restore}{editor}"));
+            assert!(
+                state
+                    .blocking_dialog
+                    .as_deref()
+                    .unwrap()
+                    .contains("RestoreDialog")
+            );
+            assert!(warm_discard_needs_hierarchy(&state, Some(&previous)));
+        }
     }
 
     #[test]
