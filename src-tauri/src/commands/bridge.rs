@@ -761,6 +761,8 @@ enum ProjectEditorPhase {
 #[derive(Default)]
 struct ProjectBatch {
     benchmark_photo: Option<meitu_benchmark_inputs::BenchmarkPhotoBinding>,
+    // One-use evidence for an experimentally retained Album task, never durable.
+    benchmark_confirmed: Option<meitu_benchmark_inputs::BenchmarkPhotoKey>,
     inputs: Vec<String>,
     /// Staged inputs of previous photos of this batch whose Android deletion
     /// is deferred to the coordinated batch teardown. They remain tracked so
@@ -822,6 +824,7 @@ impl ProjectBatch {
 
     fn begin_open(&mut self) -> Result<(), String> {
         self.ensure_open_allowed()?;
+        self.benchmark_confirmed = None;
         self.phase = ProjectEditorPhase::NewEditorOpening;
         Ok(())
     }
@@ -840,6 +843,7 @@ impl ProjectBatch {
         // warm open must navigate back to the home screen first.
         self.phase = ProjectEditorPhase::PreviousEditor;
         self.benchmark_photo = None;
+        self.benchmark_confirmed = None;
         self.confirmed_exports += 1;
         self.recovery_used = false;
     }
@@ -855,6 +859,7 @@ impl ProjectBatch {
         {
             return Err("Meitu: cold recovery is not safe for this worker".into());
         }
+        self.benchmark_confirmed = None;
         self.recovery_used = true;
         Ok(())
     }
@@ -867,6 +872,7 @@ impl ProjectBatch {
         if self.export_blocked() || (self.recovery_used && !reset_recovery) {
             return Err("Meitu: cold recovery is not safe for this worker".into());
         }
+        self.benchmark_confirmed = None;
         self.recovery_used = true;
         Ok(())
     }
@@ -875,6 +881,7 @@ impl ProjectBatch {
 const fn empty_batch() -> std::sync::Mutex<ProjectBatch> {
     std::sync::Mutex::new(ProjectBatch {
         benchmark_photo: None,
+        benchmark_confirmed: None,
         inputs: Vec::new(),
         deferred_inputs: Vec::new(),
         export: None,
@@ -1053,6 +1060,7 @@ fn prepare_project_session(adb: &Path) -> Result<String, String> {
         batch.phase = ProjectEditorPhase::Home;
         batch.confirmed_exports = 0;
         batch.benchmark_photo = None;
+        batch.benchmark_confirmed = None;
         batch.recovery_used = false;
     }
     eprintln!("[audit] batch.clear_ms={}", phase.elapsed().as_millis());
@@ -1245,6 +1253,7 @@ pub async fn confirm_meitu_project_export(
             }
             let confirm_started = Instant::now();
             let export_path = batch.export.clone();
+            let mut experiment_host_verified = false;
 
             // The frontend reports the host destination for the stored
             // export. When a host path is supplied, host persistence is
@@ -1273,6 +1282,7 @@ pub async fn confirm_meitu_project_export(
                             })
                             .and_then(|(_, entry)| entry.expected_size);
                         let verified = storage_hygiene::verify_host_copy(host, expected_size);
+                        experiment_host_verified = expected_size.is_some() && verified;
                         if !verified {
                             eprintln!(
                                 "[storage] {} host copy verification failed for {remote} at {host}",
@@ -1304,6 +1314,14 @@ pub async fn confirm_meitu_project_export(
             }
             let verify_and_mark_us = confirm_started.elapsed().as_micros();
             let deferred_started = Instant::now();
+            let experiment_predecessor = if experiment_host_verified && benchmark_album_experiment() {
+                hierarchy_target().and_then(|display| {
+                    let bound = batch.benchmark_photo.as_ref()?;
+                    bound.can_export(worker::index(), &display).then(|| bound.key.clone())
+                })
+            } else {
+                None
+            };
             let confirmed =
                 confirm_pending_export_with(&mut batch, &worker::storage(), |remote| {
                     // Persist the verified-host + deletion-deferred state BEFORE
@@ -1343,6 +1361,7 @@ pub async fn confirm_meitu_project_export(
                     }
                     Ok(())
                 })?;
+            batch.benchmark_confirmed = experiment_predecessor;
             eprintln!("[audit] photo.confirm_ms={}", confirmed);
             eprintln!(
                 "[export.confirm.split] verify_and_mark_us={verify_and_mark_us} defer_us={} total_us={}",
@@ -1436,6 +1455,10 @@ pub async fn finish_meitu_project_batch(project_worker: Option<usize>) -> Result
             return Ok(String::new());
         }
         let storage = batch_storage(&adb);
+        project_batch()
+            .lock()
+            .map_err(|e| e.to_string())?
+            .benchmark_confirmed = None;
         force_stop_meitu()?;
         if hierarchy_target().is_none() {
             project_batch()
@@ -2311,6 +2334,52 @@ fn inspect_calibration_window(
         worker::user(),
         project_scenario,
     ))
+}
+
+const LEGACY_EDIT_FLAGS: &str = "0x10008000";
+const ALBUM_EDIT_FLAGS: &str = "0x10000000";
+const ALBUM_PROOF_MAX_AGE: Duration = Duration::from_millis(750);
+
+fn benchmark_album_experiment() -> bool {
+    benchmark_album_flag(std::env::var_os("APRICOT_BENCH_RETAIN_ALBUM").as_deref())
+}
+
+fn benchmark_album_flag(value: Option<&std::ffi::OsStr>) -> bool {
+    value == Some(std::ffi::OsStr::new("1"))
+}
+
+fn benchmark_edit_flags(
+    enabled: bool,
+    request: &meitu_benchmark_inputs::BenchmarkInputRequest,
+    previous: Option<&meitu_benchmark_inputs::BenchmarkPhotoKey>,
+    worker: usize,
+    display: &(u32, u32, String),
+    scoped_album: Option<&((u32, u32, String), Instant)>,
+) -> &'static str {
+    if enabled
+        && worker == 0
+        && display.0 != 0
+        && display.1 == 0
+        && scoped_album.is_some_and(|(owner, observed)| {
+            owner == display && observed.elapsed() <= ALBUM_PROOF_MAX_AGE
+        })
+        && previous.is_some_and(|prior| {
+            prior.attempt == 1
+                && prior.worker == worker
+                && &prior.display == display
+                && prior.request.0 == request.selection_id
+                && prior.request.1 == request.run_id
+                && prior.request.2 != request.input_id
+                && prior.request.3.checked_add(1) == Some(request.job)
+        })
+    {
+        // NEW_TASK is still required by the shell launch; only CLEAR_TASK is omitted.
+        // Android may foreground an old task instead: the existing per-input proof
+        // must still recognize the new photo; this path never retries the Intent.
+        ALBUM_EDIT_FLAGS
+    } else {
+        LEGACY_EDIT_FLAGS
+    }
 }
 
 // The explicit EDIT Intent can start from either Meitu's home or its album.
@@ -4501,10 +4570,18 @@ pub async fn open_photo_in_meitu(
         let phase = Instant::now();
 
         emit_open_stage("Открытие редактора Meitu...", 40, 8);
+        let mut scoped_album = None;
+        let album_experiment = selected_benchmark.is_some() && benchmark_album_experiment();
         let (previous_editor, proven_warm_home) = if project_scenario {
             // Complete proves a visible launch screen on this worker/display.
             // A batch already in Home has no such proof and still queries WMS.
+            let transition_owner = album_experiment.then(hierarchy_target).flatten();
             let transition = transition_previous_editor_to_launch_screen(&adb)?;
+            if transition.as_ref().and_then(meitu_launch_screen) == Some("AlbumActivity")
+                && let Some(owner) = transition_owner
+            {
+                scoped_album = Some((owner, Instant::now()));
+            }
             let reused = transition.as_ref().is_some_and(|state| meitu_launch_screen(state).is_some());
             let snapshot_started = Instant::now();
             let snapshot_timeout = Duration::from_secs(COMMAND_TIMEOUT_SECS);
@@ -4564,13 +4641,25 @@ pub async fn open_photo_in_meitu(
             None
         };
         let intent_started = std::time::Instant::now();
+        let mut edit_flags = LEGACY_EDIT_FLAGS;
         if project_scenario {
             let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
+            let predecessor = batch.benchmark_confirmed.take();
             batch.begin_open()?;
             if let Some((request, _, reference)) = &selected_benchmark {
                 let display = hierarchy_target().ok_or("Meitu: no benchmark display lease")?;
                 if display.0 == 0 || display.1 != 0 {
                     return Err("Meitu: unexpected benchmark display owner".into());
+                }
+                edit_flags = benchmark_edit_flags(
+                    album_experiment, request, predecessor.as_ref(), worker::index(), &display,
+                    scoped_album.as_ref(),
+                );
+                if album_experiment {
+                    eprintln!(
+                        "[benchmark.album_edit] {} job={} proof_album={} prior_confirmed={} flags={edit_flags}",
+                        worker_context(), request.job + 1, scoped_album.is_some(), predecessor.is_some(),
+                    );
                 }
                 batch.benchmark_photo = Some(meitu_benchmark_inputs::BenchmarkPhotoBinding::new(
                     meitu_benchmark_inputs::BenchmarkPhotoKey {
@@ -4604,7 +4693,7 @@ pub async fn open_photo_in_meitu(
                 "-t",
                 "image/*",
                 "-f",
-                "0x10008000",
+                edit_flags,
             ])
             .output()
             .map_err(|e| {
@@ -5736,10 +5825,17 @@ fn cancel_meitu_replay_slots(
         }
     };
     let cancel_benchmark = |worker_id: usize| {
-        if let Ok(mut batch) = batches[worker_id].lock()
-            && let Some(binding) = batch.benchmark_photo.as_mut()
-        {
-            binding.cancel(run_id.as_deref());
+        if let Ok(mut batch) = batches[worker_id].lock() {
+            if let Some(binding) = batch.benchmark_photo.as_mut() {
+                binding.cancel(run_id.as_deref());
+            }
+            if batch
+                .benchmark_confirmed
+                .as_ref()
+                .is_some_and(|key| run_id.as_ref().is_none_or(|run| run == &key.request.1))
+            {
+                batch.benchmark_confirmed = None;
+            }
         }
     };
     if let Some(worker_id) = project_worker {
@@ -6155,13 +6251,201 @@ mod meitu_window_tests {
                 .can_export(0, &display)
         };
         install();
+        batches[0].lock().unwrap().benchmark_confirmed = Some(key.clone());
         cancel_meitu_replay_slots(&replays, &batches, None, Some("run-other".into())).unwrap();
         assert!(can_export());
+        assert_eq!(
+            batches[0].lock().unwrap().benchmark_confirmed,
+            Some(key.clone())
+        );
         cancel_meitu_replay_slots(&replays, &batches, Some(0), Some("run-test".into())).unwrap();
         assert!(!can_export());
+        assert!(batches[0].lock().unwrap().benchmark_confirmed.is_none());
         install();
+        batches[0].lock().unwrap().benchmark_confirmed = Some(key);
         cancel_meitu_replay_slots(&replays, &batches, None, None).unwrap();
         assert!(!can_export());
+        assert!(batches[0].lock().unwrap().benchmark_confirmed.is_none());
+    }
+
+    #[test]
+    fn album_edit_requires_exact_process_opt_in_and_immediate_confirmed_scoped_predecessor() {
+        use meitu_benchmark_inputs::{BenchmarkInputRequest, BenchmarkPhotoKey};
+        let now = Instant::now();
+        let lease = (4, 0, "generation-4".to_owned());
+        let prior = BenchmarkPhotoKey {
+            request: ("selection-1".into(), "run-test".into(), "input-0".into(), 0),
+            attempt: 1,
+            worker: 0,
+            display: lease.clone(),
+            input_path: "/storage/emulated/0/Pictures/Apricot/apricot_0_1.jpg".into(),
+            media_uri: "content://media/external/images/media/1".into(),
+            frame_cursor: 10,
+        };
+        let request = BenchmarkInputRequest {
+            selection_id: "selection-1".into(),
+            run_id: "run-test".into(),
+            input_id: "input-1".into(),
+            job: 1,
+        };
+        let visible_album = (lease.clone(), now);
+        let pilot = benchmark_edit_flags;
+        for flag in [
+            None,
+            Some(std::ffi::OsStr::new("0")),
+            Some(std::ffi::OsStr::new("true")),
+            Some(std::ffi::OsStr::new(" 1")),
+        ] {
+            assert!(!benchmark_album_flag(flag));
+        }
+        assert!(benchmark_album_flag(Some(std::ffi::OsStr::new("1"))));
+        let flags = pilot(
+            true,
+            &request,
+            Some(&prior),
+            0,
+            &lease,
+            Some(&visible_album),
+        );
+        assert_eq!(flags, ALBUM_EDIT_FLAGS);
+        assert_eq!(
+            u32::from_str_radix(LEGACY_EDIT_FLAGS.trim_start_matches("0x"), 16).unwrap()
+                ^ u32::from_str_radix(flags.trim_start_matches("0x"), 16).unwrap(),
+            0x8000
+        );
+        assert_eq!(
+            pilot(
+                false,
+                &request,
+                Some(&prior),
+                0,
+                &lease,
+                Some(&visible_album)
+            ),
+            LEGACY_EDIT_FLAGS
+        );
+        assert_eq!(
+            pilot(true, &request, None, 0, &lease, Some(&visible_album)),
+            LEGACY_EDIT_FLAGS
+        );
+        assert_eq!(
+            pilot(true, &request, Some(&prior), 0, &lease, None),
+            LEGACY_EDIT_FLAGS
+        );
+        assert_eq!(
+            pilot(
+                true,
+                &request,
+                Some(&prior),
+                1,
+                &lease,
+                Some(&visible_album)
+            ),
+            LEGACY_EDIT_FLAGS
+        );
+        for bad in [
+            BenchmarkInputRequest {
+                job: 0,
+                ..request.clone()
+            },
+            BenchmarkInputRequest {
+                job: 2,
+                ..request.clone()
+            },
+            BenchmarkInputRequest {
+                run_id: "run-other".into(),
+                ..request.clone()
+            },
+            BenchmarkInputRequest {
+                input_id: "input-0".into(),
+                ..request.clone()
+            },
+            BenchmarkInputRequest {
+                selection_id: "other-selection".into(),
+                ..request.clone()
+            },
+        ] {
+            assert_eq!(
+                pilot(true, &bad, Some(&prior), 0, &lease, Some(&visible_album)),
+                LEGACY_EDIT_FLAGS
+            );
+        }
+        for wrong in [
+            (5, 0, lease.2.clone()),
+            (4, 10, lease.2.clone()),
+            (4, 0, "new-gen".into()),
+            (0, 0, lease.2.clone()),
+        ] {
+            let wrong_proof = (wrong.clone(), now);
+            let wrong_prior = BenchmarkPhotoKey {
+                display: wrong.clone(),
+                ..prior.clone()
+            };
+            assert_eq!(
+                pilot(true, &request, Some(&prior), 0, &lease, Some(&wrong_proof)),
+                LEGACY_EDIT_FLAGS
+            );
+            assert_eq!(
+                pilot(
+                    true,
+                    &request,
+                    Some(&wrong_prior),
+                    0,
+                    &lease,
+                    Some(&visible_album)
+                ),
+                LEGACY_EDIT_FLAGS
+            );
+            if wrong.0 == 0 || wrong.1 != 0 {
+                assert_eq!(
+                    pilot(
+                        true,
+                        &request,
+                        Some(&wrong_prior),
+                        0,
+                        &wrong,
+                        Some(&wrong_proof)
+                    ),
+                    LEGACY_EDIT_FLAGS
+                );
+            }
+        }
+        let expired = (lease.clone(), now - Duration::from_secs(2));
+        assert_eq!(
+            pilot(true, &request, Some(&prior), 0, &lease, Some(&expired)),
+            LEGACY_EDIT_FLAGS
+        );
+        let retry = BenchmarkPhotoKey {
+            attempt: 2,
+            ..prior.clone()
+        };
+        assert_eq!(
+            pilot(
+                true,
+                &request,
+                Some(&retry),
+                0,
+                &lease,
+                Some(&visible_album)
+            ),
+            LEGACY_EDIT_FLAGS
+        );
+
+        let batch = empty_batch();
+        let mut batch = batch.lock().unwrap();
+        batch.confirmed_exports = 1;
+        batch.benchmark_confirmed = Some(prior.clone());
+        batch.begin_open().unwrap();
+        assert!(batch.benchmark_confirmed.is_none());
+        batch.benchmark_confirmed = Some(prior.clone());
+        batch.begin_cold_recovery().unwrap();
+        assert!(batch.benchmark_confirmed.is_none());
+        batch.benchmark_confirmed = Some(prior.clone());
+        batch.begin_photo_cold_recovery(true).unwrap();
+        assert!(batch.benchmark_confirmed.is_none());
+        batch.benchmark_confirmed = Some(prior);
+        batch.confirm_export();
+        assert!(batch.benchmark_confirmed.is_none());
     }
 
     #[test]
