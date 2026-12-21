@@ -1,7 +1,7 @@
 use crate::models::PhotoItem;
 
 #[cfg(target_os = "windows")]
-mod win32_dialog {
+pub(super) mod win32_dialog {
     use std::ffi::c_void;
 
     #[repr(C)]

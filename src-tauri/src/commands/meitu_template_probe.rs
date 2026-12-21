@@ -284,6 +284,33 @@ const GRID: usize = 10;
 const SAMPLES: usize = GRID * GRID * 3;
 type PhotoSample = [u8; SAMPLES];
 
+#[derive(Clone)]
+pub(super) struct SampledReference(usize, usize, PhotoSample);
+
+#[derive(Clone)]
+pub(super) struct DistinctTemplateReferences {
+    pub expected: SampledReference,
+    pub competitors: [SampledReference; 3],
+}
+
+pub(super) fn sample_reference(image: &image::DynamicImage) -> SampledReference {
+    let thumbnail = image.thumbnail(160, 200).to_rgb8();
+    let (width, height) = (thumbnail.width() as usize, thumbnail.height() as usize);
+    let sample = sample_photo([0, 0, width, height], |x, y| {
+        thumbnail.get_pixel(x as u32, y as u32).0
+    });
+    SampledReference(width, height, sample)
+}
+
+pub(super) fn separate_benchmark_references(
+    left: &SampledReference,
+    right: &SampledReference,
+) -> bool {
+    // The pose matcher permits a mean absolute difference of 13. Two
+    // selected inputs inside twice that error cannot be safely distinguished.
+    delta(&left.2, &right.2) > 26.0
+}
+
 fn sample_photo(roi: [usize; 4], pixel: impl Fn(usize, usize) -> [u8; 3]) -> PhotoSample {
     let [l, t, r, b] = roi;
     let mut sample = [0; SAMPLES];
@@ -442,38 +469,58 @@ struct ObservationFrame {
 }
 
 // Only the embedded JPEG is invariant. Locate it again in each fresh display frame.
-static REFERENCE: std::sync::LazyLock<Result<(usize, usize, PhotoSample), String>> =
-    std::sync::LazyLock::new(load_reference);
-
-fn load_reference() -> Result<(usize, usize, PhotoSample), String> {
-    // This first Benchmark mode intentionally uses the bundled test image,
-    // never a project photo. Derive the aspect ratio from the actual asset.
-    let thumbnail = image::load_from_memory(include_bytes!("../../resources/macro-reference.jpg"))
-        .map_err(|error| error.to_string())?
-        .thumbnail(160, 200)
-        .to_rgb8();
-    let (source_w, source_h) = (thumbnail.width() as usize, thumbnail.height() as usize);
-    let reference = sample_photo([0, 0, source_w, source_h], |x, y| {
-        thumbnail.get_pixel(x as u32, y as u32).0
+static REFERENCE: std::sync::LazyLock<Result<SampledReference, String>> =
+    std::sync::LazyLock::new(|| {
+        image::load_from_memory(include_bytes!("../../resources/macro-reference.jpg"))
+            .map(|decoded| sample_reference(&decoded))
+            .map_err(|error| error.to_string())
     });
-    Ok((source_w, source_h, reference))
-}
 
-fn reference_pose(frame: &[u8], bottom: usize) -> Result<([usize; 4], f64), String> {
-    let &(source_w, source_h, ref reference) = REFERENCE.as_ref().map_err(Clone::clone)?;
+const MAX_POSE_ERROR: f64 = 13.0;
+
+fn pose_candidates(bottom: usize, source: &SampledReference) -> impl Iterator<Item = [usize; 4]> {
+    let &SampledReference(source_w, source_h, _) = source;
     let width = EDITOR_FRAME[2] as usize;
-    let mut plausible = Vec::new();
-    let mut top_score = f64::INFINITY;
-    for x in (0..=76).step_by(4) {
+    (0..=76).step_by(4).flat_map(move |x| {
         let photo_width = width - 2 * x;
         let photo_height = (photo_width * source_h + source_w / 2) / source_w;
-        for top in (20..=bottom.saturating_sub(photo_height)).step_by(4) {
-            let roi = [x, top, width - x, top + photo_height];
-            let error = delta(reference, &display_photo_sample(frame, roi));
-            top_score = top_score.min(error);
-            if error <= 13.0 {
-                plausible.push((roi, error));
-            }
+        (20..=bottom.saturating_sub(photo_height))
+            .step_by(4)
+            .map(move |top| [x, top, width - x, top + photo_height])
+    })
+}
+
+fn reject_competing_pose(
+    frame: &[u8],
+    bottom: usize,
+    competitors: &[SampledReference],
+) -> Result<(), String> {
+    for competitor in competitors {
+        // Any supported pose is contradictory evidence, even if the competitor's
+        // own best pose is ambiguous or at a different scale or aspect ratio.
+        if pose_candidates(bottom, competitor)
+            .any(|roi| delta(&competitor.2, &display_photo_sample(frame, roi)) <= MAX_POSE_ERROR)
+        {
+            return Err(
+                "Meitu: another selected input matches the current photo; export denied".into(),
+            );
+        }
+    }
+    Ok(())
+}
+
+fn reference_pose(
+    frame: &[u8],
+    bottom: usize,
+    source: &SampledReference,
+) -> Result<([usize; 4], f64), String> {
+    let mut plausible = Vec::new();
+    let mut top_score = f64::INFINITY;
+    for roi in pose_candidates(bottom, source) {
+        let error = delta(&source.2, &display_photo_sample(frame, roi));
+        top_score = top_score.min(error);
+        if error <= MAX_POSE_ERROR {
+            plausible.push((roi, error));
         }
     }
     plausible.sort_unstable_by(|a, b| a.1.total_cmp(&b.1));
@@ -536,6 +583,9 @@ impl Probe<'_> {
         &self,
         title: &str,
         card: &TemplateCard,
+        source: &SampledReference,
+        competitors: &[SampledReference],
+        frame_cursor: u64,
     ) -> Result<TemplateApplication, String> {
         let find = |xml: &str| find_template_card_for_apply(xml, title);
         let matching = |card: &TemplateCard, candidate: &TemplateCard| {
@@ -551,17 +601,20 @@ impl Probe<'_> {
         let mut pre_frames = FrameEvidence::default();
         let mut pre: Option<(FrameObservation, PhotoSample)> = None;
         let mut roi = None;
+        let mut checked_competitors_at = None;
         let baseline = loop {
             if baseline_started.elapsed() >= STAGE_TIMEOUT {
                 return Err(format!(
                     "Стабильный кадр эталона до тапа не подтверждён ({pre_frames:?}). Экспорт не запущен"
                 ));
             }
-            if let Some((observed, frame)) = self.observe_frame(0, &mut pre_frames, &mut cache)? {
+            if let Some((observed, frame)) =
+                self.observe_frame(frame_cursor, &mut pre_frames, &mut cache)?
+            {
                 let area = match roi {
                     Some(area) => area,
                     None => {
-                        let (area, score) = reference_pose(frame, card.bounds[1] as usize)
+                        let (area, score) = reference_pose(frame, card.bounds[1] as usize, source)
                             .map_err(|error| {
                                 format!("{error} ({pre_frames:?}). Экспорт не запущен")
                             })?;
@@ -570,6 +623,10 @@ impl Probe<'_> {
                         area
                     }
                 };
+                if !competitors.is_empty() && checked_competitors_at != Some(observed.sequence) {
+                    reject_competing_pose(frame, card.bounds[1] as usize, competitors)?;
+                    checked_competitors_at = Some(observed.sequence);
+                }
                 let sample = display_photo_sample(frame, area);
                 if let Some((prior, pixels)) = &pre {
                     let pair_delta = delta(pixels, &sample);
@@ -758,9 +815,20 @@ pub async fn inspect_meitu_template(
         if target.0 == 0 || target.1 != 0 {
             return Err("Meitu: дерево не относится к виртуальному дисплею u0".into());
         }
+        let binding = {
+            let batch = project_batch().lock().map_err(|e| e.to_string())?;
+            if let Some(binding) = &batch.benchmark_photo {
+                if !apply || !binding.for_apply(&run_id, worker::index(), &target) {
+                    return Err("Meitu: distinct benchmark input is not bound to this run".into());
+                }
+                Some((binding.key.clone(), binding.reference.clone()))
+            } else {
+                None
+            }
+        };
         let replay = ActiveReplay::start(Some(run_id))?;
         // Decode in parallel with navigation. The first baseline joins via LazyLock.
-        if apply && std::sync::LazyLock::get(&REFERENCE).is_none() {
+        if apply && binding.is_none() && std::sync::LazyLock::get(&REFERENCE).is_none() {
             drop(tauri::async_runtime::spawn_blocking(|| {
                 std::sync::LazyLock::force(&REFERENCE);
             }));
@@ -797,7 +865,17 @@ pub async fn inspect_meitu_template(
             return Err("Meitu: карточка находится вне виртуального дисплея".into());
         }
         let application = if apply {
-            Some(probe.verify_application(&template_name, &card)?)
+            let (source, competitors, cursor) = match &binding {
+                Some((key, references)) => (&references.expected, references.competitors.as_slice(), key.frame_cursor),
+                None => (REFERENCE.as_ref().map_err(Clone::clone)?, &[][..], 0),
+            };
+            let verified = probe.verify_application(&template_name, &card, source, competitors, cursor)?;
+            if let Some((key, _)) = binding {
+                probe.check()?;
+                let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
+                batch.benchmark_photo.as_mut().ok_or("Meitu: benchmark input was replaced")?.verify(&key)?;
+            }
+            Some(verified)
         } else {
             None
         };
@@ -815,6 +893,123 @@ pub async fn inspect_meitu_template(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn distinct_sample_rejects_other_image_and_accepts_fresh_matching_roi() {
+        let first = image::DynamicImage::ImageRgb8(image::RgbImage::from_fn(374, 400, |x, y| {
+            let (a, b) = (x / 21, y / 23);
+            let shade = ((a * 823 + b * 1741 + a * b * 59) % 201 + 16) as u8;
+            image::Rgb([shade, 237 - shade, (a * 19 + b * 23) as u8])
+        }));
+        let other = image::DynamicImage::ImageRgb8(image::RgbImage::from_pixel(
+            374,
+            400,
+            image::Rgb([200, 190, 190]),
+        ));
+        let expected = sample_reference(&first);
+        let different = sample_reference(&other);
+        assert!(separate_benchmark_references(&expected, &different));
+        assert!(!separate_benchmark_references(&expected, &expected));
+        let current = FrameObservation {
+            sequence: 10,
+            acquired: 10,
+        };
+        assert!(!current.beyond(10));
+        assert!(current.beyond(9));
+        let [_, _, width, height] = EDITOR_FRAME;
+        let mut frame = vec![255; width as usize * height as usize * 4];
+        let first = first.to_rgb8();
+        for (x, y, pixel) in first.enumerate_pixels() {
+            let i = ((y + 80) as usize * width as usize + x as usize) * 4;
+            frame[i..i + 3].copy_from_slice(&pixel.0);
+        }
+        let (roi, _) = reference_pose(&frame, 620, &expected).unwrap();
+        assert_eq!(roi[1], 80);
+        assert!(reference_pose(&frame, 620, &different).is_err());
+    }
+
+    fn place_test_photo(frame: &mut [u8], rgb: &image::RgbImage, left: u32, top: u32) {
+        for (x, y, pixel) in rgb.enumerate_pixels() {
+            let at = (((y + top) * EDITOR_FRAME[2] as u32 + x + left) * 4) as usize;
+            frame[at..at + 3].copy_from_slice(&pixel.0);
+        }
+    }
+
+    #[test]
+    fn distinct_pose_rejects_stale_inset_even_with_separated_inputs() {
+        let inset = image::RgbImage::from_fn(222, 240, |x, y| {
+            let (a, b) = (x / 20, y / 22);
+            let shade = ((a * 823 + b * 1741 + a * b * 59) % 161 + 16) as u8;
+            image::Rgb([shade, 197 - shade, 40 + (a * 19 + b * 23) as u8 % 120])
+        });
+        let mut stale = image::RgbImage::from_fn(374, 520, |x, y| {
+            image::Rgb([205 + ((x / 39 + y / 43) % 2) as u8 * 35, 205, 225])
+        });
+        image::imageops::replace(&mut stale, &inset, 76, 240);
+        let expected = sample_reference(&image::DynamicImage::ImageRgb8(inset));
+        let competing = sample_reference(&image::DynamicImage::ImageRgb8(stale.clone()));
+        assert!(separate_benchmark_references(&expected, &competing));
+        let mut frame = vec![255; EDITOR_FRAME[2] as usize * EDITOR_FRAME[3] as usize * 4];
+        place_test_photo(&mut frame, &stale, 0, 40);
+        let (inset_roi, _) = reference_pose(&frame, 620, &expected).unwrap();
+        assert_eq!(inset_roi[0], 76);
+        assert!(reject_competing_pose(&frame, 620, &[competing]).is_err());
+    }
+
+    #[test]
+    fn distinct_pose_rejects_even_when_competitors_own_pose_is_ambiguous() {
+        let rgb = image::RgbImage::from_pixel(374, 400, image::Rgb([210, 220, 230]));
+        let competitor = sample_reference(&image::DynamicImage::ImageRgb8(rgb.clone()));
+        let mut frame = vec![255; EDITOR_FRAME[2] as usize * EDITOR_FRAME[3] as usize * 4];
+        place_test_photo(&mut frame, &rgb, 0, 40);
+        assert!(
+            reference_pose(&frame, 620, &competitor)
+                .unwrap_err()
+                .contains("score=0.00")
+        );
+        assert!(reject_competing_pose(&frame, 620, &[competitor]).is_err());
+    }
+
+    #[test]
+    fn distinct_pose_accepts_each_of_four_nonoverlapping_synthetic_photos() {
+        let inputs = [
+            [38u8, 40, 190],
+            [210, 36, 45],
+            [26, 193, 46],
+            [182, 170, 35],
+        ]
+        .map(|palette| {
+            image::RgbImage::from_fn(374, 496, |x, y| {
+                let (a, b) = (x / 23, y / 29);
+                let shade = ((a * 179 + b * 31 + a * b * 17) % 61) as u8;
+                image::Rgb(palette.map(|base| base - base.min(30) + shade))
+            })
+        });
+        let references = inputs
+            .iter()
+            .map(|pic| sample_reference(&image::DynamicImage::ImageRgb8(pic.clone())))
+            .collect::<Vec<_>>();
+        let mut scan_time = Duration::ZERO;
+        for (n, pic) in inputs.iter().enumerate() {
+            let mut frame = vec![255; EDITOR_FRAME[2] as usize * EDITOR_FRAME[3] as usize * 4];
+            place_test_photo(&mut frame, pic, 0, 104);
+            let (roi, _) = reference_pose(&frame, 620, &references[n]).unwrap();
+            assert_eq!(roi[1], 104);
+            let others = references
+                .iter()
+                .enumerate()
+                .filter(|(index, _)| *index != n)
+                .map(|(_, source)| source.clone())
+                .collect::<Vec<_>>();
+            let started = Instant::now();
+            assert!(reject_competing_pose(&frame, 620, &others).is_ok());
+            scan_time += started.elapsed();
+        }
+        eprintln!(
+            "four valid synthetic frames: competing pose scan total {:.2?}",
+            scan_time
+        );
+    }
 
     #[test]
     fn repeated_buffer_confirms_static_content_only_if_latest_acquisition_is_published() {

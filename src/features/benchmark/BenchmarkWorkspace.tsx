@@ -18,7 +18,10 @@ import {
   getBenchmarkPreviewFrame,
   getMacroReferencePhoto,
   MAX_MEITU_WORKERS,
+  type MeituBenchmarkInputs,
+  pickMeituBenchmarkInputs,
   pickPhotos,
+  releaseMeituBenchmarkInputs,
   sampleBenchmarkTelemetry,
 } from "@shared/lib/tauri";
 import { useCopyReport } from "@shared/lib/useCopyReport";
@@ -99,6 +102,8 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
   const processing = useEditorStore((state) => state.isProcessing);
   const [mode, setMode] = useState<BenchmarkMode>("scenarios");
   const [templateId, setTemplateId] = useState<string | null>(null);
+  const [distinctInputs, setDistinctInputs] = useState<MeituBenchmarkInputs | null>(null);
+  const [pickingDistinct, setPickingDistinct] = useState(false);
   const templateMode = mode === "templates";
   const selectedTemplate = templates.find((item) => item.id === templateId);
   const [runMode, setRunMode] = useState<BenchmarkMode>("scenarios");
@@ -125,20 +130,24 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
   // each worker keeps exactly one outstanding preview request.
   const previewCanvases = useRef(new Map<number, HTMLCanvasElement>());
 
-  const start = (applyTemplate = false) => {
-    if (processing || !referencePath || abortRef.current) return;
+  const start = (applyTemplate = false, distinct?: MeituBenchmarkInputs) => {
+    if (processing || (!distinct && !referencePath) || abortRef.current) return;
+    if (distinct && (!templateMode || !applyTemplate)) return;
     const scenario = scenarios.find((item) => item.id === scenarioId);
     const target = templateMode
       ? selectedTemplate && {
           kind: "templateProbe" as const,
           meituName: selectedTemplate.meituName,
           apply: applyTemplate,
+          distinct,
         }
       : scenario && { kind: "scenario" as const, scenario };
     if (!target) return;
-    const inputPaths = templateMode
-      ? [referencePath]
-      : resolveBenchmarkInputs(referencePath, extraSourcePaths);
+    const inputPaths = distinct
+      ? distinct.inputs.map((input, job) => `${job + 1}. ${input.name}`)
+      : templateMode
+        ? [referencePath!]
+        : resolveBenchmarkInputs(referencePath!, extraSourcePaths);
     setRunMode(mode);
     const controller = new AbortController();
     abortRef.current = controller;
@@ -155,7 +164,7 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
       target,
       inputPaths,
       templateMode ? 1 : workerCount,
-      templateMode && !applyTemplate ? 1 : photoCount,
+      distinct ? 4 : templateMode && !applyTemplate ? 1 : photoCount,
       controller.signal,
       setActiveWorkers,
       setWorkerStates,
@@ -191,6 +200,10 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
       )
       .finally(() => {
         abortRef.current = null;
+        if (distinct) {
+          setDistinctInputs(null);
+          void releaseMeituBenchmarkInputs(distinct.selectionId, "").catch(() => undefined);
+        }
         setRunning(false);
         setActiveWorkers(0);
       });
@@ -355,6 +368,32 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
               onSelect={templateMode ? setTemplateId : setScenarioId}
               tiles={templateMode}
             />
+            {templateMode && (
+              <div className="flex flex-wrap gap-2">
+                <StudioButton
+                  label="Выбрать 4 JPEG для теста"
+                  variant="secondary"
+                  disabled={controlsDisabled || pickingDistinct}
+                  onClick={() => {
+                    setPickingDistinct(true);
+                    void pickMeituBenchmarkInputs()
+                      .then((picked) => {
+                        if (picked) setDistinctInputs(picked);
+                      })
+                      .catch((error: unknown) => setSummary(String(error)))
+                      .finally(() => setPickingDistinct(false));
+                  }}
+                />
+                {distinctInputs && (
+                  <StudioButton
+                    label="Тест: применить к 4 выбранным JPEG"
+                    variant="secondary"
+                    disabled={controlsDisabled || pickingDistinct || !selectedTemplate}
+                    onClick={() => start(true, distinctInputs)}
+                  />
+                )}
+              </div>
+            )}
             {templateMode && !referencePath ? (
               <div className="self-start">
                 <StudioButton

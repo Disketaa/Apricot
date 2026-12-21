@@ -13,9 +13,12 @@ import {
   finishMeituProjectBatch,
   inspectMeituTemplate,
   MAX_MEITU_WORKERS,
+  type MeituBenchmarkInputs,
   type MeituMacroStep,
   type MeituTemplateProbe,
+  openMeituBenchmarkPhoto,
   prepareMeituProjectBatch,
+  releaseMeituBenchmarkInputs,
   type ReplayInputDispatch,
   replayMeituMacro,
   type ReplayStepProgress,
@@ -87,7 +90,12 @@ function actionLabel(step: MeituMacroStep): { type: string; name: string } {
 export async function runBenchmark(
   target:
     | { kind: "scenario"; scenario: NamedMacro }
-    | { kind: "templateProbe"; meituName: string; apply?: boolean },
+    | {
+        kind: "templateProbe";
+        meituName: string;
+        apply?: boolean;
+        distinct?: MeituBenchmarkInputs;
+      },
   referencePaths: string[],
   workerCount: number,
   photoCount: number,
@@ -104,12 +112,15 @@ export async function runBenchmark(
   }
   const templateName = target.kind === "templateProbe" ? target.meituName : undefined;
   const applyTemplate = target.kind === "templateProbe" && target.apply === true;
+  const distinct = target.kind === "templateProbe" ? target.distinct : undefined;
   const scenario = target.kind === "scenario" ? target.scenario : null;
   if (
     templateName !== undefined &&
     (!templateName.trim() ||
       new TextEncoder().encode(templateName).length > 1024 ||
-      !validTemplateBatch(applyTemplate, workerCount, photoCount, referencePaths.length))
+      !(distinct
+        ? applyTemplate && workerCount === 1 && photoCount === 4 && distinct.inputs.length === 4
+        : validTemplateBatch(applyTemplate, workerCount, photoCount, referencePaths.length)))
   ) {
     throw new Error(
       "Нужны один профиль, одно эталонное фото и полное имя шаблона. Поиск выполняется один раз."
@@ -329,24 +340,31 @@ export async function runBenchmark(
         let restarted = false;
         recoveredBeforeOpen = recoveryOutcomes.length;
         const sourcePath = jobSources[job];
-        distinctInputs.add(sourcePath);
+        distinctInputs.add(distinct?.inputs[job].id ?? sourcePath);
         jobInputNames.set(job, sourcePath);
-        const opened = await openProjectPhotoWithRecovery(
-          sourcePath,
-          worker,
-          warm,
-          signal,
-          (reason, detail) => {
-            restarted = true;
-            const reasons = workerRecoveries.get(worker) ?? [];
-            reasons.push(reason);
-            workerRecoveries.set(worker, reasons);
-            recoveryOutcomes.push({ worker, reason, succeeded: false });
-            warnings.push(`Воркер ${worker + 1}: восстановление после ошибки открытия: ${reason}`);
-            addLog(detail);
-          },
-          { benchmarkWarmObservation: applyTemplate && workerLimit === 1 && worker === 0 && warm }
-        );
+        const opened = distinct
+          ? await openMeituBenchmarkPhoto(distinct.selectionId, runId, distinct.inputs[job].id, job)
+          : await openProjectPhotoWithRecovery(
+              sourcePath,
+              worker,
+              warm,
+              signal,
+              (reason, detail) => {
+                restarted = true;
+                const reasons = workerRecoveries.get(worker) ?? [];
+                reasons.push(reason);
+                workerRecoveries.set(worker, reasons);
+                recoveryOutcomes.push({ worker, reason, succeeded: false });
+                warnings.push(
+                  `Воркер ${worker + 1}: восстановление после ошибки открытия: ${reason}`
+                );
+                addLog(detail);
+              },
+              {
+                benchmarkWarmObservation:
+                  applyTemplate && workerLimit === 1 && worker === 0 && warm,
+              }
+            );
         // The open (possibly retried after recovery) completed successfully.
         for (let i = recoveredBeforeOpen; i < recoveryOutcomes.length; i++)
           recoveryOutcomes[i].succeeded = true;
@@ -551,6 +569,11 @@ export async function runBenchmark(
     }
   } finally {
     signal.removeEventListener("abort", onAbort);
+    if (distinct) {
+      await releaseMeituBenchmarkInputs(distinct.selectionId, runId).catch((error: unknown) =>
+        warnings.push(`Не удалось освободить временные копии: ${errorMessage(error)}`)
+      );
+    }
     for (const worker of startedWorkers.reverse()) {
       await finishWorker(worker);
     }

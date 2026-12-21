@@ -69,6 +69,30 @@ export async function openPhotoInMeitu(
   });
 }
 
+export interface MeituBenchmarkInputs {
+  selectionId: string;
+  inputs: { id: string; name: string }[];
+}
+
+export const pickMeituBenchmarkInputs = () =>
+  invoke<MeituBenchmarkInputs | null>("pick_meitu_benchmark_inputs");
+
+export const releaseMeituBenchmarkInputs = (selectionId: string, runId: string) =>
+  invoke<void>("release_meitu_benchmark_inputs", { selectionId, runId });
+
+export const openMeituBenchmarkPhoto = (
+  selectionId: string,
+  runId: string,
+  inputId: string,
+  job: number
+) =>
+  loggedInvoke<MeituProcessResult>("open_photo_in_meitu", {
+    path: "",
+    projectScenario: true,
+    projectWorker: 0,
+    benchmarkInput: { selectionId, runId, inputId, job },
+  });
+
 export const startMeituProjectBatch = (projectWorker: number) =>
   loggedInvoke<string>("start_meitu_project_batch", { projectWorker });
 export const prepareMeituProjectBatch = (projectWorkers: number[], allowPartial = false) =>

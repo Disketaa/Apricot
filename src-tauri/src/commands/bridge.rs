@@ -1,3 +1,5 @@
+#[path = "meitu_benchmark_inputs.rs"]
+pub(crate) mod meitu_benchmark_inputs;
 #[path = "meitu_template_probe.rs"]
 pub(crate) mod meitu_template_probe;
 
@@ -758,6 +760,7 @@ enum ProjectEditorPhase {
 
 #[derive(Default)]
 struct ProjectBatch {
+    benchmark_photo: Option<meitu_benchmark_inputs::BenchmarkPhotoBinding>,
     inputs: Vec<String>,
     /// Staged inputs of previous photos of this batch whose Android deletion
     /// is deferred to the coordinated batch teardown. They remain tracked so
@@ -836,6 +839,7 @@ impl ProjectBatch {
         // Meitu is still in the editor that produced the export; the next
         // warm open must navigate back to the home screen first.
         self.phase = ProjectEditorPhase::PreviousEditor;
+        self.benchmark_photo = None;
         self.confirmed_exports += 1;
         self.recovery_used = false;
     }
@@ -870,6 +874,7 @@ impl ProjectBatch {
 
 const fn empty_batch() -> std::sync::Mutex<ProjectBatch> {
     std::sync::Mutex::new(ProjectBatch {
+        benchmark_photo: None,
         inputs: Vec::new(),
         deferred_inputs: Vec::new(),
         export: None,
@@ -1047,6 +1052,7 @@ fn prepare_project_session(adb: &Path) -> Result<String, String> {
         let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
         batch.phase = ProjectEditorPhase::Home;
         batch.confirmed_exports = 0;
+        batch.benchmark_photo = None;
         batch.recovery_used = false;
     }
     eprintln!("[audit] batch.clear_ms={}", phase.elapsed().as_millis());
@@ -1377,6 +1383,9 @@ pub async fn recover_meitu_project_open(
         }
         {
             let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
+            if batch.benchmark_photo.is_some() {
+                return Err("Meitu: distinct benchmark input cannot be retried".into());
+            }
             if photo_retry {
                 batch.begin_photo_cold_recovery(reset_recovery)?;
             } else {
@@ -1428,6 +1437,12 @@ pub async fn finish_meitu_project_batch(project_worker: Option<usize>) -> Result
         }
         let storage = batch_storage(&adb);
         force_stop_meitu()?;
+        if hierarchy_target().is_none() {
+            project_batch()
+                .lock()
+                .map_err(|e| e.to_string())?
+                .benchmark_photo = None;
+        }
         let reconciliation = reconcile_stopped_save(&adb, false);
         worker::release_profile();
         reconciliation?;
@@ -3748,6 +3763,13 @@ fn save_project_scenario_photo(
         if batch.phase != ProjectEditorPhase::EditorActive {
             return Err("Meitu: editor opening has not completed".into());
         }
+        if let Some(binding) = &batch.benchmark_photo
+            && !hierarchy_target()
+                .as_ref()
+                .is_some_and(|target| binding.can_export(worker::index(), target))
+        {
+            return Err("Meitu: this benchmark input has no exportable template proof".into());
+        }
     }
     let labels = ["Сохранить", "Save"];
     let export_all = Instant::now();
@@ -4229,6 +4251,14 @@ fn apply_auto_values(
     Ok(())
 }
 
+fn exact_benchmark_media_row(
+    result: &AdbCommandResult,
+    path: &str,
+) -> Result<Option<String>, String> {
+    let output = cleanup_media_inventory(result)?;
+    Ok(storage_hygiene::extract_media_id_for_path(output, path))
+}
+
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // Keep the existing IPC argument shape.
 pub async fn open_photo_in_meitu(
@@ -4240,6 +4270,7 @@ pub async fn open_photo_in_meitu(
     project_scenario: Option<bool>,
     project_worker: Option<usize>,
     benchmark_warm_observation: Option<bool>,
+    benchmark_input: Option<meitu_benchmark_inputs::BenchmarkInputRequest>,
 ) -> Result<MeituProcessResult, String> {
     let project_scenario = project_scenario.unwrap_or(false);
     let small = calibration.unwrap_or(false) || project_scenario;
@@ -4270,6 +4301,22 @@ pub async fn open_photo_in_meitu(
                 "Для сценария требуется активная сессия захвата Meitu",
             )?)?;
         }
+        let selected_benchmark = if let Some(request) = benchmark_input {
+            if !project_scenario || worker::index() != 0 || worker::user() != 0 || !path.is_empty() {
+                return Err("Meitu: distinct benchmark inputs require worker 0 and no supplied path".into());
+            }
+            let (stage, reference) = meitu_benchmark_inputs::claim(&request)?;
+            Some((request, stage, reference))
+        } else {
+            if project_scenario && project_batch().lock().map_err(|e| e.to_string())?.benchmark_photo.is_some() {
+                return Err("Meitu: a distinct benchmark editor is still bound".into());
+            }
+            None
+        };
+        let path = selected_benchmark.as_ref().map_or_else(
+            || path,
+            |(_, stage, _)| stage.path.to_string_lossy().into_owned(),
+        );
         let open_started = Instant::now();
         let mut logs = Vec::new();
         let adb = adb_path()?;
@@ -4374,7 +4421,8 @@ pub async fn open_photo_in_meitu(
 
         let user = worker::user();
         let scan = format!("content call --user {user} --uri content://media/external --method scan_file --arg {logical_dir}/{file_name}");
-        let query = format!("content query --user {user} --uri content://media/external/images/media --projection _id:_display_name");
+        let projection = if selected_benchmark.is_some() { "_id:_data" } else { "_id:_display_name" };
+        let query = format!("content query --user {user} --uri content://media/external/images/media --projection {projection}");
         let run_content = |script: &str| {
             if user == 0 { worker::command(&adb, &["shell", script]) } else { worker::root(&adb, script) }
         };
@@ -4394,6 +4442,23 @@ pub async fn open_photo_in_meitu(
         let mut media_id: Option<String> = None;
         for attempt in 0..8 {
             let query_started = Instant::now();
+            if selected_benchmark.is_some() {
+                let result = run_cleanup_media(&adb, user, &query)?;
+                if !result.success && android_runtime_lost(&describe_result(&result)) {
+                    return Err(project_command_error(describe_result(&result)));
+                }
+                check_project_runtime()?;
+                media_id = exact_benchmark_media_row(&result, &remote_path)?;
+                diag(&format!(
+                    "{} strict benchmark MediaStore query attempt={} duration_ms={} matched={}",
+                    worker_context(), attempt + 1, query_started.elapsed().as_millis(), media_id.is_some()
+                ));
+                if media_id.is_some() {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(250));
+                continue;
+            }
             let query_result = run_content(&query);
             if project_scenario {
                 if let Err(error) = &query_result && android_runtime_lost(error) {
@@ -4500,7 +4565,26 @@ pub async fn open_photo_in_meitu(
         };
         let intent_started = std::time::Instant::now();
         if project_scenario {
-            project_batch().lock().map_err(|e| e.to_string())?.begin_open()?;
+            let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
+            batch.begin_open()?;
+            if let Some((request, _, reference)) = &selected_benchmark {
+                let display = hierarchy_target().ok_or("Meitu: no benchmark display lease")?;
+                if display.0 == 0 || display.1 != 0 {
+                    return Err("Meitu: unexpected benchmark display owner".into());
+                }
+                batch.benchmark_photo = Some(meitu_benchmark_inputs::BenchmarkPhotoBinding::new(
+                    meitu_benchmark_inputs::BenchmarkPhotoKey {
+                        request: (request.selection_id.clone(), request.run_id.clone(), request.input_id.clone(), request.job),
+                        attempt: 1,
+                        worker: worker::index(),
+                        display,
+                        input_path: remote_path.clone(),
+                        media_uri: content_uri.clone(),
+                        frame_cursor: frame_baseline.ok_or("Meitu: no benchmark frame cursor")?,
+                    },
+                    reference.clone(),
+                ));
+            }
         }
         diag(&format!(
             "{} Activity start uri={content_uri}", worker_context()
@@ -5090,6 +5174,12 @@ pub async fn open_photo_in_meitu(
                 // The new editor has rendered its photo: the opening is
                 // complete, but its export is not confirmed yet.
                 let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
+                if let Some(binding) = &batch.benchmark_photo
+                    && (hierarchy_target().as_ref() != Some(&binding.key.display)
+                        || sequence <= binding.key.frame_cursor)
+                {
+                    return Err("Meitu: benchmark display changed or did not publish a fresh frame".into());
+                }
                 batch.phase = ProjectEditorPhase::EditorActive;
                 // Previous photo inputs stay tracked but are NOT deleted on
                 // the per-photo critical path: their Android deletion is
@@ -5623,6 +5713,15 @@ pub fn cancel_meitu_replay(
     project_worker: Option<usize>,
     run_id: Option<String>,
 ) -> Result<(), String> {
+    cancel_meitu_replay_slots(&ACTIVE_REPLAYS, &PROJECT_BATCHES, project_worker, run_id)
+}
+
+fn cancel_meitu_replay_slots(
+    replays: &[std::sync::Mutex<ReplaySlot>],
+    batches: &[std::sync::Mutex<ProjectBatch>],
+    project_worker: Option<usize>,
+    run_id: Option<String>,
+) -> Result<(), String> {
     let cancel = |slot: &mut ReplaySlot, run_id: &Option<String>| {
         if slot.active {
             // A run-scoped cancel only affects its own active run; a blanket
@@ -5636,21 +5735,29 @@ pub fn cancel_meitu_replay(
             slot.pending_cancel_run = Some(run.clone());
         }
     };
+    let cancel_benchmark = |worker_id: usize| {
+        if let Ok(mut batch) = batches[worker_id].lock()
+            && let Some(binding) = batch.benchmark_photo.as_mut()
+        {
+            binding.cancel(run_id.as_deref());
+        }
+    };
     if let Some(worker_id) = project_worker {
-        if worker_id >= worker::MAX_WORKERS {
+        if worker_id >= replays.len() {
             return Err("Meitu: unknown project worker".into());
         }
-        let mut slot = ACTIVE_REPLAYS[worker_id]
-            .lock()
-            .map_err(|e| e.to_string())?;
+        let mut slot = replays[worker_id].lock().map_err(|e| e.to_string())?;
         cancel(&mut slot, &run_id);
+        drop(slot);
+        cancel_benchmark(worker_id);
         return Ok(());
     }
     // Without an explicit worker, cancel every active replay (used by batch cancel).
-    for slot in ACTIVE_REPLAYS.iter() {
+    for (worker_id, slot) in replays.iter().enumerate() {
         if let Ok(mut slot) = slot.lock() {
             cancel(&mut slot, &run_id);
         }
+        cancel_benchmark(worker_id);
     }
     Ok(())
 }
@@ -5676,6 +5783,11 @@ pub async fn replay_meitu_macro(
         };
         worker::require_profile()?;
         let _operation = worker::operation(&MEITU_OPERATION).try_lock().map_err(|_| "Meitu operation already in progress")?;
+        if project_worker.is_some()
+            && project_batch().lock().map_err(|e| e.to_string())?.benchmark_photo.is_some()
+        {
+            return Err("Meitu: scenario replay is disabled for a distinct benchmark editor".into());
+        }
         let _system = PROJECT_SYSTEM_OPERATION
             .read()
             .map_err(|error| error.to_string())?;
@@ -5959,6 +6071,98 @@ mod meitu_window_tests {
     const ACTIVITY: &str = "com.mt.mtxx.mtxx/com.meitu.mtxx.img.IMGMainActivity";
 
     use super::*;
+
+    #[test]
+    fn exact_benchmark_media_row_requires_complete_clean_response_and_exact_u0_path() {
+        let path = "/storage/emulated/0/Pictures/Apricot/apricot_0_123.jpg";
+        let other_user =
+            "Row: 0 _id=42, _data=/storage/emulated/10/Pictures/Apricot/apricot_0_123.jpg";
+        let good = format!("Row: 1 _id=43, _data={path}");
+        let result = |stdout: &str, stderr: &str, exit_code, timed_out| AdbCommandResult {
+            success: true,
+            exit_code,
+            stdout: stdout.into(),
+            stderr: stderr.into(),
+            duration_ms: 0,
+            timed_out,
+        };
+        let full = format!("{other_user}\n{good}\n");
+        assert_eq!(
+            exact_benchmark_media_row(
+                &result(&format!("{other_user}\n"), "", Some(0), false),
+                path
+            )
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            exact_benchmark_media_row(&result(&full, "", Some(0), false), path)
+                .unwrap()
+                .as_deref(),
+            Some("43")
+        );
+        assert!(
+            exact_benchmark_media_row(&result(&full, "provider error", Some(0), false), path)
+                .is_err()
+        );
+        assert!(exact_benchmark_media_row(&result(&full, "", None, true), path).is_err());
+        for malformed in [
+            format!("{other_user}\n{good}"),
+            format!("{other_user}\n{good}\nRow: 2 _id=44, _data={path}\n"),
+            format!("Row: 0 _id=4oops, _data={path}\n"),
+            format!("{full}Error accessing provider\n"),
+        ] {
+            assert!(
+                exact_benchmark_media_row(&result(&malformed, "", Some(0), false), path).is_err()
+            );
+        }
+    }
+
+    #[test]
+    fn exact_run_and_blanket_cancel_invalidate_distinct_benchmark_export() {
+        let replays = [std::sync::Mutex::new(ReplaySlot::default())];
+        let batches = [empty_batch()];
+        let display = (11, 0, "test-lease".to_owned());
+        let reference =
+            meitu_template_probe::sample_reference(&image::DynamicImage::new_rgb8(256, 256));
+        let key = meitu_benchmark_inputs::BenchmarkPhotoKey {
+            request: ("selection-1".into(), "run-test".into(), "input-1".into(), 0),
+            attempt: 1,
+            worker: 0,
+            display: display.clone(),
+            input_path: "/storage/emulated/0/Pictures/Apricot/apricot_0_1.jpg".into(),
+            media_uri: "content://media/external/images/media/1".into(),
+            frame_cursor: 10,
+        };
+        let install = || {
+            let mut proof = meitu_benchmark_inputs::BenchmarkPhotoBinding::new(
+                key.clone(),
+                meitu_template_probe::DistinctTemplateReferences {
+                    expected: reference.clone(),
+                    competitors: std::array::from_fn(|_| reference.clone()),
+                },
+            );
+            proof.verify(&key).unwrap();
+            batches[0].lock().unwrap().benchmark_photo = Some(proof);
+        };
+        let can_export = || {
+            batches[0]
+                .lock()
+                .unwrap()
+                .benchmark_photo
+                .as_ref()
+                .unwrap()
+                .can_export(0, &display)
+        };
+        install();
+        cancel_meitu_replay_slots(&replays, &batches, None, Some("run-other".into())).unwrap();
+        assert!(can_export());
+        cancel_meitu_replay_slots(&replays, &batches, Some(0), Some("run-test".into())).unwrap();
+        assert!(!can_export());
+        install();
+        cancel_meitu_replay_slots(&replays, &batches, None, None).unwrap();
+        assert!(!can_export());
+    }
 
     #[test]
     fn mediastore_exit_zero_provider_error_keeps_cleanup_unresolved() {
