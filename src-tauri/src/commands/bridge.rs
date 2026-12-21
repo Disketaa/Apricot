@@ -101,6 +101,35 @@ fn lock_system_operation(write: bool) -> Result<SystemOperationGuard, String> {
 }
 static PROJECT_RUNTIME_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
+fn wait_for_project_android_boot(adb: &Path) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    let script = "getprop sys.boot_completed; getprop dev.bootcomplete; cmd activity get-started-user-state 0";
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        let status = run_command(
+            adb_cmd(adb).args(["shell", script]),
+            remaining.min(Duration::from_secs(3)),
+        );
+        if status.success
+            && status
+                .stdout
+                .lines()
+                .map(str::trim)
+                .eq(["1", "1", "RUNNING_UNLOCKED"])
+        {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(format!(
+                "Android boot incomplete: {}",
+                describe_result(&status)
+            ));
+        }
+        std::thread::sleep(remaining.min(Duration::from_millis(500)));
+    }
+}
+
 fn android_runtime_lost(error: &str) -> bool {
     let error = error.to_ascii_lowercase();
     [
@@ -113,6 +142,8 @@ fn android_runtime_lost(error: &str) -> bool {
         "service window: deadobjectexception",
         "service activity: not found",
         "service window: not found",
+        "can't find service: activity",
+        "can't find service: window",
     ]
     .iter()
     .any(|marker| error.contains(marker))
@@ -1194,22 +1225,54 @@ pub async fn prepare_meitu_project_batch(
 
         // ADB readiness is shared by all project workers.
         ensure_adb_connected(&adb).map_err(|error| project_preparation_error("ADB", error))?;
+        wait_for_project_android_boot(&adb)
+            .map_err(|error| project_preparation_error("Android boot", error))?;
         *PROJECT_RUNTIME_ERROR.lock().map_err(|e| e.to_string())? = None;
         let partial = allow_partial.unwrap_or(false);
         let prepare_cold_probe = workers.as_slice() == [0]
             && !partial
             && cold_observation_opted_in()
             && super::benchmark_telemetry::monitored_single_worker_active();
-        prepare_worker_phase(&mut workers, &mut messages, partial, |id| {
-            project_worker_phase(id, "profile", || {
-                worker::ensure_profile(&adb)?;
-                Ok(format!(
-                    "worker_id={} user_id={} profile=ready",
-                    worker::index(),
-                    worker::user()
-                ))
+        let prepare_profiles = |workers: &mut Vec<usize>, messages: &mut Vec<String>| {
+            prepare_worker_phase(workers, messages, partial, |id| {
+                project_worker_phase(id, "profile", || {
+                    worker::ensure_profile(&adb)?;
+                    Ok(format!(
+                        "worker_id={} user_id={} profile=ready",
+                        worker::index(),
+                        worker::user()
+                    ))
+                })
             })
-        })?;
+        };
+        let requested_workers = workers.clone();
+        if let Err(error) = prepare_profiles(&mut workers, &mut messages) {
+            if !android_runtime_lost(&error) {
+                return Err(error);
+            }
+            let started = Instant::now();
+            let cause = format!("[WSA recovery] Profile preparation interrupted: {error}");
+            eprintln!("{cause}");
+            messages.push(cause);
+            let recovery = (|| {
+                ensure_adb_connected(&adb)?;
+                wait_for_project_android_boot(&adb)?;
+                *PROJECT_RUNTIME_ERROR.lock().map_err(|e| e.to_string())? = None;
+                workers = requested_workers;
+                prepare_profiles(&mut workers, &mut messages)
+            })();
+            let elapsed = started.elapsed().as_millis();
+            if let Err(failure) = recovery {
+                let detail = format!(
+                    "[WSA recovery] Failed after {elapsed} ms: {failure}; original: {error}"
+                );
+                eprintln!("{detail}");
+                return Err(detail);
+            }
+            let detail = format!("[WSA recovery] Profiles ready after {elapsed} ms");
+            eprintln!("{detail}");
+            messages.push(detail);
+        }
 
         prepare_worker_phase(&mut workers, &mut messages, partial, |id| {
             project_worker_phase(id, "session cleanup", || {
@@ -3122,7 +3185,16 @@ fn read_worker_hierarchy(
     (id, user_id, path): (u32, u32, String),
     timed: bool,
 ) -> Result<String, String> {
+    // Android registers UiAutomation system-wide, even across virtual displays.
+    static UI_AUTOMATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
     let started = Instant::now();
+    let lease = UI_AUTOMATION.lock().map_err(|e| e.to_string())?;
+    let timeout = timeout.saturating_sub(started.elapsed());
+    if timeout.is_zero() {
+        return Err(format!(
+            "worker_id={worker_id} display_id={id} UiAutomation queue timed out"
+        ));
+    }
     let mut cmd = adb_cmd(adb);
     cmd.args([
         "shell",
@@ -3138,6 +3210,7 @@ fn read_worker_hierarchy(
         cmd.arg("timed");
     }
     let result = run_command(&mut cmd, timeout);
+    drop(lease);
     if timed
         && let Some(split) = result
             .stderr
@@ -3448,18 +3521,35 @@ fn synchronous_hierarchy_and_frame<H, F>(
     (hierarchy, sample)
 }
 
+fn editor_hierarchy_failure(display: Option<u32>, error: String) -> Result<MacroEditorUi, String> {
+    // WMS can expose the editor before accessibility publishes its windows.
+    // Keep this state in the normal Loading path, never the frame-only fallback.
+    if let Some(id) = display
+        && error.lines().any(|line| {
+            line.contains("stage=dump ")
+                && line.trim_end().ends_with(&format!(
+                    "java.lang.IllegalStateException: No accessibility windows on display {id}"
+                ))
+        })
+    {
+        return Ok(MacroEditorUi::Loading);
+    }
+    Err(error)
+}
+
 fn inspect_macro_editor_ui(
     adb: &Path,
     timeout: Duration,
     worker_id: usize,
     target: Option<(u32, u32, String)>,
 ) -> (Result<MacroEditorUi, String>, Option<String>) {
+    let display = target.as_ref().map(|target| target.0);
     match target
         .ok_or_else(|| "hierarchy has no matching display".to_string())
         .and_then(|target| read_macro_editor_ui_for_target(adb, timeout, worker_id, target))
     {
         Ok(xml) => (hierarchy_ui_status(Some(&xml)), Some(xml)),
-        Err(error) => (Err(error), None),
+        Err(error) => (editor_hierarchy_failure(display, error), None),
     }
 }
 
@@ -7604,6 +7694,18 @@ mod meitu_window_tests {
         assert!(editor_sample_allowed(true, false, false, &mut error));
         assert!(editor_sample_allowed(false, false, true, &mut error));
         assert!(error.is_some());
+    }
+
+    #[test]
+    fn hierarchy_missing_windows_stays_loading_only_on_matching_display() {
+        let error = "exit=Some(137): [hierarchy.error] display_id=59 worker_id=0 user_id=0 stage=dump elapsed_ns=17153200 error=java.lang.IllegalStateException: No accessibility windows on display 59\nKilled";
+        assert!(matches!(
+            editor_hierarchy_failure(Some(59), error.into()),
+            Ok(MacroEditorUi::Loading)
+        ));
+        assert!(editor_hierarchy_failure(Some(5), error.into()).is_err());
+        assert!(editor_hierarchy_failure(None, error.into()).is_err());
+        assert!(editor_hierarchy_failure(Some(59), "timeout".into()).is_err());
     }
 
     #[test]

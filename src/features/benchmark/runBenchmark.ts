@@ -123,7 +123,7 @@ export async function runBenchmark(
         : validTemplateBatch(applyTemplate, workerCount, photoCount, referencePaths.length)))
   ) {
     throw new Error(
-      "Нужны один профиль, одно эталонное фото и полное имя шаблона. Поиск выполняется один раз."
+      "Проверьте число воркеров, исходные фото и имя шаблона. Поиск выполняется один раз."
     );
   }
   const steps = scenario ? enabledSteps(scenario) : [];
@@ -156,6 +156,7 @@ export async function runBenchmark(
   const actionTimes = new Map<number, number[]>();
   const actionParts = new Map<number, { input: number[]; delay: number[]; frame: number[] }>();
   const warnings: string[] = [];
+  const runtimeRecoveryLog: string[] = [];
   let finalTelemetry: BenchmarkTelemetry | null = null;
   const record = (worker: number, stage: string, elapsed: number) => {
     const values = timings.get(worker) ?? {};
@@ -174,6 +175,10 @@ export async function runBenchmark(
   let failedPhotos = 0;
   let activeWorkers = 0;
   let runtimeFailed = false;
+  const pendingRuntimeJobs = new Set(Array.from({ length: totalPhotos }, (_, job) => job));
+  const warmWorkers = new Set<number>();
+  const canResumeRuntime = applyTemplate && workerLimit > 1 && !distinct;
+  let runtimeRecoveryUsed = false;
   const workerCompleted = new Map<number, number>();
   const workerRecoveries = new Map<number, string[]>();
   // Phase 5.5 accounting: explicit warm counters, recovery outcomes and the
@@ -270,6 +275,7 @@ export async function runBenchmark(
     startedWorkers.push(...workerIds);
     try {
       const preparation = await prepareMeituProjectBatch(workerIds);
+      runtimeRecoveryLog.push(...preparation.filter((line) => line.startsWith("[WSA recovery]")));
       preparation.forEach(addLog);
       preparedWorkers = workerIds;
     } catch (error) {
@@ -336,7 +342,7 @@ export async function runBenchmark(
           error: null,
         });
         const openingStarted = performance.now();
-        const warm = (workerCompleted.get(worker) ?? 0) > 0;
+        const warm = warmWorkers.has(worker);
         let restarted = false;
         recoveredBeforeOpen = recoveryOutcomes.length;
         const sourcePath = jobSources[job];
@@ -390,7 +396,7 @@ export async function runBenchmark(
           activeStage = applyTemplate ? "template application" : "template inspection";
           activeStageStarted = performance.now();
           setWorkerState(worker, { stage: "running", actionName: "Проверка шаблона" });
-          const probe = await inspectMeituTemplate(templateName, runId, applyTemplate);
+          const probe = await inspectMeituTemplate(templateName, runId, applyTemplate, worker);
           if (signal.aborted) {
             markCancelled(worker);
             return false;
@@ -496,6 +502,8 @@ export async function runBenchmark(
         phases.push(`store=${Math.round(performance.now() - storeStarted)}`);
         resultPaths.push(stored);
         hostStored = true;
+        pendingRuntimeJobs.delete(job);
+        warmWorkers.add(worker);
         completed++;
         if (openingKind === "warm") successfulWarmExports++;
         const count = (workerCompleted.get(worker) ?? 0) + 1;
@@ -520,6 +528,24 @@ export async function runBenchmark(
         return true;
       } catch (error) {
         phase(activeStage, performance.now() - activeStageStarted);
+        const detail = errorMessage(error);
+        const lostRuntime =
+          detail.includes("Meitu Android runtime lost:") ||
+          (canResumeRuntime &&
+            (detail.includes("ImageReader latest channel closed") ||
+              (detail.includes("stage=connect ") &&
+                detail.includes("exit=Some(137)") &&
+                detail.includes("InvocationTargetException"))));
+        if (lostRuntime) {
+          runtimeFailed = true;
+          if (canResumeRuntime && !runtimeRecoveryUsed && !signal.aborted) {
+            runtimeRecoveryLog.push(
+              `[WSA recovery] Воркер ${worker + 1}, фото ${job + 1}, этап ${activeStage}: ${detail}`
+            );
+            return false;
+          }
+        }
+        pendingRuntimeJobs.delete(job);
         const outcome = classifyExportJobFailure(activeStage, hostStored, signal.aborted);
         if (outcome.failedExport) failedExports++;
         if (outcome.countedFailed) failedPhotos++;
@@ -527,7 +553,6 @@ export async function runBenchmark(
         if (activeStage === "opening including readiness")
           for (let i = recoveredBeforeOpen; i < recoveryOutcomes.length; i++)
             recoveryOutcomes[i].succeeded = false;
-        if (errorMessage(error).includes("Meitu Android runtime lost:")) runtimeFailed = true;
         if (outcome.pendingCleanup) {
           pendingCleanups.push({ worker, job: job + 1, error: errorMessage(error) });
           warnings.push(
@@ -561,10 +586,53 @@ export async function runBenchmark(
         reportActiveWorkers(--activeWorkers);
       }
     };
-    const runQueue = createWorkerQueue(totalPhotos, () => signal.aborted || runtimeFailed);
-    await Promise.all(
-      preparedWorkers.map((worker) => runQueuedWorker(worker, runQueue, processJob))
-    );
+    const runPendingJobs = async () => {
+      const jobs = [...pendingRuntimeJobs];
+      const runQueue = createWorkerQueue(jobs.length, () => signal.aborted || runtimeFailed);
+      let templateJobQueue = Promise.resolve();
+      await Promise.all(
+        preparedWorkers.map((worker) =>
+          runQueuedWorker(worker, runQueue, (worker, index) => {
+            const job = jobs[index];
+            if (!applyTemplate || workerLimit === 1) return processJob(worker, job);
+            const queuedAt = performance.now();
+            const result = templateJobQueue.then(() => {
+              if (runtimeFailed || signal.aborted) return false;
+              record(worker, "template job queue", performance.now() - queuedAt);
+              return processJob(worker, job);
+            });
+            templateJobQueue = result.then(
+              () => undefined,
+              () => undefined
+            );
+            return result;
+          })
+        )
+      );
+    };
+    await runPendingJobs();
+    if (canResumeRuntime && runtimeFailed && !signal.aborted && pendingRuntimeJobs.size > 0) {
+      runtimeRecoveryUsed = true;
+      const recoveryStarted = performance.now();
+      for (const worker of [...preparedWorkers].reverse()) await finishWorker(worker);
+      if (!signal.aborted) {
+        try {
+          for (const worker of preparedWorkers) finishedWorkers.delete(worker);
+          const preparation = await prepareMeituProjectBatch(preparedWorkers);
+          runtimeRecoveryLog.push(...preparation);
+          warmWorkers.clear();
+          runtimeFailed = false;
+          runtimeRecoveryLog.push(
+            `[WSA recovery] Сессии восстановлены за ${Math.round(performance.now() - recoveryStarted)} мс. Продолжаем: фото ${[...pendingRuntimeJobs].map((job) => job + 1).join(", ")}.`
+          );
+        } catch (error) {
+          failures.push(
+            `[WSA recovery] Не удалось восстановить сессии за ${Math.round(performance.now() - recoveryStarted)} мс: ${errorMessage(error)}`
+          );
+        }
+        if (!runtimeFailed && !signal.aborted) await runPendingJobs();
+      }
+    }
     if (signal.aborted) {
       for (const worker of preparedWorkers) {
         const state = workerStates.get(worker);
@@ -686,6 +754,7 @@ export async function runBenchmark(
           `Template visible on display ${probe.displayId}; bounds=${probe.bounds.join(",")}; already applied=${probe.alreadyApplied}.${probe.application ? ` Marker confirmed (${probe.application.markerMs} ms); ROI=${probe.application.roi.join(",")}; delta=${probe.application.meanDelta.toFixed(2)}; baseline=${probe.application.baselineMs} ms; settled=${probe.application.settledMs} ms.` : " No export attempted."}`
       ),
       ...resultPaths.map((path) => `Saved benchmark export: ${path}`),
+      ...runtimeRecoveryLog,
       warmExportsLine,
       ...(jobInputNames.size ? ["Input assignment (job → source):", ...inputAssignmentLines] : []),
       cleanupLine,

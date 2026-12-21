@@ -55,8 +55,10 @@ fn template_marker_state(xml: &str, title: &str, bounds: [i32; 4]) -> Result<Mar
         Ok(candidate) if candidate.bounds != bounds => {
             Err("Карточка шаблона сместилась после нажатия".into())
         }
-        Ok(candidate) if candidate.processing => Ok(MarkerState::Processing),
+        // The confirmed overlay can coexist with the progress node in the tree.
+        // Export still requires the subsequent fresh, stable photo evidence.
         Ok(candidate) if candidate.applied => Ok(MarkerState::Applied),
+        Ok(candidate) if candidate.processing => Ok(MarkerState::Processing),
         Ok(_) => Ok(MarkerState::MarkerPending),
         Err(MatchError::Missing) => Ok(MarkerState::NameMissing),
         Err(error) => Err(error_description(&error)),
@@ -68,6 +70,7 @@ struct MarkerEvidence {
     attempts: usize,
     missing_name: usize,
     pending_marker: usize,
+    processing_reads: usize,
     hierarchy_timeouts: usize,
     last: Option<MarkerState>,
 }
@@ -76,7 +79,9 @@ impl MarkerEvidence {
     fn remaining(&self, elapsed: Duration) -> Duration {
         // Keep processing inside the display's 45 s observation window,
         // reserving time for baseline and post-application verification.
-        let budget = if self.last == Some(MarkerState::Processing) {
+        // The spinner can disappear before the next tree exposes the applied marker.
+        // Keep the original processing deadline once this card has shown progress.
+        let budget = if self.processing_reads > 0 {
             Duration::from_secs(24)
         } else {
             STAGE_TIMEOUT
@@ -89,7 +94,7 @@ impl MarkerEvidence {
         match state {
             MarkerState::NameMissing => self.missing_name += 1,
             MarkerState::MarkerPending => self.pending_marker += 1,
-            MarkerState::Processing => {}
+            MarkerState::Processing => self.processing_reads += 1,
             MarkerState::Applied => return true,
         }
         false
@@ -108,11 +113,12 @@ impl MarkerEvidence {
             None => "нет валидного снимка иерархии",
         };
         format!(
-            "{last}; elapsed={} ms; reads={}; name_missing={}; marker_pending={}; hierarchy_timeouts={}",
+            "{last}; elapsed={} ms; reads={}; name_missing={}; marker_pending={}; processing_reads={}; hierarchy_timeouts={}",
             elapsed.as_millis(),
             self.attempts,
             self.missing_name,
             self.pending_marker,
+            self.processing_reads,
             self.hierarchy_timeouts
         )
     }
@@ -148,8 +154,14 @@ impl Probe<'_> {
 
     fn hierarchy(&self, timeout: Duration) -> Result<String, String> {
         self.check()?;
-        let xml = read_worker_hierarchy(self.adb, timeout, 0, self.target.clone(), true)
-            .map_err(project_command_error)?;
+        let xml = read_worker_hierarchy(
+            self.adb,
+            timeout,
+            worker::index(),
+            self.target.clone(),
+            true,
+        )
+        .map_err(project_command_error)?;
         self.check()?;
         Ok(xml)
     }
@@ -785,23 +797,37 @@ fn discover(xml: &str, template_name: &str) -> Result<Navigation, MatchError> {
     find_control(xml, &["Ретушь", "Retouch"], EDITOR_FRAME).map(Navigation::Retouch)
 }
 
-/// Benchmark only. Optional application is gated by fresh visual evidence;
+fn valid_template_target(
+    worker_id: usize,
+    user: u32,
+    display: u32,
+    owner: u32,
+    apply: bool,
+) -> bool {
+    display != 0
+        && user == owner
+        && match worker_id {
+            0 => user == 0,
+            1 | 2 => apply && user != 0,
+            _ => false,
+        }
+}
+
+/// Benchmark only. Optional application is gated by fresh visual evidence.
 /// Save and export use the separate benchmark pipeline.
 #[tauri::command]
 pub async fn inspect_meitu_template(
     template_name: String,
     run_id: String,
     apply: bool,
+    worker_id: Option<usize>,
 ) -> Result<MeituTemplateProbe, String> {
     if template_name.trim().is_empty() || template_name.len() > MAX_TITLE_BYTES {
         return Err("Meitu: недопустимое имя шаблона".into());
     }
     tauri::async_runtime::spawn_blocking(move || {
-        let _scope = worker::enter_project(Some(0))?;
+        let _scope = worker::enter_project(worker_id)?;
         worker::require_profile()?;
-        if worker::index() != 0 || worker::user() != 0 {
-            return Err("Meitu: доступен только основной профиль u0".into());
-        }
         let _operation = worker::operation(&MEITU_OPERATION)
             .try_lock().map_err(|_| "Meitu: другая операция уже запущена")?;
         let _system = PROJECT_SYSTEM_OPERATION.try_read()
@@ -812,8 +838,8 @@ pub async fn inspect_meitu_template(
             return Err("Meitu: эталонное фото ещё не открыто".into());
         }
         let target = hierarchy_target().ok_or("Meitu: нет дерева для виртуального дисплея")?;
-        if target.0 == 0 || target.1 != 0 {
-            return Err("Meitu: дерево не относится к виртуальному дисплею u0".into());
+        if !valid_template_target(worker::index(), worker::user(), target.0, target.1, apply) {
+            return Err("Meitu: недопустимый профиль или виртуальный дисплей для шаблона".into());
         }
         let binding = {
             let batch = project_batch().lock().map_err(|e| e.to_string())?;
@@ -893,6 +919,17 @@ pub async fn inspect_meitu_template(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn template_probe_requires_own_virtual_display() {
+        assert!(valid_template_target(0, 0, 8, 0, false));
+        assert!(valid_template_target(1, 10, 9, 10, true));
+        assert!(valid_template_target(2, 11, 10, 11, true));
+        assert!(!valid_template_target(1, 10, 9, 11, true));
+        assert!(!valid_template_target(1, 10, 0, 10, true));
+        assert!(!valid_template_target(1, 0, 9, 0, true));
+        assert!(!valid_template_target(2, 11, 10, 11, false));
+    }
 
     #[test]
     fn distinct_sample_rejects_other_image_and_accepts_fresh_matching_roi() {
@@ -1182,12 +1219,18 @@ mod tests {
         let busy = r#"<node resource-id="com.mt.mtxx.mtxx:id/progress_bar" class="android.widget.ProgressBar" package="com.mt.mtxx.mtxx" enabled="true" clickable="false" bounds="[70,641][114,685]"/>"#;
         let processing = exact_without_marker.replacen("</node>", &format!("{busy}</node>"), 1);
         assert_eq!(check(&processing), Ok(MarkerState::Processing));
+        let applied_with_progress = recovered.replacen("</node>", &format!("{busy}</node>"), 1);
+        assert_eq!(check(&applied_with_progress), Ok(MarkerState::Applied));
         let mut active = MarkerEvidence::default();
         assert!(!active.record(MarkerState::Processing));
         assert!(!active.remaining(STAGE_TIMEOUT).is_zero());
         assert!(active.remaining(Duration::from_secs(24)).is_zero());
         assert!(!active.record(MarkerState::MarkerPending));
-        assert!(active.remaining(STAGE_TIMEOUT).is_zero());
+        assert_eq!(
+            active.remaining(Duration::from_millis(10_384)),
+            Duration::from_millis(13_616)
+        );
+        assert!(active.remaining(Duration::from_secs(24)).is_zero());
         let mut poll = MarkerEvidence::default();
         for xml in [&exact_without_marker, &transient, &transient] {
             poll.attempts += 1;

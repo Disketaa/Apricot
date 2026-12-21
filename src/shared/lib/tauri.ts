@@ -164,8 +164,18 @@ export interface MeituTemplateProbe {
   application: TemplateApplication | null;
 }
 
-export const inspectMeituTemplate = (templateName: string, runId: string, apply = false) =>
-  loggedInvoke<MeituTemplateProbe>("inspect_meitu_template", { templateName, runId, apply });
+export const inspectMeituTemplate = (
+  templateName: string,
+  runId: string,
+  apply = false,
+  workerId = 0
+) =>
+  loggedInvoke<MeituTemplateProbe>("inspect_meitu_template", {
+    templateName,
+    runId,
+    apply,
+    workerId,
+  });
 
 export async function saveMeituPhoto(
   projectScenario = false,

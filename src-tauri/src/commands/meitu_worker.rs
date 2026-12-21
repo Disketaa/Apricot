@@ -258,8 +258,19 @@ pub(super) fn ensure_profile(adb: &Path) -> Result<(), String> {
         id
     };
     let id_text = id.to_string();
-    command(adb, &["shell", "am", "start-user", "-w", &id_text])
-        .map_err(|error| format!("start Android user {id}: {error}"))?;
+    let stopped = command(
+        adb,
+        &["shell", "cmd", "activity", "is-user-stopped", &id_text],
+    )
+    .map_err(|error| format!("read Android user {id} state: {error}"))?;
+    match stopped.trim() {
+        "true" => {
+            command(adb, &["shell", "am", "start-user", "-w", &id_text])
+                .map_err(|error| format!("start Android user {id}: {error}"))?;
+        }
+        "false" => {}
+        _ => return Err(format!("Unexpected Android user {id} state: {stopped}")),
+    }
     let installed = command(
         adb,
         &[

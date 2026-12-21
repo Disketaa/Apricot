@@ -2,7 +2,7 @@ import {
   type BenchmarkChoice,
   BenchmarkChoicePicker,
 } from "@features/benchmark/BenchmarkChoicePicker";
-import { resolveBenchmarkInputs } from "@features/benchmark/benchmarkInputs";
+import { MAX_TEMPLATE_WORKERS, resolveBenchmarkInputs } from "@features/benchmark/benchmarkInputs";
 import {
   type BenchmarkRunResult,
   type BenchmarkWorkerState,
@@ -113,7 +113,9 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
   const [referencePath, setReferencePath] = useState<string | null>(null);
   const [extraSourcePaths, setExtraSourcePaths] = useState<string[]>([]);
   const [referenceError, setReferenceError] = useState("");
-  const [workerCount, setWorkerCount] = useState(loadWorkerCount);
+  const [scenarioWorkers, setScenarioWorkers] = useState(loadWorkerCount);
+  const [templateWorkers, setTemplateWorkers] = useState(1);
+  const workerCount = templateMode ? templateWorkers : scenarioWorkers;
   const [photoCount, setPhotoCount] = useState(1);
   const [running, setRunning] = useState(false);
   const [activeWorkers, setActiveWorkers] = useState(0);
@@ -163,7 +165,7 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
     void runBenchmark(
       target,
       inputPaths,
-      templateMode ? 1 : workerCount,
+      templateMode && (!applyTemplate || distinct) ? 1 : workerCount,
       distinct ? 4 : templateMode && !applyTemplate ? 1 : photoCount,
       controller.signal,
       setActiveWorkers,
@@ -232,8 +234,8 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
   };
 
   useEffect(() => {
-    saveWorkerCount(workerCount);
-  }, [workerCount]);
+    saveWorkerCount(scenarioWorkers);
+  }, [scenarioWorkers]);
 
   useEffect(() => {
     let active = true;
@@ -280,7 +282,7 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
     Boolean((templateMode ? selectedTemplate : scenarioId) && referencePath) &&
     !processing &&
     !running;
-  const previewWorkerCount = templateMode ? 1 : workerCount;
+  const previewWorkerCount = workerCount;
   const controlsDisabled = processing || running;
   const referenceSrc = referencePath ? convertFileSrc(referencePath) : null;
   const modeSummary = showingRun ? summary : "";
@@ -289,7 +291,7 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
     modeSummary ||
     (templateMode
       ? running
-        ? `Фото обработано: ${workerStates[0]?.completedPhotos ?? 0}`
+        ? `Фото обработано: ${workerStates.reduce((sum, state) => sum + state.completedPhotos, 0)} · активных воркеров ${activeWorkers}`
         : !referencePath
           ? referenceError
             ? "Нет эталонного фото. Добавьте его в «Сценариях»."
@@ -328,7 +330,7 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
             </h1>
             <p className="mt-2 text-sm text-white/45">
               {templateMode
-                ? "Примените шаблон к серии фото в основном профиле Meitu."
+                ? "Примените шаблон к серии фото в нескольких профилях Meitu."
                 : "Выберите сценарий и запустите замер на эталонном фото с несколькими профилями Meitu."}
             </p>
           </div>
@@ -386,7 +388,7 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
                 />
                 {distinctInputs && (
                   <StudioButton
-                    label="Тест: применить к 4 выбранным JPEG"
+                    label="Тест: 4 выбранных JPEG · 1 воркер"
                     variant="secondary"
                     disabled={controlsDisabled || pickingDistinct || !selectedTemplate}
                     onClick={() => start(true, distinctInputs)}
@@ -483,9 +485,9 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
                   label="Воркеры"
                   value={previewWorkerCount}
                   min={1}
-                  max={MAX_MEITU_WORKERS}
+                  max={templateMode ? MAX_TEMPLATE_WORKERS : MAX_MEITU_WORKERS}
                   step={1}
-                  disabled={controlsDisabled || templateMode}
+                  disabled={controlsDisabled}
                   inline={{
                     icon: (
                       <WorkerIcon
@@ -498,7 +500,7 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
                     text: String(previewWorkerCount),
                     title: "Воркеры: тяните вверх или вниз",
                   }}
-                  onChange={setWorkerCount}
+                  onChange={templateMode ? setTemplateWorkers : setScenarioWorkers}
                 />
               </div>
             </div>
