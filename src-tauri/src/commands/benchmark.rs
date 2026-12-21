@@ -34,7 +34,12 @@ pub async fn store_benchmark_export(
             .and_then(|ext| ext.to_str())
             .unwrap_or("jpg");
         let target = directory.join(format!("job_{job_id}_worker_{worker}.{extension}"));
+        let store_started = std::time::Instant::now();
         store_output(source_path, &target)?;
+        eprintln!(
+            "[export.store.split] host_store_us={}",
+            store_started.elapsed().as_micros(),
+        );
         Ok(target.to_string_lossy().into_owned())
     })
     .await

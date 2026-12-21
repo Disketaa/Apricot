@@ -1135,6 +1135,7 @@ pub async fn confirm_meitu_project_export(
             if batch.save_attempt.is_some() {
                 return Err("Meitu: no verified export to confirm".into());
             }
+            let confirm_started = Instant::now();
             let export_path = batch.export.clone();
 
             // The frontend reports the host destination for the stored
@@ -1193,6 +1194,8 @@ pub async fn confirm_meitu_project_export(
             } else if host_stored.unwrap_or(false) {
                 batch.mark_host_stored();
             }
+            let verify_and_mark_us = confirm_started.elapsed().as_micros();
+            let deferred_started = Instant::now();
             let confirmed =
                 confirm_pending_export_with(&mut batch, &worker::storage(), |remote| {
                     // Persist the verified-host + deletion-deferred state BEFORE
@@ -1233,6 +1236,11 @@ pub async fn confirm_meitu_project_export(
                     Ok(())
                 })?;
             eprintln!("[audit] photo.confirm_ms={}", confirmed);
+            eprintln!(
+                "[export.confirm.split] verify_and_mark_us={verify_and_mark_us} defer_us={} total_us={}",
+                deferred_started.elapsed().as_micros(),
+                confirm_started.elapsed().as_micros(),
+            );
             Ok(())
         })();
         result.map_err(|error| {
@@ -3503,6 +3511,7 @@ fn save_project_scenario_photo(
                 // any later point leaves a durable record of the Android
                 // export. The entry is retired only after verified host
                 // persistence and Android-side removal.
+                let journal_started = Instant::now();
                 if let Ok(root) = crate::commands::projects::root() {
                     storage_hygiene::record_export_journal(
                         &root,
@@ -3519,6 +3528,7 @@ fn save_project_scenario_photo(
                     )
                     .map_err(|error| format!("Export journal write failed: {error}"))?;
                 }
+                let journal_us = journal_started.elapsed().as_micros();
                 eprintln!(
                     "[audit] {} export.save_and_wait_ms={}",
                     worker_context(),
@@ -3541,7 +3551,9 @@ fn save_project_scenario_photo(
                 let mut pull = adb_cmd(adb);
                 pull.args(["pull", staged.as_deref().unwrap_or(remote)])
                     .arg(&local);
+                let adb_pull_started = Instant::now();
                 let result = run_command(&mut pull, Duration::from_secs(30));
+                let adb_pull_us = adb_pull_started.elapsed().as_micros();
                 if let Some(stage) = staged
                     && let Err(error) = remove_android_file(adb, &stage)
                 {
@@ -3550,10 +3562,16 @@ fn save_project_scenario_photo(
                         worker_context()
                     );
                 }
-                if result.success
-                    && std::fs::metadata(&local).is_ok_and(|metadata| metadata.len() == size)
-                    && image::open(&local).is_ok()
-                {
+                let metadata_started = Instant::now();
+                let size_matches = result.success
+                    && std::fs::metadata(&local).is_ok_and(|metadata| metadata.len() == size);
+                let metadata_us = metadata_started.elapsed().as_micros();
+                let decode_started = Instant::now();
+                if size_matches && image::open(&local).is_ok() {
+                    let decode_us = decode_started.elapsed().as_micros();
+                    eprintln!(
+                        "[export.pull.split] journal_us={journal_us} adb_pull_us={adb_pull_us} metadata_us={metadata_us} full_decode_us={decode_us}"
+                    );
                     eprintln!(
                         "[audit] {} export.pull_and_validate_ms={} export.total_ms={}",
                         worker_context(),
