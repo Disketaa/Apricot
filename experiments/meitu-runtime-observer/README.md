@@ -88,3 +88,22 @@ The published [Android server startup](https://github.com/frida/frida-core/blob/
 **Separate lab lane:** only the existing WSA ADB device was online. No installed local Android Emulator or configured AVD was found at standard or PATH locations. The recommended first lab for the stock app is a separate ARM64 phone with the normal distribution, a synthetic JPEG, and a disposable preset, without transferring WSA data or credentials. This validates app behavior, not x86 translation or WSA timings. On a suitable host, a Google Play x86-64 API 33 AVD is a fallback, but the currently observed PC is below the published Windows CPU/VRAM minimum for Studio + Emulator; ARM translation behavior also need not match WSA. The stock package is not debuggable, and a separate device does not grant attach permission: for method-level observation use a vendor-authorized debug/instrumented build or compatible endpoint that is already supported. No second VM or device was started, no Frida server setup, and no security or network changes. [Google Emulator requirements](https://developer.android.com/studio/install#windows) · [AVDs](https://developer.android.com/studio/run/managing-avds) · [Supported Android debugging](https://developer.android.com/studio/debug).
 
 Removed the isolated host scratch (428 MB) including the APK, tools and decompiled classes. No raw APK, app source, user data or production code was committed.
+
+## Targeted ApplyState runtime test: run-mxxarciz
+
+**Negative for the tested Logcat signal.** One worker, one bundled test JPEG, profile 0, display 2, “Молочный тон”, ordinary template application and export on the unchanged executable (reported base `68b7df8ba703`, working-tree qualification retained). No retry, rebuild, Frida, APK edit, security change, or new emulator.
+
+The exact `ToolMainView:V *:S` tag stream started at host UTC 13:15:00.427. The `--pid=5756` stream started at host UTC 13:15:17.987, before the editor first-display event and well before template application; the simultaneous host probe reported guest epoch 1797858917.642250200. The same Android boot records profile-0 PID 5756 process start at guest epoch 1797858916.836, first display of `IMGMainActivity` at 1797858920.630 and normal scoped process stop at 1797858964.167. Both live streams closed at host UTC 13:17:32, with **zero** matching tag lines. A separate exact-PID buffer read immediately after export also returned zero tag lines. No `ApplyState`, `SUCCESS` or status code was observable in this run.
+
+| Point | Evidence |
+| --- | --- |
+| Template tap | Exact wall-time not recorded. Apricot began waiting on the marker after its tap command returned. |
+| Applied marker | Confirmed after 11.602 s of marker waiting. This is Apricot's selected-card observation, not an internal Meitu transition. |
+| Loader disappearance | No independently timestamped observation captured. |
+| Ready preview | Apricot confirmed fresh changed/stable ROI over 0.444 s after marker confirmation; ROI delta 10.29. First actually ready frame could have been earlier. |
+| Saved JPEG | File last-write host UTC 13:16:03.671. Apricot save/transfer/store 6.461 s, confirmation 0.010 s. |
+| End-to-end | 85.58 s, 1/1 saved, no recovery, warnings, failures or pending cleanup. |
+
+Both this output and the previously validated run-mxx9zal1 output were decoded locally at 1919 × 2560. **All 4,912,640 decoded RGB pixels match exactly.** The JPEG files are not byte-identical. No photos or raw user logs were published.
+
+The static state machine still exists, but this release did not expose a usable signal through the tested logging path in this attempt. That does not establish that the internal state is absent or never emitted. No change to hierarchy, visual waits, or Save is justified by this result. The experiment stopped after this single run.
