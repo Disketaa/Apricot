@@ -11,8 +11,10 @@ import {
   confirmMeituProjectExport,
   type DeferredCleanupReport,
   finishMeituProjectBatch,
+  inspectMeituTemplate,
   MAX_MEITU_WORKERS,
   type MeituMacroStep,
+  type MeituTemplateProbe,
   prepareMeituProjectBatch,
   type ReplayInputDispatch,
   replayMeituMacro,
@@ -32,6 +34,7 @@ export interface BenchmarkRunResult {
   failures: string[];
   cancelled: boolean;
   resultPaths: string[];
+  templateProbe?: MeituTemplateProbe;
 }
 
 export type BenchmarkWorkerStage =
@@ -39,6 +42,7 @@ export type BenchmarkWorkerStage =
   | "opening"
   | "ready"
   | "running"
+  | "diagnosed"
   | "exporting"
   | "confirming"
   | "completed"
@@ -81,7 +85,7 @@ function actionLabel(step: MeituMacroStep): { type: string; name: string } {
 }
 
 export async function runBenchmark(
-  scenario: NamedMacro,
+  target: { kind: "scenario"; scenario: NamedMacro } | { kind: "templateProbe"; meituName: string },
   referencePaths: string[],
   workerCount: number,
   photoCount: number,
@@ -96,11 +100,23 @@ export async function runBenchmark(
   if (isProcessing || isUpdatingPhotos) {
     throw new Error("Сейчас нельзя запустить замер: идёт обработка или запись сценария.");
   }
-  const steps = enabledSteps(scenario);
-  if (!steps.length || steps.length > 200) {
+  const templateName = target.kind === "templateProbe" ? target.meituName : undefined;
+  const scenario = target.kind === "scenario" ? target.scenario : null;
+  if (
+    templateName !== undefined &&
+    (!templateName.trim() ||
+      new TextEncoder().encode(templateName).length > 1024 ||
+      workerCount !== 1 ||
+      photoCount !== 1 ||
+      referencePaths.length !== 1)
+  ) {
+    throw new Error("Проверка шаблона требует один профиль, одно эталонное фото и полное имя.");
+  }
+  const steps = scenario ? enabledSteps(scenario) : [];
+  if (scenario && (!steps.length || steps.length > 200)) {
     throw new Error(`«${scenario.name}»: нужно от 1 до 200 включённых действий.`);
   }
-  if (!scenario.width || !scenario.height) {
+  if (scenario && (!scenario.width || !scenario.height)) {
     throw new Error(`«${scenario.name}»: запишите сценарий в редакторе.`);
   }
   const totalPhotos = Math.min(100, Math.max(1, Math.floor(photoCount) || 1));
@@ -117,7 +133,8 @@ export async function runBenchmark(
     totalPhotos
   );
   const runId = `run-${Date.now().toString(36)}`;
-  const snapshot = { steps, width: scenario.width, height: scenario.height };
+  const snapshot = { steps, width: scenario?.width ?? 0, height: scenario?.height ?? 0 };
+  const templateProbes: MeituTemplateProbe[] = [];
   const runStarted = performance.now();
   const timings = new Map<number, Record<string, number[]>>();
   const actionStarts = new Map<string, number>();
@@ -268,7 +285,12 @@ export async function runBenchmark(
     // Independent per-worker pipelines: each worker opens its photo, waits
     // only for its own editor readiness, then replays and exports. No global
     // opened/ready barrier — a ready worker starts replaying immediately.
-    setStage(`Выполнение сценария: воркеров ${preparedWorkers.length}…`, 40);
+    setStage(
+      templateName === undefined
+        ? `Выполнение сценария: воркеров ${preparedWorkers.length}…`
+        : "Проверка шаблона Meitu…",
+      40
+    );
 
     const processJob = async (worker: number, job: number): Promise<boolean> => {
       reportActiveWorkers(++activeWorkers);
@@ -328,6 +350,21 @@ export async function runBenchmark(
           return false;
         }
         setWorkerState(worker, { stage: "ready" });
+        if (templateName !== undefined) {
+          activeStage = "template inspection";
+          activeStageStarted = performance.now();
+          setWorkerState(worker, { stage: "running", actionName: "Проверка шаблона" });
+          const probe = await inspectMeituTemplate(templateName, runId);
+          if (signal.aborted) {
+            markCancelled(worker);
+            return false;
+          }
+          templateProbes.push(probe);
+          record(worker, activeStage, performance.now() - activeStageStarted);
+          setWorkerState(worker, { stage: "diagnosed", finishedAt: Date.now() });
+          // This path proves visible identity only. It must never enter Save.
+          return false;
+        }
         setWorkerState(worker, { stage: "running", actionIndex: 0 });
         const replayStarted = performance.now();
         activeStage = "replay";
@@ -476,7 +513,10 @@ export async function runBenchmark(
     if (signal.aborted) {
       for (const worker of preparedWorkers) {
         const state = workerStates.get(worker);
-        if (state && !["completed", "cleanupPending", "failed", "cancelled"].includes(state.stage))
+        if (
+          state &&
+          !["diagnosed", "completed", "cleanupPending", "failed", "cancelled"].includes(state.stage)
+        )
           markCancelled(worker);
       }
     }
@@ -551,13 +591,16 @@ export async function runBenchmark(
       jobsBySource,
       ([source, jobs]) => `  ${source}: jobs ${jobs.join(", ")}`
     );
-    const cleanupLine = pendingCleanups.length
-      ? `Android cleanup pending: ${pendingCleanups.length} (` +
-        pendingCleanups
-          .map((entry) => `worker ${entry.worker + 1}, photo ${entry.job}`)
-          .join("; ") +
-        `)`
-      : "Android cleanup: all confirmed";
+    const cleanupLine =
+      templateName !== undefined
+        ? "Diagnostic only: no export attempted"
+        : pendingCleanups.length
+          ? `Android cleanup pending: ${pendingCleanups.length} (` +
+            pendingCleanups
+              .map((entry) => `worker ${entry.worker + 1}, photo ${entry.job}`)
+              .join("; ") +
+            `)`
+          : "Android cleanup: all confirmed";
     // Deferred storage cleanup at the global run boundary: scheduled vs
     // failed are reported separately, and its time is part of the total
     // elapsed above (it runs before the elapsed snapshot).
@@ -577,7 +620,11 @@ export async function runBenchmark(
     const lines = [
       `Apricot benchmark ${runId}`,
       `Build base commit: ${import.meta.env.VITE_APRICOT_COMMIT} (working tree may contain changes)`,
-      `Workers: ${workerLimit}; photos: ${totalPhotos}; scenario: ${scenario.name}; monitoring: ${monitoring ? "on" : "off"}`,
+      `Workers: ${workerLimit}; photos: ${totalPhotos}; ${scenario ? `scenario: ${scenario.name}` : `template inspection: ${templateName}`}; monitoring: ${monitoring ? "on" : "off"}`,
+      ...templateProbes.map(
+        (probe) =>
+          `Template visible on display ${probe.displayId}; bounds=${probe.bounds.join(",")}; already applied=${probe.alreadyApplied}; no exports attempted.`
+      ),
       warmExportsLine,
       ...(jobInputNames.size ? ["Input assignment (job → source):", ...inputAssignmentLines] : []),
       cleanupLine,
@@ -638,5 +685,6 @@ export async function runBenchmark(
     failures,
     cancelled: signal.aborted,
     resultPaths,
+    templateProbe: templateProbes[0],
   };
 }

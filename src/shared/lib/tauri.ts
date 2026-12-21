@@ -118,6 +118,15 @@ export async function applyMeituAuto(params: MeituAutoParams): Promise<MeituProc
   return loggedInvoke<MeituProcessResult>("apply_meitu_auto", { ...params });
 }
 
+export interface MeituTemplateProbe {
+  displayId: number;
+  bounds: [number, number, number, number];
+  alreadyApplied: boolean;
+}
+
+export const inspectMeituTemplate = (templateName: string, runId: string) =>
+  loggedInvoke<MeituTemplateProbe>("inspect_meitu_template", { templateName, runId });
+
 export async function saveMeituPhoto(
   projectScenario = false,
   projectWorker?: number

@@ -1,3 +1,6 @@
+#[path = "meitu_template_probe.rs"]
+pub(crate) mod meitu_template_probe;
+
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::{Duration, Instant};

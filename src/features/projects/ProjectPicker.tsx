@@ -1,5 +1,9 @@
 import { BenchmarkWorkspace } from "@features/benchmark/BenchmarkWorkspace";
-import { MeituMacroPanel } from "@features/meitu/MeituMacroPanel";
+import { MeituTemplatesWorkspace } from "@features/meitu-templates/MeituTemplatesWorkspace";
+import {
+  type MeituTemplateBinding,
+  readMeituTemplateBindings,
+} from "@features/meitu-templates/templateBindings";
 import { createProject, deleteProject, listProjects, openMeituConsent } from "@shared/lib/tauri";
 import type { Project } from "@shared/types";
 import {
@@ -7,16 +11,24 @@ import {
   StudioConfirmDialog,
   StudioGalleryItem,
   StudioGalleryPage,
-  StudioScreenTransition,
 } from "@shared/ui";
 import { getVersion } from "@tauri-apps/api/app";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { ArrowLeft, Clock, FlaskConical, FolderOpen, MousePointerClick } from "lucide-react";
+import {
+  ArrowLeft,
+  Clock,
+  FlaskConical,
+  FolderOpen,
+  Layers,
+  MousePointerClick,
+} from "lucide-react";
 import React, { useEffect, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
 
 import apricotLogo from "../../../src-tauri/icons/128x128.png";
+
+const WORKSPACE_ENTRY = "h-full motion-safe:animate-[screen-enter_180ms_ease-out_both]";
 
 const MEITU_PROFILES = [
   { worker: 0, label: "Открыть профиль 1 (владелец)" },
@@ -25,7 +37,18 @@ const MEITU_PROFILES = [
 ];
 
 export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) => {
-  const [tab, setTab] = useState<"projects" | "macros" | "benchmark">("projects");
+  const [tab, setTab] = useState<"projects" | "templates" | "benchmark">("projects");
+  const [benchmarkVisited, setBenchmarkVisited] = useState(false);
+  const [templateCatalog, setTemplateCatalog] = useState<{
+    bindings: MeituTemplateBinding[];
+    error: string;
+  }>(() => {
+    try {
+      return { bindings: readMeituTemplateBindings(), error: "" };
+    } catch (error) {
+      return { bindings: [], error: error instanceof Error ? error.message : String(error) };
+    }
+  });
   const processing = useEditorStore((state) => state.isProcessing);
   const [projects, setProjects] = useState<Project[]>([]);
   const [deleting, setDeleting] = useState<Project | null>(null);
@@ -36,13 +59,14 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
   const [loading, setLoading] = useState(true);
   const [version, setVersion] = useState("");
   const [openingMeitu, setOpeningMeitu] = useState(false);
+  const [meituError, setMeituError] = useState("");
   const openMeitu = async (profileWorker: number) => {
     setOpeningMeitu(true);
-    setError("");
+    setMeituError("");
     try {
       await openMeituConsent(profileWorker);
     } catch (e) {
-      setError(String(e));
+      setMeituError(String(e));
     } finally {
       setOpeningMeitu(false);
     }
@@ -126,12 +150,20 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
             onClick={() => setTab("projects")}
           />
           <StudioButton
+            icon={Layers}
+            label="Шаблоны"
+            variant="secondary"
+            active={tab === "templates"}
+            alignLeft
+            disabled={processing}
+            onClick={() => setTab("templates")}
+          />
+          <StudioButton
             icon={MousePointerClick}
             label="Сценарии"
             variant="secondary"
-            active={tab === "macros"}
             alignLeft
-            onClick={() => setTab("macros")}
+            disabled
           />
           <StudioButton
             icon={FlaskConical}
@@ -140,7 +172,10 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
             active={tab === "benchmark"}
             alignLeft
             disabled={processing}
-            onClick={() => setTab("benchmark")}
+            onClick={() => {
+              setBenchmarkVisited(true);
+              setTab("benchmark");
+            }}
           />
         </div>
         <hr className="my-4 border-white/[0.08]" />
@@ -158,6 +193,11 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
               onClick={() => void openMeitu(worker)}
             />
           ))}
+          {meituError ? (
+            <p className="text-xs text-red-400" role="alert">
+              {meituError}
+            </p>
+          ) : null}
         </div>
         {current && (
           <div className="mt-auto flex flex-col gap-2">
@@ -178,12 +218,26 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
         )}
       </aside>
       <section className="min-w-0 flex-1 overflow-y-auto px-6 py-12">
-        <StudioScreenTransition screenKey={tab} className="h-full">
-          {tab === "benchmark" ? (
-            <BenchmarkWorkspace />
-          ) : tab === "macros" ? (
-            <MeituMacroPanel />
-          ) : (
+        <div
+          hidden={tab !== "benchmark"}
+          className={tab === "benchmark" ? WORKSPACE_ENTRY : "h-full"}
+        >
+          {benchmarkVisited ? <BenchmarkWorkspace templates={templateCatalog.bindings} /> : null}
+        </div>
+        {tab === "templates" ? (
+          <div className={WORKSPACE_ENTRY}>
+            <MeituTemplatesWorkspace
+              bindings={templateCatalog.bindings}
+              catalogError={templateCatalog.error}
+              openingMeitu={openingMeitu}
+              disabled={processing}
+              onOpenMeitu={() => void openMeitu(0)}
+              onBindingsChange={(bindings) => setTemplateCatalog({ bindings, error: "" })}
+            />
+          </div>
+        ) : null}
+        {tab === "projects" ? (
+          <div className={WORKSPACE_ENTRY}>
             <StudioGalleryPage
               eyebrow="APRICOT / ПРОЕКТЫ"
               title="Ваши проекты"
@@ -232,8 +286,8 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
                 />
               ))}
             </StudioGalleryPage>
-          )}
-        </StudioScreenTransition>
+          </div>
+        ) : null}
       </section>
     </main>
   );

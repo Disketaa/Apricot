@@ -1,3 +1,7 @@
+import {
+  type BenchmarkChoice,
+  BenchmarkChoicePicker,
+} from "@features/benchmark/BenchmarkChoicePicker";
 import { resolveBenchmarkInputs } from "@features/benchmark/benchmarkInputs";
 import {
   type BenchmarkRunResult,
@@ -7,6 +11,8 @@ import {
 import { MACRO_ICONS, resolveMacroAppearance } from "@features/macro-appearance/macroAppearance";
 import { loadMacros } from "@features/meitu/macroModel";
 import { Area } from "@features/meitu/WaitEditor";
+import type { MeituTemplateBinding } from "@features/meitu-templates/templateBindings";
+import { WORKER_ANIMALS } from "@features/project-macros/ProjectApplyAction";
 import {
   type BenchmarkTelemetry,
   getBenchmarkPreviewFrame,
@@ -16,22 +22,29 @@ import {
   sampleBenchmarkTelemetry,
 } from "@shared/lib/tauri";
 import { useCopyReport } from "@shared/lib/useCopyReport";
-import { studioAccentStyle } from "@shared/tokens/studioAccent";
+import { STUDIO_ACCENTS } from "@shared/tokens/studioAccent";
 import {
   StudioButton,
   StudioIconButton,
-  StudioSection,
-  StudioSlider,
+  StudioKnob,
+  StudioSegmentedControl,
   StudioToggle,
 } from "@shared/ui";
 import { StudioInputAnimation } from "@shared/ui/StudioImageSurface";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { Play, Plus, Smartphone, Square, X } from "lucide-react";
+import { Check, Copy, Images, Layers, Play, Plus, Smartphone, Square, X } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
 
 const WORKERS_STORAGE_KEY = "apricot.benchmarkWorkers";
+const MODE_ENTRY =
+  "motion-safe:animate-[screen-enter_180ms_ease-out_both] motion-safe:translate-y-0 motion-safe:transition-[translate] motion-safe:duration-180 motion-safe:ease-out motion-safe:starting:translate-y-1";
+type BenchmarkMode = "scenarios" | "templates";
+const BENCHMARK_MODES: { value: BenchmarkMode; label: string }[] = [
+  { value: "scenarios", label: "Сценарии" },
+  { value: "templates", label: "Шаблоны" },
+];
 // Actual Android frame aspect ratio of the Meitu worker display.
 const FRAME_ASPECT = "aspect-[374/806]";
 
@@ -82,8 +95,14 @@ const formatTelemetry = (telemetry: BenchmarkTelemetry): string =>
   ` · ${telemetry.elapsedSeconds.toFixed(0)} с · ${telemetry.completedExports} фото · ` +
   `${telemetry.photosPerMinute.toFixed(1)} фото/мин`;
 
-export function BenchmarkWorkspace() {
+export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBinding[] }) {
   const processing = useEditorStore((state) => state.isProcessing);
+  const [mode, setMode] = useState<BenchmarkMode>("scenarios");
+  const [templateId, setTemplateId] = useState<string | null>(null);
+  const templateMode = mode === "templates";
+  const selectedTemplate = templates.find((item) => item.id === templateId);
+  const [runMode, setRunMode] = useState<BenchmarkMode>("scenarios");
+  const showingRun = runMode === mode;
   const [scenarios] = useState(loadMacros);
   const [scenarioId, setScenarioId] = useState<string | null>(null);
   const [referencePath, setReferencePath] = useState<string | null>(null);
@@ -107,9 +126,19 @@ export function BenchmarkWorkspace() {
   const previewCanvases = useRef(new Map<number, HTMLCanvasElement>());
 
   const start = () => {
+    if (processing || !referencePath || abortRef.current) return;
     const scenario = scenarios.find((item) => item.id === scenarioId);
-    if (!scenario || !referencePath || abortRef.current) return;
-    const inputPaths = resolveBenchmarkInputs(referencePath, extraSourcePaths);
+    const target = templateMode
+      ? selectedTemplate && {
+          kind: "templateProbe" as const,
+          meituName: selectedTemplate.meituName,
+        }
+      : scenario && { kind: "scenario" as const, scenario };
+    if (!target) return;
+    const inputPaths = templateMode
+      ? [referencePath]
+      : resolveBenchmarkInputs(referencePath, extraSourcePaths);
+    setRunMode(mode);
     const controller = new AbortController();
     abortRef.current = controller;
     setRunning(true);
@@ -122,10 +151,10 @@ export function BenchmarkWorkspace() {
     setEnlargedWorker(null);
     setRunKey((key) => key + 1);
     void runBenchmark(
-      scenario,
+      target,
       inputPaths,
-      workerCount,
-      photoCount,
+      templateMode ? 1 : workerCount,
+      templateMode ? 1 : photoCount,
       controller.signal,
       setActiveWorkers,
       setWorkerStates,
@@ -133,7 +162,22 @@ export function BenchmarkWorkspace() {
       setTelemetry,
       setReport
     )
-      .then((result) => setSummary(formatSummary(result)))
+      .then((result) => {
+        if (!templateMode) {
+          setSummary(formatSummary(result));
+        } else if (result.cancelled) {
+          setSummary("Проверка отменена. Сохранение не запускалось.");
+        } else if (result.templateProbe) {
+          const probe = result.templateProbe;
+          const marker = probe.alreadyApplied ? " Маркер уже присутствует." : "";
+          const warning = result.failures.length ? " Подробности очистки в отчёте." : "";
+          setSummary(
+            `Карточка найдена на дисплее ${probe.displayId}.${marker} Фото не сохранялось.${warning}`
+          );
+        } else {
+          setSummary(result.failures[0] ?? "Проверка не нашла карточку. Фото не сохранялось.");
+        }
+      })
       .catch((error: unknown) =>
         setSummary(`Ошибка замера: ${error instanceof Error ? error.message : String(error)}`)
       )
@@ -148,19 +192,20 @@ export function BenchmarkWorkspace() {
     abortRef.current?.abort();
   };
 
-  // Extra distinct source images for multi-input benchmark runs. Duplicates
-  // and the bundled reference are dropped; single-reference mode is untouched
-  // when nothing is added.
+  // Normally the bundled reference stays first. If it failed to load, the
+  // first explicit selection in Scenarios supplies the missing reference.
   const addExtraPhotos = () => {
-    if (!referencePath) return;
     void pickPhotos().then(
-      (photos) =>
+      (photos) => {
+        if (!photos.length) return;
+        setReferenceError("");
+        const paths = photos.map((photo) => photo.path);
+        const first = referencePath ?? paths[0];
+        if (!referencePath) setReferencePath(first);
         setExtraSourcePaths((current) =>
-          resolveBenchmarkInputs(referencePath, [
-            ...current,
-            ...photos.map((photo) => photo.path),
-          ]).slice(1)
-        ),
+          resolveBenchmarkInputs(first, [...current, ...paths]).slice(1)
+        );
+      },
       () => setReferenceError("Не удалось выбрать фото.")
     );
   };
@@ -210,200 +255,324 @@ export function BenchmarkWorkspace() {
       setScenarioId(null);
   }, [scenarios, scenarioId]);
 
-  const canStart = Boolean(scenarioId && referencePath) && !processing && !running;
+  const canStart =
+    Boolean((templateMode ? selectedTemplate : scenarioId) && referencePath) &&
+    !processing &&
+    !running;
+  const previewWorkerCount = templateMode ? 1 : workerCount;
   const controlsDisabled = processing || running;
   const referenceSrc = referencePath ? convertFileSrc(referencePath) : null;
+  const modeSummary = showingRun ? summary : "";
+  const fullReport = showingRun && report.trim() ? report : "";
+  const shortStatus =
+    modeSummary ||
+    (templateMode
+      ? running
+        ? "Проверяем ленту шаблонов на виртуальном дисплее…"
+        : !referencePath
+          ? referenceError
+            ? "Нет эталонного фото. Добавьте его в «Сценариях»."
+            : "Загрузка эталонного фото…"
+          : "Одно эталонное фото. Проверка не применяет шаблон и не сохраняет результат."
+      : running
+        ? `Фото: ${workerStates.reduce((sum, state) => sum + state.completedPhotos, 0)} / ${photoCount} · активных воркеров ${activeWorkers} из ${workerCount}`
+        : "Ожидание запуска");
+  const statusText =
+    !templateMode && showingRun && telemetry
+      ? `${shortStatus} · ${formatTelemetry(telemetry)}`
+      : shortStatus;
+  const copyText = fullReport || modeSummary || referenceError || (running ? statusText : "");
+  const workerAnimal = WORKER_ANIMALS[previewWorkerCount - 1] ?? WORKER_ANIMALS[0];
+  const WorkerIcon = workerAnimal.icon;
+  const choices: BenchmarkChoice[] = templateMode
+    ? templates.map((template) => ({ id: template.id, name: template.meituName, icon: Layers }))
+    : scenarios.map((scenario) => {
+        const appearance = resolveMacroAppearance(scenario.appearance);
+        return {
+          id: scenario.id,
+          name: scenario.name,
+          icon: MACRO_ICONS[appearance.icon].icon,
+          accent: appearance.color,
+        };
+      });
 
   return (
-    <div className="flex w-full flex-col gap-6">
-      <header className="flex flex-col gap-1">
-        <span className="text-xs font-medium tracking-wide text-white/40">APRICOT / БЕНЧМАРК</span>
-        <h1 className="text-2xl font-semibold text-white">Замер сценария</h1>
-        <p className="text-sm text-white/60">
-          Выберите сценарий и запустите замер на эталонном фото с несколькими профилями Meitu.
-        </p>
+    <div className="@container mx-auto max-w-4xl">
+      <header className="flex flex-col gap-4 @xl:flex-row @xl:items-end @xl:justify-between">
+        <div className="min-w-0">
+          <p className="text-xs font-medium tracking-wide text-white/35">APRICOT / БЕНЧМАРК</p>
+          <div key={mode} className={MODE_ENTRY}>
+            <h1 className="mt-4 text-3xl font-semibold tracking-tight">
+              {templateMode ? "Замер шаблона" : "Замер сценария"}
+            </h1>
+            <p className="mt-2 text-sm text-white/45">
+              {templateMode
+                ? "Проверьте, видит ли Apricot карточку шаблона в основном профиле Meitu."
+                : "Выберите сценарий и запустите замер на эталонном фото с несколькими профилями Meitu."}
+            </p>
+          </div>
+        </div>
+        <div className="shrink-0 self-start @xl:self-end" role="group" aria-label="Режим бенчмарка">
+          <StudioSegmentedControl
+            options={BENCHMARK_MODES}
+            value={mode}
+            disabled={controlsDisabled}
+            onChange={(next) => {
+              setEnlargedWorker(null);
+              setMode(next);
+            }}
+          />
+        </div>
       </header>
 
-      <div className="grid grid-cols-1 gap-6 lg:grid-cols-2">
-        <StudioSection title="Сценарий" defaultOpen>
-          {scenarios.length === 0 ? (
-            <p className="px-1 py-2 text-xs text-white/50">
-              Сохранённых сценариев нет. Создайте сценарий во вкладке «Сценарии».
-            </p>
-          ) : (
-            <div className="grid grid-cols-[repeat(auto-fill,minmax(72px,1fr))] gap-2">
-              {scenarios.map((scenario) => {
-                const appearance = resolveMacroAppearance(scenario.appearance);
-                const selected = scenario.id === scenarioId;
-                return (
-                  <div
-                    key={scenario.id}
-                    className="relative min-w-0 max-w-28"
-                    style={studioAccentStyle(appearance.color)}
-                  >
-                    <StudioButton
-                      label={scenario.name}
-                      pressed={selected}
-                      active={selected}
-                      muted={!selected}
-                      icon={MACRO_ICONS[appearance.icon].icon}
-                      accent={appearance.color}
-                      variant="secondary"
-                      tile
-                      disabled={controlsDisabled}
-                      onClick={() => setScenarioId(selected ? null : scenario.id)}
-                    />
-                  </div>
-                );
-              })}
-            </div>
-          )}
-        </StudioSection>
-
-        <div className="flex flex-col gap-6">
-          <StudioSection title="Эталонное фото" defaultOpen>
-            {referenceError ? (
-              <p className="px-1 py-2 text-xs text-red-400" role="alert">
-                {referenceError}
-              </p>
-            ) : referenceSrc ? (
-              <div className="flex items-center gap-3">
-                <img
-                  src={referenceSrc}
-                  alt=""
-                  draggable={false}
-                  className="h-16 w-12 shrink-0 rounded-[8px] object-cover ring-1 ring-inset ring-white/[0.08]"
-                />
-                <span
-                  className="min-w-0 truncate text-xs text-white/80"
-                  title={referencePath ?? ""}
-                >
-                  {referencePath ? referenceFileName(referencePath) : ""}
-                </span>
-              </div>
-            ) : (
-              <p className="px-1 py-2 text-xs text-white/50">Загрузка эталонного фото…</p>
-            )}
-            {referencePath ? (
-              <div className="mt-2 flex flex-col gap-1">
+      <section
+        aria-label="Настройки бенчмарка"
+        className="mt-10 rounded-xl border border-white/[0.08] bg-[#171719]"
+      >
+        <div className={`grid gap-5 p-6 ${templateMode ? "" : "@2xl:grid-cols-2 @2xl:gap-6"}`}>
+          <div key={mode} className={`flex min-w-0 flex-col gap-2 ${MODE_ENTRY}`}>
+            <h2 className="text-sm font-medium text-white/90">
+              {templateMode ? "Шаблон" : "Сценарий"}
+            </h2>
+            <BenchmarkChoicePicker
+              choices={choices}
+              selectedId={templateMode ? templateId : scenarioId}
+              disabled={controlsDisabled}
+              dialogTitle={templateMode ? "Все шаблоны" : "Все сценарии"}
+              emptyText={
+                templateMode
+                  ? "Добавьте привязку на вкладке «Шаблоны»."
+                  : "Сохранённых сценариев нет."
+              }
+              onSelect={templateMode ? setTemplateId : setScenarioId}
+              tiles={templateMode}
+            />
+            {templateMode && !referencePath ? (
+              <div className="self-start">
                 <StudioButton
-                  label="Добавить фото"
-                  icon={Plus}
-                  variant="secondary"
+                  label="К эталонному фото в «Сценариях»"
+                  alignLeft
+                  variant="text"
                   disabled={controlsDisabled}
-                  onClick={addExtraPhotos}
+                  onClick={() => {
+                    setEnlargedWorker(null);
+                    setMode("scenarios");
+                  }}
                 />
-                {extraSourcePaths.map((path) => (
-                  <div key={path} className="flex items-center gap-1">
-                    <span className="min-w-0 flex-1 truncate text-xs text-white/60" title={path}>
-                      {referenceFileName(path)}
+              </div>
+            ) : null}
+          </div>
+
+          {!templateMode ? (
+            <div className="flex min-w-0 flex-col gap-2">
+              <h2 className="text-sm font-medium text-white/90">Эталонное фото</h2>
+              <div className="flex min-w-0 flex-wrap items-center gap-3">
+                {referenceError ? (
+                  <p className="min-w-0 flex-1 text-xs wrap-anywhere text-red-400" role="alert">
+                    {referenceError}
+                  </p>
+                ) : referenceSrc ? (
+                  <div className="flex min-w-0 flex-1 basis-32 items-center gap-3">
+                    <img
+                      src={referenceSrc}
+                      alt=""
+                      draggable={false}
+                      className="h-12 w-9 shrink-0 rounded-lg object-cover ring-1 ring-inset ring-white/[0.08]"
+                    />
+                    <span
+                      className="min-w-0 truncate text-xs text-white/80"
+                      title={referencePath ?? ""}
+                    >
+                      {referencePath ? referenceFileName(referencePath) : ""}
                     </span>
-                    <StudioIconButton
-                      icon={X}
-                      label="Убрать"
-                      variant="ghost"
+                  </div>
+                ) : (
+                  <p className="text-xs text-white/50">Загрузка эталонного фото…</p>
+                )}
+                {referencePath || referenceError ? (
+                  <div className="shrink-0">
+                    <StudioButton
+                      label={referencePath ? "Добавить фото" : "Выбрать эталонное фото"}
+                      icon={Plus}
+                      variant="secondary"
                       disabled={controlsDisabled}
-                      onClick={() =>
-                        setExtraSourcePaths((current) => current.filter((item) => item !== path))
-                      }
+                      onClick={addExtraPhotos}
                     />
                   </div>
-                ))}
-                {extraSourcePaths.length ? (
+                ) : null}
+              </div>
+              {referencePath && extraSourcePaths.length ? (
+                <div className="flex min-w-0 flex-col gap-1">
+                  {extraSourcePaths.map((path) => (
+                    <div key={path} className="flex min-w-0 items-center gap-1">
+                      <span className="min-w-0 flex-1 truncate text-xs text-white/60" title={path}>
+                        {referenceFileName(path)}
+                      </span>
+                      <StudioIconButton
+                        icon={X}
+                        label="Убрать"
+                        variant="ghost"
+                        disabled={controlsDisabled}
+                        onClick={() =>
+                          setExtraSourcePaths((current) => current.filter((item) => item !== path))
+                        }
+                      />
+                    </div>
+                  ))}
                   <span className="text-[11px] text-white/50 tabular-nums">
                     Разных входов: {extraSourcePaths.length + 1} · фото по очереди
                   </span>
-                ) : null}
-              </div>
-            ) : null}
-          </StudioSection>
+                </div>
+              ) : null}
+            </div>
+          ) : null}
+        </div>
+      </section>
 
-          <StudioSection title="Запуск" defaultOpen>
-            <StudioSlider
-              label="Воркеры"
-              value={workerCount}
-              min={1}
-              max={MAX_MEITU_WORKERS}
-              defaultValue={1}
-              disabled={controlsDisabled}
-              onChange={setWorkerCount}
-            />
-            <StudioSlider
-              label="Фото"
-              value={photoCount}
-              min={1}
-              max={100}
-              defaultValue={1}
-              disabled={controlsDisabled}
-              onChange={setPhotoCount}
-            />
-            <div className="mt-2 grid grid-cols-2 gap-2">
-              <StudioButton
-                label="Запустить"
-                icon={Play}
-                variant="primary"
-                disabled={!canStart}
-                onClick={start}
-              />
-              <StudioButton
-                label="Отмена"
-                icon={Square}
-                variant="destructive"
-                disabled={!running}
-                onClick={cancel}
+      <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2">
+        <div className="flex shrink-0 flex-wrap items-center gap-2">
+          <div className="flex items-center gap-2">
+            <div className="px-1">
+              <StudioKnob
+                label="Воркеры"
+                value={previewWorkerCount}
+                min={1}
+                max={MAX_MEITU_WORKERS}
+                step={1}
+                disabled={controlsDisabled || templateMode}
+                inline={{
+                  icon: (
+                    <WorkerIcon
+                      size={16}
+                      strokeWidth={1.5}
+                      color={workerAnimal.color}
+                      aria-hidden="true"
+                    />
+                  ),
+                  text: String(previewWorkerCount),
+                  title: "Воркеры: тяните вверх или вниз",
+                }}
+                onChange={setWorkerCount}
               />
             </div>
-            <p className="text-xs text-white/50 tabular-nums" role="status">
-              {running
-                ? `Фото: ${workerStates.reduce((sum, state) => sum + state.completedPhotos, 0)} / ${photoCount} · активных воркеров ${activeWorkers} из ${workerCount}`
-                : "Ожидание запуска"}
-            </p>
-            {telemetry ? (
-              <p className="text-[11px] text-white/50 tabular-nums" role="status">
-                {formatTelemetry(telemetry)}
-              </p>
-            ) : null}
-            {summary ? (
-              <p className="text-xs text-white/70" role="status">
-                {summary}
-              </p>
-            ) : null}
-            <StudioButton
-              label="Копировать отчёт"
-              variant="secondary"
-              disabled={!report}
-              onClick={() => copyReport(report)}
+          </div>
+          <div className="flex items-center gap-2">
+            <div className="px-1">
+              <StudioKnob
+                label="Фото"
+                value={templateMode ? 1 : photoCount}
+                min={1}
+                max={100}
+                step={1}
+                disabled={controlsDisabled || templateMode}
+                inline={{
+                  icon: (
+                    <Images
+                      size={16}
+                      strokeWidth={1.5}
+                      color={STUDIO_ACCENTS.sky}
+                      aria-hidden="true"
+                    />
+                  ),
+                  text: String(templateMode ? 1 : photoCount),
+                  title: "Фото: тяните вверх или вниз",
+                }}
+                onChange={setPhotoCount}
+              />
+            </div>
+          </div>
+        </div>
+
+        <div className="flex min-w-0 flex-1 basis-36 items-center gap-1">
+          <p
+            className="min-w-0 truncate text-xs text-white/60 tabular-nums"
+            role="status"
+            title={statusText}
+          >
+            {statusText}
+          </p>
+          <div className="shrink-0">
+            <StudioIconButton
+              icon={copyStatus === "Скопировано" ? Check : Copy}
+              label={fullReport ? "Копировать отчёт" : "Копировать статус"}
+              variant="ghost"
+              disabled={!copyText}
+              onClick={() => copyReport(copyText)}
             />
-            {copyStatus ? <p role="status">{copyStatus}</p> : null}
-          </StudioSection>
+          </div>
+          <span className="sr-only" role="status">
+            {copyStatus}
+          </span>
+        </div>
+        <div className="flex flex-wrap items-center gap-2 @xl:ml-auto">
+          <div className="shrink-0">
+            <StudioButton
+              label="Отмена"
+              icon={Square}
+              variant="destructive"
+              disabled={!running}
+              onClick={cancel}
+            />
+          </div>
+          <div className="shrink-0">
+            <StudioButton
+              label={templateMode ? "Проверить шаблон" : "Запустить"}
+              icon={Play}
+              variant="primary"
+              disabled={!canStart}
+              onClick={start}
+            />
+          </div>
         </div>
       </div>
 
-      <StudioSection title="Превью воркеров" defaultOpen>
-        <div className="mb-2 max-w-64">
-          <StudioToggle label="Мониторинг экранов" checked={monitoring} onChange={setMonitoring} />
-        </div>
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(240px,1fr))] gap-4">
-          {Array.from({ length: workerCount }, (_, index) => {
-            const state = workerStates.find((item) => item.worker === index);
-            return (
-              <WorkerPreview
-                key={`${runKey}-${index}`}
-                index={index + 1}
-                worker={index}
-                running={running}
-                monitoring={monitoring}
-                state={state}
-                registerCanvas={(canvas) => {
-                  if (canvas) previewCanvases.current.set(index, canvas);
-                  else previewCanvases.current.delete(index);
-                }}
-                onEnlarge={() => setEnlargedWorker(index)}
+      <section
+        aria-labelledby="benchmark-worker-preview"
+        className="mt-6 rounded-xl border border-white/[0.08] bg-[#171719] p-6"
+      >
+        <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
+          <h2 id="benchmark-worker-preview" className="text-sm font-medium text-white/90">
+            Превью воркеров
+          </h2>
+          {!templateMode ? (
+            <div className="w-44 max-w-full">
+              <StudioToggle
+                label="Мониторинг экранов"
+                checked={monitoring}
+                onChange={setMonitoring}
               />
+            </div>
+          ) : null}
+        </div>
+        <div className="mt-4 grid grid-cols-[repeat(auto-fill,minmax(min(100%,11rem),1fr))] gap-3">
+          {Array.from({ length: workerCount }, (_, index) => {
+            const visible = index < previewWorkerCount;
+            const state =
+              showingRun && visible
+                ? workerStates.find((item) => item.worker === index)
+                : undefined;
+            return (
+              <div key={`${runKey}-${index}`} hidden={!visible} className="min-w-0">
+                <WorkerPreview
+                  index={index + 1}
+                  worker={index}
+                  running={visible && running}
+                  monitoring={monitoring}
+                  showFrame={showingRun && visible}
+                  state={state}
+                  registerCanvas={(canvas) => {
+                    if (canvas) previewCanvases.current.set(index, canvas);
+                    else previewCanvases.current.delete(index);
+                  }}
+                  onEnlarge={() => {
+                    if (showingRun) setEnlargedWorker(index);
+                  }}
+                />
+              </div>
             );
           })}
         </div>
-      </StudioSection>
+      </section>
 
       {enlargedWorker !== null ? (
         <PreviewLightbox
@@ -422,6 +591,7 @@ const STAGE_LABELS: Record<BenchmarkWorkerState["stage"], string> = {
   opening: "Открытие фото",
   ready: "Готов",
   running: "Воспроизведение",
+  diagnosed: "Карточка найдена",
   exporting: "Сохранение",
   confirming: "Подтверждение экспорта",
   completed: "Завершён",
@@ -508,6 +678,7 @@ function WorkerPreview({
   worker,
   running,
   monitoring,
+  showFrame,
   state,
   onEnlarge,
   registerCanvas,
@@ -516,11 +687,13 @@ function WorkerPreview({
   worker: number;
   running: boolean;
   monitoring: boolean;
+  showFrame: boolean;
   state: BenchmarkWorkerState | undefined;
   onEnlarge: () => void;
   registerCanvas: (canvas: HTMLCanvasElement | null) => void;
 }) {
   const { canvasRef, hasFrame } = useWorkerFramePolling(worker, running && monitoring);
+  const visibleFrame = showFrame && hasFrame;
   const [now, setNow] = useState(() => Date.now());
 
   useEffect(() => {
@@ -550,12 +723,12 @@ function WorkerPreview({
       >
         <canvas
           ref={canvasRef}
-          className={`h-full w-full object-contain ${hasFrame ? "" : "hidden"}`}
+          className={`h-full w-full object-contain ${visibleFrame ? "" : "hidden"}`}
         />
-        {running && monitoring && hasFrame && state?.stage === "running" && (
+        {running && monitoring && visibleFrame && state?.stage === "running" && (
           <WorkerPlayback key={state.job} state={state} />
         )}
-        {!hasFrame ? (
+        {!visibleFrame ? (
           <div className="flex h-full w-full items-center justify-center text-white/30">
             <Smartphone size={28} strokeWidth={1.5} />
           </div>

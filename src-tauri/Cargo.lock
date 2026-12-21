@@ -10,6 +10,7 @@ dependencies = [
  "image",
  "openh264",
  "png",
+ "quick-xml",
  "serde",
  "serde_json",
  "tauri",
