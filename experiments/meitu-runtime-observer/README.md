@@ -40,3 +40,30 @@ Last row is the delivery of the framework first-display event, not an independen
 `-Mode Frida` requires an existing authorized Frida transport with exactly one already-running user-0 Meitu main PID. It observes framework `onResume` / `onPause`, preserves original arguments and results, caps output, and attempts to remove hooks at two minutes. Use `stopMeituObserver()` before detaching and verify `unhooked`. No app-private methods, generated Android classes, APK patching, or bypass. **Not run:** no compatible Frida connection was available. Houdini compatibility is unverified. Apricot normally force-stops Meitu during benchmark preparation, so a pre-existing Frida PID is not evidence from the benchmark. Use Logcat across that PID boundary; if later attaching Frida, use the new exact PID and mark earlier events unavailable.
 
 Next: one normal template-application cycle on the existing executable. Align guest and host clocks; confirm exact template, stable photo ROI and correct decodable JPEG independently. Do not equate any activity or generic render event with template completion. Zero lines added to Apricot production source.
+
+## One-photo stock control: run-mxx9zal1
+
+**Final result: PARTIAL.** One worker, profile 0, display 2, one bundled input, “Молочный тон”, existing Apricot executable (reported build base `68b7df8ba703`; working-tree qualification retained). The user started the normal benchmark; the observer read Android events after it. No build, restart, Frida attachment, or second run.
+
+| Android framework event, Meitu PID 3329 | Guest epoch seconds | From Meitu process start |
+| --- | ---: | ---: |
+| `am_proc_start` | 1797857591.368 | 0.000 s |
+| Launcher `wm_on_create_called` | 1797857594.014 | 2.646 s |
+| Launcher `wm_on_resume_called` | 1797857594.257 | 2.889 s |
+| Launcher `wm_activity_launch_time` | 1797857594.951 | 3.583 s |
+| Editor `IMGMainActivity` `wm_activity_launch_time` | 1797857598.832 | 7.464 s |
+| `am_kill` with stop reason, after export in the run | 1797857641.554 | 50.186 s |
+
+The editor record has Android's launch-duration field **1197 ms**; neither this nor the guest timestamp is proof of correct-photo/editor readiness. The app clock and guest clock were not aligned tightly enough in this boot to infer visual-to-marker latency. Do not mix the separate home-screen launch above with this control.
+
+| Apricot report, host monotonic durations | Value |
+| --- | ---: |
+| Cold opening / nested readiness | 23.202 s / 17.085 s |
+| Template application | 19.629 s |
+| Applied-card marker / final ROI settle | 11.237 s / 0.476 s |
+| Save/transfer/store / confirmation | 6.338 s / 0.009 s |
+| End-to-end | 72.41 s |
+
+Apricot reported 1/1 saved, exact template marker, ROI delta 10.29, zero recovery/warnings, and cleanup 2/2. Windows last-write UTC for the output was 12:54:01.094 (separate host clock). Direct local decode: JPEG 1919 × 2560. Versus the previously validated run-mxx434ou job 1, 854 of 4,912,640 decoded RGB pixels differ (0.0174%); maximum channel difference 4/255, mean absolute channel difference 0.000137 on the 0–255 scale. This is a match within small pixel differences, not pixel-exact equality. No images or raw user logs were published.
+
+No Meitu-specific template computation start/end was established: the captured Android timeline proves the editor displayed, but the only positive template signal came from existing Apricot card/ROI checks. Frida was not connected; ABI translation compatibility and app-internal events remain unverified. These results do not justify skipping hierarchy, visual waits, or export checks, and do not show production speedup. No second run was requested.
