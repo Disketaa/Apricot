@@ -387,33 +387,50 @@ struct FrameEvidence {
 
 // Lifetime is nested inside the exact worker/display scope. Stop on success,
 // early return or cancellation; the device also has its own hard deadline.
-struct TemplateObservation<'a> {
+pub(super) struct ProjectObservation<'a> {
     target: &'a (u32, u32, String),
+    pub(super) cursor: u64,
+    active: bool,
 }
 
-impl TemplateObservation<'_> {
-    fn start(target: &(u32, u32, String)) -> Result<TemplateObservation<'_>, String> {
-        let guard = TemplateObservation { target };
+impl<'a> ProjectObservation<'a> {
+    pub(super) fn start(target: &'a (u32, u32, String)) -> Result<Self, String> {
+        let mut guard = Self {
+            target,
+            cursor: 0,
+            active: true,
+        };
         match project_observe(target, ObservationRequest::Start)? {
             ObservationResponse::Started(cursor) => {
-                eprintln!(
-                    "[template.frames] display_id={} observation_started acquired={cursor}",
-                    target.0
-                );
+                guard.cursor = cursor;
                 Ok(guard)
             }
-            _ => Err("ImageReader did not acknowledge template observation".into()),
+            _ => Err("ImageReader did not acknowledge observation".into()),
         }
+    }
+
+    pub(super) fn snapshot(&self, cursor: u64) -> Result<ObservationResponse, String> {
+        project_observe(self.target, ObservationRequest::Snapshot(cursor))
+    }
+
+    pub(super) fn stop(&mut self) -> Result<(), String> {
+        if self.active {
+            self.active = false;
+            if !matches!(
+                project_observe(self.target, ObservationRequest::Stop)?,
+                ObservationResponse::Stopped
+            ) {
+                return Err("ImageReader did not acknowledge observation stop".into());
+            }
+        }
+        Ok(())
     }
 }
 
-impl Drop for TemplateObservation<'_> {
+impl Drop for ProjectObservation<'_> {
     fn drop(&mut self) {
-        if let Err(error) = project_observe(self.target, ObservationRequest::Stop) {
-            eprintln!(
-                "[template.frames] display_id={} observation_stop={error}",
-                self.target.0
-            );
+        if let Err(error) = self.stop() {
+            eprintln!("[observation] display_id={} stop={error}", self.target.0);
         }
     }
 }
@@ -749,7 +766,11 @@ pub async fn inspect_meitu_template(
             }));
         }
         let probe = Probe { adb: &adb, target, replay: &replay };
-        let _observation = if apply { Some(TemplateObservation::start(&probe.target)?) } else { None };
+        let _observation = if apply {
+            let guard = ProjectObservation::start(&probe.target)?;
+            eprintln!("[template.frames] display_id={} observation_started acquired={}", probe.target.0, guard.cursor);
+            Some(guard)
+        } else { None };
         let navigation = probe.wait_for("Вход в ретушь", |xml| discover(xml, &template_name))?;
         let retouch = match navigation {
             Navigation::Ready(retouch) => retouch,

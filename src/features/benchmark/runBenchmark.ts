@@ -344,7 +344,8 @@ export async function runBenchmark(
             recoveryOutcomes.push({ worker, reason, succeeded: false });
             warnings.push(`Воркер ${worker + 1}: восстановление после ошибки открытия: ${reason}`);
             addLog(detail);
-          }
+          },
+          { benchmarkWarmObservation: applyTemplate && workerLimit === 1 && worker === 0 && warm }
         );
         // The open (possibly retried after recovery) completed successfully.
         for (let i = recoveredBeforeOpen; i < recoveryOutcomes.length; i++)

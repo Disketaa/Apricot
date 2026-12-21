@@ -1,6 +1,9 @@
 #[path = "meitu_template_probe.rs"]
 pub(crate) mod meitu_template_probe;
 
+use super::meitu_display::{ObservationRequest, ObservationResponse};
+use meitu_template_probe::ProjectObservation;
+
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 use std::time::{Duration, Instant};
@@ -2877,6 +2880,105 @@ fn editor_sample_allowed(
     hierarchy_was_ready || hierarchy_error.is_some()
 }
 
+fn keep_warm_observation_during_loading(status: Option<&MacroEditorUi>, verified: bool) -> bool {
+    !verified && status == Some(&MacroEditorUi::Loading)
+}
+
+fn warm_readiness_enabled(
+    requested: bool,
+    proven_warm: bool,
+    worker: usize,
+    user: u32,
+    preference: Option<&str>,
+) -> bool {
+    requested && proven_warm && worker == 0 && user == 0 && matches!(preference, Some("1"))
+}
+
+struct WarmReadySample {
+    sequence: u64,
+    acquired: u64,
+    at: Instant,
+    patch: Vec<u8>,
+}
+
+impl WarmReadySample {
+    fn matches(&self, prior: &Self, cursor: u64) -> bool {
+        let interval = self.at.saturating_duration_since(prior.at);
+        prior.sequence > cursor
+            && prior.sequence <= prior.acquired
+            && self.sequence <= self.acquired
+            && self.acquired >= prior.acquired
+            && (Duration::from_millis(250)..=Duration::from_secs(3)).contains(&interval)
+            && (self.sequence > prior.sequence
+                || (self.sequence == prior.sequence
+                    && self.sequence == self.acquired
+                    && self.acquired == prior.acquired))
+            && !patches_differ(&self.patch, &prior.patch, 30)
+    }
+}
+
+#[derive(Default)]
+struct WarmReadyEvidence {
+    editor: Option<(String, [i32; 4], u64)>,
+    previous: Option<WarmReadySample>,
+}
+
+impl WarmReadyEvidence {
+    fn record(
+        &mut self,
+        editor: &str,
+        frame: [i32; 4],
+        published: u64,
+        acquired: u64,
+        rgba: Option<Vec<u8>>,
+        now: Instant,
+    ) -> Result<Option<(u64, bool)>, String> {
+        let Some((verified_editor, verified_frame, cursor)) = self.editor.as_ref() else {
+            // Discard all frames acquired before positive window + Ready proof.
+            self.editor = Some((editor.to_owned(), frame, acquired));
+            return Ok(None);
+        };
+        if verified_editor != editor
+            || *verified_frame != frame
+            || published <= *cursor
+            || self
+                .previous
+                .as_ref()
+                .is_some_and(|prior| acquired < prior.acquired || published < prior.sequence)
+        {
+            return Err("editor identity or a fresh post-Ready frame is unconfirmed".into());
+        }
+        let patch = if let Some(rgba) = rgba {
+            center_patch(
+                super::meitu_video::WIDTH as i32,
+                super::meitu_video::HEIGHT as i32,
+                &rgba,
+                frame,
+            )
+            .ok_or("warm observation patch unavailable")?
+        } else {
+            self.previous
+                .as_ref()
+                .filter(|prior| prior.sequence == published)
+                .ok_or("warm observation has no matching published pixels")?
+                .patch
+                .clone()
+        };
+        let sample = WarmReadySample {
+            sequence: published,
+            acquired,
+            at: now,
+            patch,
+        };
+        let stable = self
+            .previous
+            .as_ref()
+            .is_some_and(|prior| sample.matches(prior, *cursor));
+        self.previous = Some(sample);
+        Ok(Some((published, stable)))
+    }
+}
+
 fn frame_is_newer(
     baseline: u64,
     intent_started: Instant,
@@ -2891,10 +2993,11 @@ fn synchronous_hierarchy_and_frame<H, F>(
     worker_id: usize,
     target: Option<(u32, u32, String)>,
     inspect: impl FnOnce(usize, Option<(u32, u32, String)>) -> H,
-    capture: impl FnOnce() -> F,
+    capture: impl FnOnce(&H) -> F,
 ) -> (H, F) {
     let hierarchy = inspect(worker_id, target);
-    (hierarchy, capture())
+    let sample = capture(&hierarchy);
+    (hierarchy, sample)
 }
 
 fn inspect_macro_editor_ui(
@@ -3917,6 +4020,7 @@ fn apply_auto_values(
 }
 
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Keep the existing IPC argument shape.
 pub async fn open_photo_in_meitu(
     app: tauri::AppHandle,
     path: String,
@@ -3925,6 +4029,7 @@ pub async fn open_photo_in_meitu(
     capture_session_id: Option<String>,
     project_scenario: Option<bool>,
     project_worker: Option<usize>,
+    benchmark_warm_observation: Option<bool>,
 ) -> Result<MeituProcessResult, String> {
     let project_scenario = project_scenario.unwrap_or(false);
     let small = calibration.unwrap_or(false) || project_scenario;
@@ -4121,7 +4226,7 @@ pub async fn open_photo_in_meitu(
         let phase = Instant::now();
 
         emit_open_stage("Открытие редактора Meitu...", 40, 8);
-        let previous_editor = if project_scenario {
+        let (previous_editor, proven_warm_home) = if project_scenario {
             // Complete proves a visible launch screen on this worker/display.
             // A batch already in Home has no such proof and still queries WMS.
             let transition = transition_previous_editor_to_launch_screen(&adb)?;
@@ -4140,10 +4245,43 @@ pub async fn open_photo_in_meitu(
                 state.editor_window.as_deref(),
                 state.blocking_dialog.as_deref()
             ));
-            state.editor_window
-        } else { None };
+            (state.editor_window, reused)
+        } else { (None, false) };
+        let observation_target = warm_readiness_enabled(
+            benchmark_warm_observation == Some(true),
+            proven_warm_home,
+            worker::index(),
+            worker::user(),
+            std::env::var("APRICOT_BENCH_WARM_OBSERVATION").ok().as_deref(),
+        ).then(hierarchy_target).flatten();
+        let mut warm_observation = match observation_target.as_ref() {
+            Some(target) => match ProjectObservation::start(target) {
+                Ok(guard) => Some(guard),
+                Err(error) if error == "unsupported command" => None,
+                Err(error) => {
+                    // Start may have reached Android before the reply was lost.
+                    // Continue only after a new positively acknowledged stop.
+                    if !matches!(
+                        meitu_live_capture::project_observe(target, ObservationRequest::Stop)?,
+                        ObservationResponse::Stopped
+                    ) {
+                        return Err(error);
+                    }
+                    None
+                }
+            },
+            None => None,
+        };
+        let observe_until = Instant::now() + Duration::from_secs(12);
+        if let Some(observation) = warm_observation.as_ref() {
+            eprintln!("[readiness.observation] started acquired={}", observation.cursor);
+        }
+        let mut warm_evidence = WarmReadyEvidence::default();
         let frame_baseline = if project_scenario {
-            Some(meitu_live_capture::project_frame_baseline()?)
+            Some(match warm_observation.as_ref() {
+                Some(observation) => observation.cursor,
+                None => meitu_live_capture::project_frame_baseline()?,
+            })
         } else if small {
             Some(meitu_live_capture::preview_sequence(capture_session_id.as_deref()
                 .ok_or("Для сценария требуется активная сессия захвата Meitu")?)?)
@@ -4248,6 +4386,20 @@ pub async fn open_photo_in_meitu(
                     .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
                 let window_started = Instant::now();
                 let window_result = inspect_calibration_window(&adb, dump_timeout, project_scenario);
+                if (Instant::now() >= observe_until
+                    || !window_result.as_ref().is_ok_and(|state| state.blocking_dialog.is_none())
+                    || warm_evidence.editor.as_ref().is_some_and(|(editor, frame, _)| {
+                    !window_result.as_ref().is_ok_and(|state| {
+                        state.state == EditorState::EditorReady
+                            && state.editor_window.as_deref() == Some(editor.as_str())
+                            && state.editor_frame == Some(*frame)
+                            && !state.editor_exiting
+                            && state.blocking_dialog.is_none()
+                    })
+                })) && let Some(mut observation) = warm_observation.take() {
+                    observation.stop()?;
+                    eprintln!("[readiness.observation] fallback_window_or_budget");
+                }
                 if project_scenario {
                     eprintln!(
                         "[readiness] {} window_ms={} remaining_ms={} state={:?}",
@@ -4357,8 +4509,48 @@ pub async fn open_photo_in_meitu(
                                 emit_open_stage("Проверка готовности редактора...", 65, 6);
                                 emit_open_stage("Стабилизация кадра фото...", 78, 4);
                                 let mut diagnostic_frame = None;
-                                let mut capture_sample = || {
-                                if project_scenario {
+                                let mut fast_sample = None;
+                                let mut capture_us = 0;
+                                let mut observation_used = false;
+                                let mut capture_sample = |status: Option<&MacroEditorUi>| -> Result<_, String> {
+                                let capture_started = Instant::now();
+                                if let Some(observation) = warm_observation.as_mut() {
+                                    if status == Some(&MacroEditorUi::Ready) && state.state == EditorState::EditorReady && !state.editor_exiting
+                                        && let Some(editor) = state.editor_window.as_deref()
+                                    {
+                                        let last = warm_evidence.previous.as_ref().map_or(0, |sample| sample.sequence);
+                                        match observation.snapshot(last) {
+                                            Ok(ObservationResponse::Snapshot { published, acquired, rgba }) => {
+                                                if warm_evidence.editor.is_none()
+                                                    && let Some(rgba) = rgba.as_ref()
+                                                {
+                                                    diagnostic_frame = Some((
+                                                        super::meitu_video::WIDTH as i32, super::meitu_video::HEIGHT as i32,
+                                                        rgba.clone(), published, Some(Instant::now()),
+                                                    ));
+                                                }
+                                                if let Ok(sample) = warm_evidence.record(editor, f, published, acquired, rgba, Instant::now()) {
+                                                    fast_sample = sample;
+                                                    capture_us = capture_started.elapsed().as_micros();
+                                                    observation_used = true;
+                                                    return Ok(None);
+                                                }
+                                            }
+                                            Err(error) => {
+                                                eprintln!("[readiness.observation] snapshot_uncertain={error}");
+                                            }
+                                            _ => {}
+                                        }
+                                    } else if keep_warm_observation_during_loading(status, warm_evidence.editor.is_some()) {
+                                        // Initial Loading never creates a readiness sample.
+                                        observation_used = true;
+                                        return Ok(None);
+                                    }
+                                    observation.stop()?;
+                                    warm_observation = None;
+                                    eprintln!("[readiness.observation] fallback");
+                                }
+                                let result = if project_scenario {
                                     // Projects need the same editor-ready barrier without a live canvas.
                                     let snapshot = meitu_live_capture::timed_pixels();
                                     let sample = if let Some((w, h, buf, sequence, received)) = snapshot.as_ref() {
@@ -4387,7 +4579,9 @@ pub async fn open_photo_in_meitu(
                                     capture_session_id.as_deref().zip(checkpoint).and_then(|(id, sequence)| {
                                         meitu_live_capture::macro_capture_center_patch(id, intent_started, sequence)
                                     })
-                                }
+                                };
+                                capture_us = capture_started.elapsed().as_micros();
+                                Ok(result)
                                 };
                                 let hierarchy_was_ready = hierarchy_observed_ready;
                                 let worker_id = worker::index();
@@ -4396,16 +4590,26 @@ pub async fn open_photo_in_meitu(
                                     .min(Duration::from_secs(COMMAND_TIMEOUT_SECS));
                                 if ui_timeout.is_zero() { break; }
                                 let hierarchy_started = Instant::now();
+                                let mut hierarchy_us = 0;
                                 let (inspected, sample) = if hierarchy_error.is_none() {
                                     let (hierarchy, sample) = synchronous_hierarchy_and_frame(
                                         worker_id, target,
-                                        |worker_id, target| inspect_macro_editor_ui(&adb, ui_timeout, worker_id, target),
-                                        capture_sample,
+                                        |worker_id, target| {
+                                            let result = inspect_macro_editor_ui(&adb, ui_timeout, worker_id, target);
+                                            hierarchy_us = hierarchy_started.elapsed().as_micros();
+                                            result
+                                        },
+                                        |(status, _)| capture_sample(status.as_ref().ok()),
                                     );
-                                    (Some(hierarchy), sample)
+                                    (Some(hierarchy), sample?)
                                 } else {
-                                    (None, capture_sample())
+                                    (None, capture_sample(None)?)
                                 };
+                                if project_scenario {
+                                    eprintln!(
+                                        "[readiness.split] hierarchy_us={hierarchy_us} frame_us={capture_us} observation={observation_used}"
+                                    );
+                                }
                                 if hierarchy_error.is_none() {
                                     let ui_timeout = deadline.saturating_duration_since(std::time::Instant::now())
                                         .min(std::time::Duration::from_secs(COMMAND_TIMEOUT_SECS));
@@ -4520,6 +4724,17 @@ pub async fn open_photo_in_meitu(
                                     &mut hierarchy_error,
                                 ) {
                                     previous = None;
+                                    continue;
+                                }
+                                if let Some((sequence, stable)) = fast_sample {
+                                    eprintln!("[readiness.observation] frame_seq={sequence} stable={stable}");
+                                    if stable {
+                                        if let Some(mut observation) = warm_observation.take() {
+                                            observation.stop()?;
+                                        }
+                                        stable_frame = Some((f, sequence));
+                                        break;
+                                    }
                                     continue;
                                 }
                                 let Some((sequence, patch)) = sample.filter(|(_, patch)| project_scenario || macro_photo_patch_is_ready(patch)) else {
@@ -6352,7 +6567,7 @@ mod meitu_window_tests {
                 inspected.set(true);
                 (worker, target)
             },
-            || {
+            |_| {
                 assert!(inspected.get());
                 42
             },
@@ -6363,7 +6578,7 @@ mod meitu_window_tests {
             3,
             Some((15, 12, "worker-3.jar".into())),
             |worker, target| (worker, target),
-            || (),
+            |_| (),
         );
         assert_eq!(next, (3, Some((15, 12, "worker-3.jar".into()))));
     }
@@ -6498,6 +6713,104 @@ mod meitu_window_tests {
         let blocked_album =
             calibration_window_from_dump(&format!("{dialog}\n{album}"), 4, 10, true);
         assert_eq!(meitu_launch_screen(&blocked_album), None);
+    }
+
+    #[test]
+    fn warm_readiness_only_applies_to_explicit_proven_primary_benchmark_opens() {
+        assert!(warm_readiness_enabled(true, true, 0, 0, Some("1")));
+        assert!(!warm_readiness_enabled(true, true, 0, 0, None));
+        assert!(!warm_readiness_enabled(true, true, 0, 0, Some("0")));
+        assert!(!warm_readiness_enabled(true, true, 0, 0, Some("other")));
+        assert!(!warm_readiness_enabled(false, true, 0, 0, Some("1")));
+        assert!(!warm_readiness_enabled(true, false, 0, 0, Some("1")));
+        assert!(!warm_readiness_enabled(true, true, 1, 0, Some("1")));
+        assert!(!warm_readiness_enabled(true, true, 0, 11, Some("1")));
+    }
+
+    #[test]
+    fn warm_readiness_keeps_only_initial_explicit_loading_on_observation() {
+        assert!(keep_warm_observation_during_loading(
+            Some(&MacroEditorUi::Loading),
+            false
+        ));
+        assert!(!keep_warm_observation_during_loading(
+            Some(&MacroEditorUi::Loading),
+            true
+        ));
+        assert!(!keep_warm_observation_during_loading(
+            Some(&MacroEditorUi::RestoreDialog),
+            false
+        ));
+        assert!(!keep_warm_observation_during_loading(
+            Some(&MacroEditorUi::Ready),
+            false
+        ));
+        assert!(!keep_warm_observation_during_loading(None, false));
+    }
+
+    #[test]
+    fn warm_observation_rejects_pre_editor_wrong_window_and_unsettled_static() {
+        let f = [0, 0, 374, 805];
+        let now = Instant::now();
+        let pixels = |value| {
+            Some(vec![
+                value;
+                (super::super::meitu_video::WIDTH * super::super::meitu_video::HEIGHT * 4)
+                    as usize
+            ])
+        };
+        let mut sample = WarmReadyEvidence::default();
+        assert_eq!(
+            sample.record("new", f, 8, 10, pixels(80), now).unwrap(),
+            None
+        );
+        assert!(sample.record("new", f, 10, 10, pixels(80), now).is_err());
+        assert!(sample.record("old", f, 11, 11, pixels(80), now).is_err());
+        assert!(
+            sample
+                .record("new", [0, 1, 374, 806], 11, 11, pixels(80), now)
+                .is_err()
+        );
+        assert!(sample.record("new", f, 11, 11, None, now).is_err());
+        assert_eq!(
+            sample.record("new", f, 11, 11, pixels(80), now).unwrap(),
+            Some((11, false))
+        );
+        assert_eq!(
+            sample
+                .record("new", f, 11, 12, None, now + Duration::from_secs(1))
+                .unwrap(),
+            Some((11, false))
+        );
+        assert!(
+            sample
+                .record("new", f, 11, 11, None, now + Duration::from_secs(2))
+                .is_err()
+        );
+        assert_eq!(
+            sample
+                .record("new", f, 12, 12, pixels(160), now + Duration::from_secs(2))
+                .unwrap(),
+            Some((12, false))
+        );
+        assert_eq!(
+            sample
+                .record("new", f, 12, 12, None, now + Duration::from_millis(2100))
+                .unwrap(),
+            Some((12, false))
+        );
+        assert_eq!(
+            sample
+                .record("new", f, 12, 12, None, now + Duration::from_secs(3))
+                .unwrap(),
+            Some((12, true))
+        );
+        assert_eq!(
+            sample
+                .record("new", f, 13, 14, pixels(160), now + Duration::from_secs(4))
+                .unwrap(),
+            Some((13, true))
+        );
     }
 
     #[test]
