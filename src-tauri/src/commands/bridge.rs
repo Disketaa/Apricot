@@ -2000,6 +2000,7 @@ struct EditorWindowInfo {
     frame: Option<[i32; 4]>,
     surface: bool,
     visible: bool,
+    exiting: bool,
     window: Option<String>,
     root_task: Option<u32>,
 }
@@ -2009,6 +2010,7 @@ struct CalibrationWindowState {
     editor_frame: Option<[i32; 4]>,
     editor_surface: bool,
     editor_window: Option<String>,
+    editor_exiting: bool,
     editor_root_task: Option<u32>,
     blocking_dialog: Option<String>,
     blocking_dialog_frame: Option<[i32; 4]>,
@@ -2040,6 +2042,13 @@ fn editor_window_info(section: &str) -> EditorWindowInfo {
         frame: parse_window_frame(section),
         surface: section.contains("mHasSurface=true"),
         visible: section.contains("mViewVisibility=0x0"),
+        // An exiting window can retain its surface and exact window token
+        // while Android is still removing it after the first Back.
+        exiting: section
+            .lines()
+            .next()
+            .is_some_and(|header| header.contains(" EXITING}"))
+            || (section.contains("mAnimatingExit=true") && section.contains("mRemoveOnExit=true")),
         window,
         root_task: root_task_from_section(section),
     }
@@ -2145,6 +2154,7 @@ fn calibration_window_from_dump(
         editor_frame: editor.as_ref().and_then(|info| info.frame),
         editor_surface: editor.as_ref().is_some_and(|info| info.surface),
         editor_window: editor.as_ref().and_then(|info| info.window.clone()),
+        editor_exiting: editor.as_ref().is_some_and(|info| info.exiting),
         editor_root_task: editor.as_ref().and_then(|info| info.root_task),
         blocking_dialog: dialog.as_ref().map(|(title, _)| title.clone()),
         blocking_dialog_frame: dialog.and_then(|(_, frame)| frame),
@@ -2212,6 +2222,7 @@ fn meitu_launch_screen(state: &CalibrationWindowState) -> Option<&'static str> {
 enum HomeTransitionAction {
     Back,
     ConfirmDiscard((i32, i32)),
+    StartHome,
     WaitForHome,
     Complete,
 }
@@ -2231,7 +2242,7 @@ fn home_transition_action(
         return HomeTransitionAction::WaitForHome;
     }
     if state.editor_window.is_some() {
-        return if backs_sent < 2 {
+        return if !state.editor_exiting && backs_sent < 2 {
             HomeTransitionAction::Back
         } else {
             HomeTransitionAction::WaitForHome
@@ -2241,6 +2252,35 @@ fn home_transition_action(
         HomeTransitionAction::Complete
     } else {
         HomeTransitionAction::WaitForHome
+    }
+}
+
+#[derive(Default)]
+struct WarmHomePreflight {
+    saw_editor_exiting: bool,
+    vacant_samples: usize,
+    started_home: bool,
+}
+
+impl WarmHomePreflight {
+    fn observe(
+        &mut self,
+        state: &CalibrationWindowState,
+        launch_visible: bool,
+        backs_sent: usize,
+    ) -> bool {
+        self.saw_editor_exiting |= backs_sent != 0 && state.editor_exiting;
+        let vacant = !self.started_home
+            && self.saw_editor_exiting
+            && state.editor_window.is_none()
+            && state.blocking_dialog.is_none()
+            && !launch_visible;
+        self.vacant_samples = if vacant { self.vacant_samples + 1 } else { 0 };
+        if self.vacant_samples == 2 {
+            self.started_home = true;
+            return true;
+        }
+        false
     }
 }
 
@@ -2280,7 +2320,8 @@ fn transition_previous_editor_to_launch_screen(adb: &Path) -> Result<(), String>
         batch.phase = ProjectEditorPhase::HomeTransition;
     }
     let started = Instant::now();
-    let deadline = started + Duration::from_secs(15);
+    let mut deadline = started + Duration::from_secs(15);
+    let mut home_preflight = WarmHomePreflight::default();
     let mut backs_sent = 0usize;
     let mut discard_sent = false;
     let mut last_back: Option<Instant> = None;
@@ -2326,9 +2367,10 @@ fn transition_previous_editor_to_launch_screen(adb: &Path) -> Result<(), String>
             snapshot_started,
             timeout,
             &format!(
-                "editor_frame={:?} editor_window={:?} blocking_dialog={:?} blocking_dialog_frame={:?}",
+                "editor_frame={:?} editor_window={:?} editor_exiting={} blocking_dialog={:?} blocking_dialog_frame={:?}",
                 state.editor_frame,
                 state.editor_window.as_deref(),
+                state.editor_exiting,
                 state.blocking_dialog.as_deref(),
                 state.blocking_dialog_frame
             ),
@@ -2407,13 +2449,17 @@ fn transition_previous_editor_to_launch_screen(adb: &Path) -> Result<(), String>
         }
 
         let launch_screen = meitu_launch_screen(&state);
-        let action = home_transition_action(
-            &state,
-            discard_point,
-            discard_sent,
-            launch_screen.is_some(),
-            backs_sent,
-        );
+        let action = if home_preflight.observe(&state, launch_screen.is_some(), backs_sent) {
+            HomeTransitionAction::StartHome
+        } else {
+            home_transition_action(
+                &state,
+                discard_point,
+                discard_sent,
+                launch_screen.is_some(),
+                backs_sent,
+            )
+        };
         let action_started = Instant::now();
         transition_diag(
             started,
@@ -2434,6 +2480,58 @@ fn transition_previous_editor_to_launch_screen(adb: &Path) -> Result<(), String>
                     started.elapsed().as_millis()
                 ));
                 return Ok(());
+            }
+            HomeTransitionAction::StartHome => {
+                // A finished editor can leave a retained project display
+                // without a launch activity. Restore the ordinary Meitu
+                // entry point once, without restarting its process, then
+                // wait for the same positive WindowManager readiness proof.
+                let launch_started = Instant::now();
+                deadline = deadline
+                    .max(launch_started + Duration::from_secs(6))
+                    .min(started + Duration::from_secs(20));
+                let launch_timeout = deadline
+                    .saturating_duration_since(Instant::now())
+                    .min(Duration::from_secs(COMMAND_TIMEOUT_SECS));
+                if launch_timeout.is_zero() {
+                    return Err(project_command_error(
+                        "Meitu: no time remains to restore the warm launch screen".into(),
+                    ));
+                }
+                let mut launch = adb_cmd(adb);
+                launch.args([
+                    "shell",
+                    "am",
+                    "start",
+                    "--user",
+                    &worker::user().to_string(),
+                    "--display",
+                    &display_id()?.to_string(),
+                    "-n",
+                    "com.mt.mtxx.mtxx/.alias.MainActivity",
+                ]);
+                let result = run_command(&mut launch, launch_timeout);
+                transition_diag(
+                    started,
+                    deadline,
+                    "warm_home_start",
+                    launch_started,
+                    launch_timeout,
+                    &format!(
+                        "success={} timed_out={} exit={:?} stdout={:?} stderr={:?}",
+                        result.success,
+                        result.timed_out,
+                        result.exit_code,
+                        result.stdout,
+                        result.stderr
+                    ),
+                );
+                if !result.success || result.stdout.contains("Error:") {
+                    return Err(project_command_error(format!(
+                        "Meitu: cannot restore the warm launch screen: {}",
+                        describe_result(&result)
+                    )));
+                }
             }
             HomeTransitionAction::Back
                 if last_back.is_none_or(|sent| sent.elapsed() >= Duration::from_secs(2)) =>
@@ -6405,6 +6503,102 @@ mod meitu_window_tests {
         assert!(home_state.blocking_dialog.is_none());
         assert_eq!(
             home_transition_action(&home_state, None, false, true, 1),
+            HomeTransitionAction::Complete
+        );
+    }
+
+    #[test]
+    fn warm_editor_does_not_send_second_back_to_removing_window() {
+        let active = scoped_window(0, 0, 18, ACTIVITY, "BASE_APPLICATION", "0,0,374,805");
+        let exiting = scoped_window(
+            0,
+            0,
+            18,
+            &format!("{ACTIVITY} EXITING"),
+            "BASE_APPLICATION",
+            "0,0,374,805",
+        ) + "   mAnimatingExit=true mRemoveOnExit=true mDestroying=false mRemoved=false\n";
+        let album = scoped_window(
+            0,
+            0,
+            18,
+            "com.mt.mtxx.mtxx/com.meitu.album.album2.ui.AlbumActivity",
+            "BASE_APPLICATION",
+            "0,0,374,805",
+        );
+        let parse = |dump: &str| calibration_window_from_dump(dump, 18, 0, true);
+        let before = parse(&active);
+        let after = parse(&exiting);
+        assert!(after.editor_surface && after.editor_exiting);
+        assert_eq!(before.editor_window, after.editor_window);
+        assert_eq!(
+            home_transition_action(&before, None, false, false, 1),
+            HomeTransitionAction::Back
+        );
+        assert_eq!(
+            home_transition_action(&after, None, false, false, 1),
+            HomeTransitionAction::WaitForHome
+        );
+        assert_eq!(meitu_launch_screen(&after), None);
+        let home = parse(&album);
+        assert_eq!(meitu_launch_screen(&home), Some("AlbumActivity"));
+        assert_eq!(
+            home_transition_action(&home, None, false, true, 1),
+            HomeTransitionAction::Complete
+        );
+    }
+
+    #[test]
+    fn warm_home_preflight_requires_exited_editor_and_two_vacant_snapshots() {
+        let exited = scoped_window(
+            0,
+            0,
+            18,
+            &format!("{ACTIVITY} EXITING"),
+            "BASE_APPLICATION",
+            "0,0,374,805",
+        );
+        let album = scoped_window(
+            0,
+            0,
+            18,
+            "com.mt.mtxx.mtxx/com.meitu.album.album2.ui.AlbumActivity",
+            "BASE_APPLICATION",
+            "0,0,374,805",
+        );
+        let dialog = scoped_window(
+            0,
+            0,
+            18,
+            "com.mt.mtxx.mtxx/com.meitu.mtxx.img.RestoreDialog",
+            "APPLICATION",
+            "100,100,300,300",
+        );
+        let parse = |dump: &str| calibration_window_from_dump(dump, 18, 0, true);
+        let empty = parse("");
+        let retiring = parse(&exited);
+        let mut preflight = WarmHomePreflight::default();
+        assert!(!preflight.observe(&empty, false, 1));
+        assert!(!preflight.observe(&empty, false, 1));
+        assert!(!preflight.observe(&retiring, false, 0));
+        assert!(!preflight.observe(&empty, false, 1));
+        assert!(!preflight.observe(&retiring, false, 1));
+        assert!(!preflight.observe(&empty, false, 1));
+        assert!(!preflight.observe(&parse(&dialog), false, 1));
+        assert!(!preflight.observe(&empty, false, 1));
+        let launch = parse(&album);
+        assert!(meitu_launch_screen(&launch).is_some());
+        assert!(!preflight.observe(&launch, true, 1));
+        assert!(!preflight.observe(&empty, false, 1));
+        assert!(preflight.observe(&empty, false, 1));
+        assert!(!preflight.observe(&empty, false, 1));
+        assert!(!preflight.observe(&empty, false, 1));
+        assert_eq!(
+            home_transition_action(&empty, None, false, false, 1),
+            HomeTransitionAction::WaitForHome
+        );
+        assert_eq!(
+            home_transition_action(&launch, None, false, true, 1),
             HomeTransitionAction::Complete
         );
     }
