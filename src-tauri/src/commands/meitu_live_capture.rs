@@ -349,8 +349,12 @@ pub(super) fn pixels() -> Option<(i32, i32, Vec<u8>)> {
 }
 
 pub(super) fn timed_pixels() -> Option<TimedPixels> {
+    timed_pixels_timeout(Duration::from_secs(10))
+}
+
+pub(super) fn timed_pixels_timeout(timeout: Duration) -> Option<TimedPixels> {
     let slot = display_slot().lock().ok()?;
-    display_pixels(slot.as_ref()?, Duration::from_secs(10))
+    display_pixels(slot.as_ref()?, timeout)
 }
 
 pub(crate) fn macro_capture_set_editor_frame(id: &str, frame: [i32; 4]) -> Option<bool> {

@@ -85,7 +85,9 @@ function actionLabel(step: MeituMacroStep): { type: string; name: string } {
 }
 
 export async function runBenchmark(
-  target: { kind: "scenario"; scenario: NamedMacro } | { kind: "templateProbe"; meituName: string },
+  target:
+    | { kind: "scenario"; scenario: NamedMacro }
+    | { kind: "templateProbe"; meituName: string; apply?: boolean },
   referencePaths: string[],
   workerCount: number,
   photoCount: number,
@@ -101,6 +103,7 @@ export async function runBenchmark(
     throw new Error("Сейчас нельзя запустить замер: идёт обработка или запись сценария.");
   }
   const templateName = target.kind === "templateProbe" ? target.meituName : undefined;
+  const applyTemplate = target.kind === "templateProbe" && target.apply === true;
   const scenario = target.kind === "scenario" ? target.scenario : null;
   if (
     templateName !== undefined &&
@@ -351,79 +354,83 @@ export async function runBenchmark(
         }
         setWorkerState(worker, { stage: "ready" });
         if (templateName !== undefined) {
-          activeStage = "template inspection";
+          activeStage = applyTemplate ? "template application" : "template inspection";
           activeStageStarted = performance.now();
           setWorkerState(worker, { stage: "running", actionName: "Проверка шаблона" });
-          const probe = await inspectMeituTemplate(templateName, runId);
+          const probe = await inspectMeituTemplate(templateName, runId, applyTemplate);
           if (signal.aborted) {
             markCancelled(worker);
             return false;
           }
           templateProbes.push(probe);
           record(worker, activeStage, performance.now() - activeStageStarted);
-          setWorkerState(worker, { stage: "diagnosed", finishedAt: Date.now() });
-          // This path proves visible identity only. It must never enter Save.
-          return false;
+          if (!applyTemplate) {
+            setWorkerState(worker, { stage: "diagnosed", finishedAt: Date.now() });
+            return false;
+          }
+          if (!probe.application)
+            throw new Error("Применение шаблона не подтверждено. Экспорт не запущен.");
+        } else {
+          setWorkerState(worker, { stage: "running", actionIndex: 0 });
+          const replayStarted = performance.now();
+          activeStage = "replay";
+          activeStageStarted = replayStarted;
+          await replayMeituMacro(snapshot.steps, snapshot.width, snapshot.height, {
+            projectWorker: worker,
+            runId,
+            onStep: (progress) => {
+              // Ignore stale events from a previous run or another worker.
+              if (signal.aborted || progress.runId !== runId || progress.projectWorker !== worker)
+                return;
+              const current = workerStates.get(worker);
+              if (current?.stage !== "running" || current.job !== job + 1) return;
+              const key = `${worker}:${progress.index}`;
+              if (!progress.completed) {
+                if (!actionStarts.has(key)) actionStarts.set(key, performance.now());
+              } else {
+                if (
+                  progress.inputMs !== null &&
+                  progress.delayMs !== null &&
+                  progress.frameWaitMs !== null
+                ) {
+                  const parts = actionParts.get(progress.index) ?? {
+                    input: [],
+                    delay: [],
+                    frame: [],
+                  };
+                  parts.input.push(progress.inputMs);
+                  parts.delay.push(progress.delayMs);
+                  parts.frame.push(progress.frameWaitMs);
+                  actionParts.set(progress.index, parts);
+                }
+                const started = actionStarts.get(key);
+                if (started !== undefined) {
+                  const values = actionTimes.get(progress.index) ?? [];
+                  values.push(performance.now() - started);
+                  actionTimes.set(progress.index, values);
+                  actionStarts.delete(key);
+                }
+              }
+              const step = snapshot.steps[progress.index];
+              if (!step) return;
+              const label = actionLabel(step);
+              setWorkerState(worker, {
+                stage: "running",
+                actionIndex: progress.index + 1,
+                actionType: label.type,
+                actionName: label.name,
+                inputs: progress.dispatch
+                  ? [
+                      ...(current.inputs ?? []),
+                      { index: progress.index, dispatch: progress.dispatch },
+                    ]
+                  : current.inputs,
+                waiting: progress.completed ? null : progress.wait ? progress : current.waiting,
+              });
+            },
+          });
+          record(worker, "replay", performance.now() - replayStarted);
         }
-        setWorkerState(worker, { stage: "running", actionIndex: 0 });
-        const replayStarted = performance.now();
-        activeStage = "replay";
-        activeStageStarted = replayStarted;
-        await replayMeituMacro(snapshot.steps, snapshot.width, snapshot.height, {
-          projectWorker: worker,
-          runId,
-          onStep: (progress) => {
-            // Ignore stale events from a previous run or another worker.
-            if (signal.aborted || progress.runId !== runId || progress.projectWorker !== worker)
-              return;
-            const current = workerStates.get(worker);
-            if (current?.stage !== "running" || current.job !== job + 1) return;
-            const key = `${worker}:${progress.index}`;
-            if (!progress.completed) {
-              if (!actionStarts.has(key)) actionStarts.set(key, performance.now());
-            } else {
-              if (
-                progress.inputMs !== null &&
-                progress.delayMs !== null &&
-                progress.frameWaitMs !== null
-              ) {
-                const parts = actionParts.get(progress.index) ?? {
-                  input: [],
-                  delay: [],
-                  frame: [],
-                };
-                parts.input.push(progress.inputMs);
-                parts.delay.push(progress.delayMs);
-                parts.frame.push(progress.frameWaitMs);
-                actionParts.set(progress.index, parts);
-              }
-              const started = actionStarts.get(key);
-              if (started !== undefined) {
-                const values = actionTimes.get(progress.index) ?? [];
-                values.push(performance.now() - started);
-                actionTimes.set(progress.index, values);
-                actionStarts.delete(key);
-              }
-            }
-            const step = snapshot.steps[progress.index];
-            if (!step) return;
-            const label = actionLabel(step);
-            setWorkerState(worker, {
-              stage: "running",
-              actionIndex: progress.index + 1,
-              actionType: label.type,
-              actionName: label.name,
-              inputs: progress.dispatch
-                ? [
-                    ...(current.inputs ?? []),
-                    { index: progress.index, dispatch: progress.dispatch },
-                  ]
-                : current.inputs,
-              waiting: progress.completed ? null : progress.wait ? progress : current.waiting,
-            });
-          },
-        });
-        record(worker, "replay", performance.now() - replayStarted);
         if (signal.aborted) {
           markCancelled(worker);
           return false;
@@ -592,7 +599,7 @@ export async function runBenchmark(
       ([source, jobs]) => `  ${source}: jobs ${jobs.join(", ")}`
     );
     const cleanupLine =
-      templateName !== undefined
+      templateName !== undefined && !applyTemplate
         ? "Diagnostic only: no export attempted"
         : pendingCleanups.length
           ? `Android cleanup pending: ${pendingCleanups.length} (` +
@@ -620,11 +627,12 @@ export async function runBenchmark(
     const lines = [
       `Apricot benchmark ${runId}`,
       `Build base commit: ${import.meta.env.VITE_APRICOT_COMMIT} (working tree may contain changes)`,
-      `Workers: ${workerLimit}; photos: ${totalPhotos}; ${scenario ? `scenario: ${scenario.name}` : `template inspection: ${templateName}`}; monitoring: ${monitoring ? "on" : "off"}`,
+      `Workers: ${workerLimit}; photos: ${totalPhotos}; ${scenario ? `scenario: ${scenario.name}` : `template ${applyTemplate ? "application" : "inspection"}: ${templateName}`}; monitoring: ${monitoring ? "on" : "off"}`,
       ...templateProbes.map(
         (probe) =>
-          `Template visible on display ${probe.displayId}; bounds=${probe.bounds.join(",")}; already applied=${probe.alreadyApplied}; no exports attempted.`
+          `Template visible on display ${probe.displayId}; bounds=${probe.bounds.join(",")}; already applied=${probe.alreadyApplied}.${probe.application ? ` Marker confirmed (${probe.application.markerMs} ms); ROI=${probe.application.roi.join(",")}; delta=${probe.application.meanDelta.toFixed(2)}; baseline=${probe.application.baselineMs} ms; settled=${probe.application.settledMs} ms.` : " No export attempted."}`
       ),
+      ...resultPaths.map((path) => `Saved benchmark export: ${path}`),
       warmExportsLine,
       ...(jobInputNames.size ? ["Input assignment (job → source):", ...inputAssignmentLines] : []),
       cleanupLine,

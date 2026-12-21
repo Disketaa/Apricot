@@ -30,6 +30,7 @@ public final class ApricotHierarchy {
                 .append("\" content-desc=\"").append(attr(call(node, "getContentDescription")))
                 .append("\" enabled=\"").append(call(node, "isEnabled"))
                 .append("\" clickable=\"").append(call(node, "isClickable"))
+                .append("\" scrollable=\"").append(call(node, "isScrollable"))
                 .append("\" bounds=\"[").append(rectClass.getField("left").getInt(rect))
                 .append(',').append(rectClass.getField("top").getInt(rect))
                 .append("][").append(rectClass.getField("right").getInt(rect))

@@ -125,13 +125,14 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
   // each worker keeps exactly one outstanding preview request.
   const previewCanvases = useRef(new Map<number, HTMLCanvasElement>());
 
-  const start = () => {
+  const start = (applyTemplate = false) => {
     if (processing || !referencePath || abortRef.current) return;
     const scenario = scenarios.find((item) => item.id === scenarioId);
     const target = templateMode
       ? selectedTemplate && {
           kind: "templateProbe" as const,
           meituName: selectedTemplate.meituName,
+          apply: applyTemplate,
         }
       : scenario && { kind: "scenario" as const, scenario };
     if (!target) return;
@@ -165,8 +166,15 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
       .then((result) => {
         if (!templateMode) {
           setSummary(formatSummary(result));
+        } else if (applyTemplate && result.resultPaths[0]) {
+          const warning = result.failures.length ? " Подробности в логе." : "";
+          setSummary(
+            `Шаблон применён. Результат в кэше бенчмарка: ${referenceFileName(result.resultPaths[0])}.${warning}`
+          );
         } else if (result.cancelled) {
-          setSummary("Проверка отменена. Сохранение не запускалось.");
+          setSummary("Проверка отменена. Сохранённого результата нет.");
+        } else if (applyTemplate) {
+          setSummary(result.failures[0] ?? "Подтверждённого результата нет. Подробности в логе.");
         } else if (result.templateProbe) {
           const probe = result.templateProbe;
           const marker = probe.alreadyApplied ? " Маркер уже присутствует." : "";
@@ -273,7 +281,7 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
           ? referenceError
             ? "Нет эталонного фото. Добавьте его в «Сценариях»."
             : "Загрузка эталонного фото…"
-          : "Одно эталонное фото. Проверка не применяет шаблон и не сохраняет результат."
+          : "Одно эталонное фото. Подтверждённый результат сохраняется в кэш бенчмарка."
       : running
         ? `Фото: ${workerStates.reduce((sum, state) => sum + state.completedPhotos, 0)} / ${photoCount} · активных воркеров ${activeWorkers} из ${workerCount}`
         : "Ожидание запуска");
@@ -427,104 +435,114 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
             </div>
           ) : null}
         </div>
+
+        <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-white/[0.08] px-6 py-4">
+          <div className="flex shrink-0 flex-wrap items-center gap-2">
+            <div className="flex items-center gap-2">
+              <div className="px-1">
+                <StudioKnob
+                  label="Воркеры"
+                  value={previewWorkerCount}
+                  min={1}
+                  max={MAX_MEITU_WORKERS}
+                  step={1}
+                  disabled={controlsDisabled || templateMode}
+                  inline={{
+                    icon: (
+                      <WorkerIcon
+                        size={16}
+                        strokeWidth={1.5}
+                        color={workerAnimal.color}
+                        aria-hidden="true"
+                      />
+                    ),
+                    text: String(previewWorkerCount),
+                    title: "Воркеры: тяните вверх или вниз",
+                  }}
+                  onChange={setWorkerCount}
+                />
+              </div>
+            </div>
+            <div className="flex items-center gap-2">
+              <div className="px-1">
+                <StudioKnob
+                  label="Фото"
+                  value={templateMode ? 1 : photoCount}
+                  min={1}
+                  max={100}
+                  step={1}
+                  disabled={controlsDisabled || templateMode}
+                  inline={{
+                    icon: (
+                      <Images
+                        size={16}
+                        strokeWidth={1.5}
+                        color={STUDIO_ACCENTS.sky}
+                        aria-hidden="true"
+                      />
+                    ),
+                    text: String(templateMode ? 1 : photoCount),
+                    title: "Фото: тяните вверх или вниз",
+                  }}
+                  onChange={setPhotoCount}
+                />
+              </div>
+            </div>
+          </div>
+
+          <div className="flex min-w-0 flex-1 basis-36 items-center gap-1">
+            <p
+              className="min-w-0 truncate text-xs text-white/60 tabular-nums"
+              role="status"
+              title={statusText}
+            >
+              {statusText}
+            </p>
+            <div className="shrink-0">
+              <StudioIconButton
+                icon={copyStatus === "Скопировано" ? Check : Copy}
+                label={fullReport ? "Копировать отчёт" : "Копировать статус"}
+                variant="ghost"
+                disabled={!copyText}
+                onClick={() => copyReport(copyText)}
+              />
+            </div>
+            <span className="sr-only" role="status">
+              {copyStatus}
+            </span>
+          </div>
+          <div className="flex flex-wrap items-center gap-2 @xl:ml-auto">
+            <div className="shrink-0">
+              <StudioButton
+                label="Отмена"
+                icon={Square}
+                variant="destructive"
+                disabled={!running}
+                onClick={cancel}
+              />
+            </div>
+            {templateMode && (
+              <div className="shrink-0">
+                <StudioButton
+                  label="Только найти"
+                  variant="secondary"
+                  disabled={!canStart}
+                  onClick={() => start()}
+                />
+              </div>
+            )}
+            <div className="shrink-0">
+              <StudioButton
+                label={templateMode ? "Применить и сохранить" : "Запустить"}
+                icon={Play}
+                variant="primary"
+                disabled={!canStart}
+                onClick={() => start(templateMode)}
+              />
+            </div>
+          </div>
+        </div>
       </section>
-
-      <div className="mt-3 flex flex-wrap items-center gap-x-3 gap-y-2">
-        <div className="flex shrink-0 flex-wrap items-center gap-2">
-          <div className="flex items-center gap-2">
-            <div className="px-1">
-              <StudioKnob
-                label="Воркеры"
-                value={previewWorkerCount}
-                min={1}
-                max={MAX_MEITU_WORKERS}
-                step={1}
-                disabled={controlsDisabled || templateMode}
-                inline={{
-                  icon: (
-                    <WorkerIcon
-                      size={16}
-                      strokeWidth={1.5}
-                      color={workerAnimal.color}
-                      aria-hidden="true"
-                    />
-                  ),
-                  text: String(previewWorkerCount),
-                  title: "Воркеры: тяните вверх или вниз",
-                }}
-                onChange={setWorkerCount}
-              />
-            </div>
-          </div>
-          <div className="flex items-center gap-2">
-            <div className="px-1">
-              <StudioKnob
-                label="Фото"
-                value={templateMode ? 1 : photoCount}
-                min={1}
-                max={100}
-                step={1}
-                disabled={controlsDisabled || templateMode}
-                inline={{
-                  icon: (
-                    <Images
-                      size={16}
-                      strokeWidth={1.5}
-                      color={STUDIO_ACCENTS.sky}
-                      aria-hidden="true"
-                    />
-                  ),
-                  text: String(templateMode ? 1 : photoCount),
-                  title: "Фото: тяните вверх или вниз",
-                }}
-                onChange={setPhotoCount}
-              />
-            </div>
-          </div>
-        </div>
-
-        <div className="flex min-w-0 flex-1 basis-36 items-center gap-1">
-          <p
-            className="min-w-0 truncate text-xs text-white/60 tabular-nums"
-            role="status"
-            title={statusText}
-          >
-            {statusText}
-          </p>
-          <div className="shrink-0">
-            <StudioIconButton
-              icon={copyStatus === "Скопировано" ? Check : Copy}
-              label={fullReport ? "Копировать отчёт" : "Копировать статус"}
-              variant="ghost"
-              disabled={!copyText}
-              onClick={() => copyReport(copyText)}
-            />
-          </div>
-          <span className="sr-only" role="status">
-            {copyStatus}
-          </span>
-        </div>
-        <div className="flex flex-wrap items-center gap-2 @xl:ml-auto">
-          <div className="shrink-0">
-            <StudioButton
-              label="Отмена"
-              icon={Square}
-              variant="destructive"
-              disabled={!running}
-              onClick={cancel}
-            />
-          </div>
-          <div className="shrink-0">
-            <StudioButton
-              label={templateMode ? "Проверить шаблон" : "Запустить"}
-              icon={Play}
-              variant="primary"
-              disabled={!canStart}
-              onClick={start}
-            />
-          </div>
-        </div>
-      </div>
 
       <section
         aria-labelledby="benchmark-worker-preview"

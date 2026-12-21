@@ -14,9 +14,18 @@ pub enum MatchError {
     InvalidHierarchy,
     UnsupportedLayout,
     Missing,
+    RetouchToolbarUnconfirmed,
+    TemplatesControlMissing,
+    CarouselCanScroll,
     Ambiguous,
     UnsafeCard,
     UnsafeControl(Box<RejectedControl>),
+}
+
+impl MatchError {
+    pub fn waits_for_activation(&self) -> bool {
+        matches!(self, Self::UnsafeControl(detail) if detail.reason == "disabled-node")
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -34,9 +43,32 @@ struct Node {
     text: String,
     desc: String,
     bounds: Option<[i32; 4]>,
-    enabled: bool,
-    clickable: bool,
-    hidden: bool,
+    enabled: Option<bool>,
+    clickable: Option<bool>,
+    visible: Option<bool>,
+    scrollable: Option<bool>,
+}
+
+impl Node {
+    fn enabled(&self) -> bool {
+        self.enabled == Some(true)
+    }
+
+    fn clickable(&self) -> bool {
+        self.clickable == Some(true)
+    }
+
+    fn hidden(&self) -> bool {
+        self.visible == Some(false)
+    }
+}
+
+fn flag(value: &str) -> Result<Option<bool>, MatchError> {
+    match value {
+        "true" => Ok(Some(true)),
+        "false" => Ok(Some(false)),
+        _ => Err(MatchError::InvalidHierarchy),
+    }
 }
 
 fn bounds(raw: &str) -> Option<[i32; 4]> {
@@ -71,9 +103,10 @@ fn read_node(event: &BytesStart<'_>, parent: Option<usize>) -> Result<Node, Matc
             "text" => node.text = value.into_owned(),
             "content-desc" => node.desc = value.into_owned(),
             "bounds" => node.bounds = bounds(&value),
-            "enabled" => node.enabled = value == "true",
-            "clickable" => node.clickable = value == "true",
-            "visible-to-user" => node.hidden = value == "false",
+            "enabled" => node.enabled = flag(&value)?,
+            "clickable" => node.clickable = flag(&value)?,
+            "visible-to-user" => node.visible = flag(&value)?,
+            "scrollable" => node.scrollable = flag(&value)?,
             _ => {}
         }
     }
@@ -132,6 +165,21 @@ fn ancestors(nodes: &[Node], index: usize) -> impl Iterator<Item = usize> + '_ {
 /// Profile/display freshness and full-carousel uniqueness belong to the caller.
 /// This matcher only checks the supported layout of a single hierarchy sample.
 pub fn find_template_card(xml: &str, exact_title: &str) -> Result<TemplateCard, MatchError> {
+    find_template_card_in(xml, exact_title, false)
+}
+
+pub fn find_template_card_for_apply(
+    xml: &str,
+    exact_title: &str,
+) -> Result<TemplateCard, MatchError> {
+    find_template_card_in(xml, exact_title, true)
+}
+
+fn find_template_card_in(
+    xml: &str,
+    exact_title: &str,
+    require_full_viewport: bool,
+) -> Result<TemplateCard, MatchError> {
     if exact_title.trim().is_empty() {
         return Err(MatchError::InvalidName);
     }
@@ -140,8 +188,11 @@ pub fn find_template_card(xml: &str, exact_title: &str) -> Result<TemplateCard, 
         n.package == MEITU && n.id == CAROUSEL && n.class.ends_with(".RecyclerView")
     });
     let (carousel, viewport) = carousels.next().ok_or(MatchError::UnsupportedLayout)?;
-    if carousels.next().is_some() || !viewport.enabled || viewport.hidden {
+    if carousels.next().is_some() || !viewport.enabled() || viewport.hidden() {
         return Err(MatchError::UnsupportedLayout);
+    }
+    if require_full_viewport && viewport.scrollable != Some(false) {
+        return Err(MatchError::CarouselCanScroll);
     }
     let viewport = viewport.bounds.ok_or(MatchError::UnsupportedLayout)?;
 
@@ -158,7 +209,7 @@ pub fn find_template_card(xml: &str, exact_title: &str) -> Result<TemplateCard, 
     }
     let mut path = ancestors(&nodes, label).take_while(|&p| p != carousel);
     let card = path
-        .find(|&p| nodes[p].clickable)
+        .find(|&p| nodes[p].clickable())
         .ok_or(MatchError::UnsafeCard)?;
     let candidate = &nodes[card];
     let card_bounds = candidate.bounds.ok_or(MatchError::UnsafeCard)?;
@@ -167,7 +218,7 @@ pub fn find_template_card(xml: &str, exact_title: &str) -> Result<TemplateCard, 
         || !name.bounds.is_some_and(|b| contains(card_bounds, b))
         || std::iter::once(label)
             .chain(ancestors(&nodes, label).take_while(|&p| p != carousel))
-            .any(|p| nodes[p].package != MEITU || !nodes[p].enabled || nodes[p].hidden)
+            .any(|p| nodes[p].package != MEITU || !nodes[p].enabled() || nodes[p].hidden())
     {
         return Err(MatchError::UnsafeCard);
     }
@@ -176,14 +227,14 @@ pub fn find_template_card(xml: &str, exact_title: &str) -> Result<TemplateCard, 
         marker.package == MEITU
             && marker.id == APPLIED_OVERLAY
             && marker.class == "android.widget.ImageView"
-            && ancestors(&nodes, *index).find(|&p| nodes[p].clickable) == Some(card)
+            && ancestors(&nodes, *index).find(|&p| nodes[p].clickable()) == Some(card)
     });
     let applied = markers.next().is_some_and(|(index, marker)| {
         marker.bounds == Some(card_bounds)
-            && !marker.hidden
+            && !marker.hidden()
             && !ancestors(&nodes, index)
                 .take_while(|&p| p != card)
-                .any(|p| nodes[p].hidden)
+                .any(|p| nodes[p].hidden())
     }) && markers.next().is_none();
     Ok(TemplateCard {
         bounds: card_bounds,
@@ -205,6 +256,55 @@ pub struct RejectedControl {
     pub control: Option<[i32; 4]>,
     pub viewport: Option<[i32; 4]>,
     pub frame: [i32; 4],
+    pub path_flags: Vec<ControlNodeFlags>,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub struct ControlNodeFlags {
+    pub role: &'static str,
+    pub package: &'static str,
+    pub enabled: Option<bool>,
+    pub clickable: Option<bool>,
+    pub visible: Option<bool>,
+    pub bounds: Option<[i32; 4]>,
+    pub blocked: bool,
+}
+
+fn control_flags(node: &Node, role: &'static str, blocked: bool) -> ControlNodeFlags {
+    ControlNodeFlags {
+        role,
+        package: match node.package.as_str() {
+            MEITU => "meitu",
+            "" => "not-reported",
+            _ => "other",
+        },
+        enabled: node.enabled,
+        clickable: node.clickable,
+        visible: node.visible,
+        bounds: node.bounds,
+        blocked,
+    }
+}
+
+fn control_failure(node: &Node, metadata: bool) -> Option<&'static str> {
+    if node.package != MEITU {
+        return Some(if node.package.is_empty() {
+            "package-not-reported"
+        } else {
+            "foreign-node"
+        });
+    }
+    if node.hidden() {
+        return Some("hidden-node");
+    }
+    match node.enabled {
+        Some(true) => None,
+        // An explicitly non-clickable caption/wrapper is not the control
+        // receiving the tap. Its package, visibility and geometry still matter.
+        Some(false) if metadata && node.clickable == Some(false) => None,
+        Some(false) => Some("disabled-node"),
+        None => Some("enabled-not-reported"),
+    }
 }
 
 fn visible_viewport(nodes: &[Node], index: usize, frame: [i32; 4]) -> Option<[i32; 4]> {
@@ -213,7 +313,7 @@ fn visible_viewport(nodes: &[Node], index: usize, frame: [i32; 4]) -> Option<[i3
         .map(|p| &nodes[p])
         .filter(|node| node.class.ends_with("ScrollView") || node.class.ends_with(".RecyclerView"))
     {
-        if ancestor.package != MEITU || !ancestor.enabled || ancestor.hidden {
+        if ancestor.package != MEITU || !ancestor.enabled() || ancestor.hidden() {
             return None;
         }
         let [l, t, r, b] = ancestor.bounds?;
@@ -245,20 +345,23 @@ fn control_name<'a>(node: &Node, labels: &[&'a str]) -> Option<&'a str> {
 /// Require the Editor control and an independent marker seen in retouch.
 pub fn is_retouch_toolbar(xml: &str, frame: [i32; 4]) -> Result<bool, MatchError> {
     let nodes = parse(xml)?;
-    let has = |labels: &[&str]| {
-        nodes.iter().enumerate().any(|(index, node)| {
-            node.package == MEITU
-                && node.enabled
-                && !node.hidden
-                && control_name(node, labels).is_some()
-                && node.bounds.is_some_and(|rect| {
-                    lower_band(frame, rect)
-                        && visible_viewport(&nodes, index, frame).is_some_and(|v| contains(v, rect))
-                })
-        })
+    // The title can be a decorative child whose enabled flag does not
+    // represent the clickable control. Use the same guards as navigation.
+    let has = |labels: &[&str]| find_control_in(&nodes, labels, frame).is_ok();
+    let retouch =
+        has(&["Редактор", "Editor"]) && (has(&["Зубы", "Teeth"]) || has(&["Макияж", "Makeup"]));
+    // A visible main-editor marker still blocks navigation even if its own
+    // click target is disabled or not safe enough to resolve.
+    let main_editor_marker = |(index, node): (usize, &Node)| {
+        node.package == MEITU
+            && !node.hidden()
+            && control_name(node, &["Ретушь", "Retouch"]).is_some()
+            && node.bounds.is_some_and(|rect| {
+                lower_band(frame, rect)
+                    && visible_viewport(&nodes, index, frame).is_some_and(|v| contains(v, rect))
+            })
     };
-    let retouch = has(&["Редактор", "Editor"]) && has(&["Зубы", "Teeth", "Макияж", "Makeup"]);
-    if retouch && has(&["Ретушь", "Retouch"]) {
+    if retouch && nodes.iter().enumerate().any(main_editor_marker) {
         return Err(MatchError::Ambiguous);
     }
     Ok(retouch)
@@ -268,15 +371,22 @@ pub fn is_retouch_toolbar(xml: &str, frame: [i32; 4]) -> Result<bool, MatchError
 /// Only the label's verified interior may be tapped; the ancestor's raw center
 /// can land offscreen on a horizontally clipped toolbar entry.
 pub fn find_control(xml: &str, labels: &[&str], frame: [i32; 4]) -> Result<Control, MatchError> {
-    let nodes = parse(xml)?;
+    find_control_in(&parse(xml)?, labels, frame)
+}
+
+fn find_control_in(
+    nodes: &[Node],
+    labels: &[&str],
+    frame: [i32; 4],
+) -> Result<Control, MatchError> {
     let [fl, ft, fr, fb] = frame;
     let mut matched = None;
     for (index, label) in nodes.iter().enumerate().filter(|(_, n)| n.package == MEITU) {
         let Some(name) = control_name(label, labels) else {
             continue;
         };
-        let viewport = visible_viewport(&nodes, index, frame);
-        let reject = |reason, control| {
+        let viewport = visible_viewport(nodes, index, frame);
+        let reject_with_flags = |reason, control, path_flags| {
             MatchError::UnsafeControl(Box::new(RejectedControl {
                 name: name.into(),
                 reason,
@@ -284,11 +394,13 @@ pub fn find_control(xml: &str, labels: &[&str], frame: [i32; 4]) -> Result<Contr
                 control,
                 viewport,
                 frame,
+                path_flags,
             }))
         };
+        let reject = |reason, control| reject_with_flags(reason, control, Vec::new());
         let card = std::iter::once(index)
-            .chain(ancestors(&nodes, index))
-            .find(|&p| nodes[p].clickable)
+            .chain(ancestors(nodes, index))
+            .find(|&p| nodes[p].clickable())
             .ok_or_else(|| reject("no-clickable-ancestor", None))?;
         let control = &nodes[card];
         let bounds @ [l, t, r, b] = control
@@ -312,13 +424,32 @@ pub fn find_control(xml: &str, labels: &[&str], frame: [i32; 4]) -> Result<Contr
         if !contains(available, label_bounds) || !contains(bounds, label_bounds) {
             return Err(reject("label-outside-viewport-or-control", Some(bounds)));
         }
-        if std::iter::once(index)
-            .chain(ancestors(&nodes, index))
+        let mut disabled = None;
+        for p in std::iter::once(index)
+            .chain(ancestors(nodes, index))
             .take_while(|&p| p != card)
             .chain(std::iter::once(card))
-            .any(|p| nodes[p].package != MEITU || !nodes[p].enabled || nodes[p].hidden)
         {
-            return Err(reject("hidden-disabled-or-foreign-node", Some(bounds)));
+            let metadata = p != card && nodes[p].bounds.is_some_and(|b| contains(b, label_bounds));
+            if let Some(reason) = control_failure(&nodes[p], metadata) {
+                let evidence = || {
+                    let mut flags = vec![control_flags(label, "label", p == index)];
+                    if p != index && p != card {
+                        flags.push(control_flags(&nodes[p], "ancestor", true));
+                    }
+                    flags.push(control_flags(control, "target", p == card));
+                    flags
+                };
+                if reason != "disabled-node" {
+                    return Err(reject_with_flags(reason, Some(bounds), evidence()));
+                }
+                if disabled.is_none() {
+                    disabled = Some(reject_with_flags(reason, Some(bounds), evidence()));
+                }
+            }
+        }
+        if let Some(error) = disabled {
+            return Err(error);
         }
         let [x, y] = [x1 + (x2 - x1) / 2, y1 + (y2 - y1) / 2];
         if x <= x1 || x >= x2 || y <= y1 || y >= y2 {
@@ -405,6 +536,34 @@ mod tests {
         format!(
             r#"<?xml version="1.0" encoding="UTF-8"?><hierarchy rotation="0">{editor}</hierarchy>"#
         )
+    }
+
+    #[test]
+    fn application_requires_non_scrollable_carousel_and_exactly_one_card() {
+        let xml = sample(&card(NAME, 957, false));
+        assert_eq!(
+            find_template_card_for_apply(&xml, NAME),
+            Err(MatchError::CarouselCanScroll)
+        );
+        let flags = r#"enabled="true" clickable="false""#;
+        let xml_with = |contents: &str, scrollable: &str| {
+            sample(contents).replace(flags, &format!(r#"{flags} scrollable="{scrollable}""#))
+        };
+        assert_eq!(
+            find_template_card_for_apply(&xml_with(&card(NAME, 957, false), "true"), NAME),
+            Err(MatchError::CarouselCanScroll)
+        );
+        assert_eq!(
+            find_template_card_for_apply(&xml_with(&card(NAME, 957, false), "false"), NAME)
+                .unwrap()
+                .bounds,
+            BASE
+        );
+        let duplicate = format!("{}{}", card(NAME, 957, false), card(NAME, 1015, false));
+        assert_eq!(
+            find_template_card_for_apply(&xml_with(&duplicate, "false"), NAME),
+            Err(MatchError::Ambiguous)
+        );
     }
 
     #[test]
@@ -627,5 +786,140 @@ mod tests {
             is_retouch_toolbar(&conflicting, frame),
             Err(MatchError::Ambiguous)
         );
+    }
+
+    #[test]
+    fn retouch_toolbar_accepts_decorative_labels_only_on_verified_controls() {
+        let control = |title: &str, x: i32, y: i32, flags: &str| {
+            let caption = node(
+                "android.widget.TextView",
+                "",
+                title,
+                &format!("[{},{}][{},{}]", x + 5, y + 26, x + 52, y + 44),
+                r#"enabled="false" clickable="false""#,
+                "",
+            );
+            node(
+                "android.widget.FrameLayout",
+                "",
+                "",
+                &format!("[{x},{y}][{},{}]", x + 58, y + 68),
+                flags,
+                &caption,
+            )
+        };
+        let frame = [0, 0, 374, 805];
+        let active = r#"enabled="true" clickable="true""#;
+        let editor = control("Editor", 12, 704, active);
+        let teeth = control("Teeth", 74, 704, active);
+        let probe = |marker: &str| {
+            is_retouch_toolbar(&format!("<hierarchy>{editor}{marker}</hierarchy>"), frame)
+        };
+        assert_eq!(probe(&teeth), Ok(true));
+        assert_eq!(
+            probe(&control(
+                "Teeth",
+                74,
+                704,
+                r#"enabled="false" clickable="true""#
+            )),
+            Ok(false)
+        );
+        assert_eq!(
+            probe(&control(
+                "Teeth",
+                74,
+                704,
+                r#"enabled="true" clickable="true" visible-to-user="false""#
+            )),
+            Ok(false)
+        );
+        assert_eq!(probe(&teeth.replace(MEITU, "android")), Ok(false));
+        assert_eq!(probe(&control("Teeth", 74, 200, active)), Ok(false));
+        let contradictory = format!("{teeth}{}", control("Retouch", 310, 704, active));
+        assert_eq!(probe(&contradictory), Err(MatchError::Ambiguous));
+        let contradictory_disabled = format!(
+            "{teeth}{}",
+            control("Retouch", 310, 704, r#"enabled="false" clickable="true""#)
+        );
+        assert_eq!(probe(&contradictory_disabled), Err(MatchError::Ambiguous));
+    }
+
+    #[test]
+    fn archived_apricot_helper_keeps_unreported_visibility_distinct() {
+        // Sanitized main attributes and exact nesting from the older
+        // meitu-export-1797773175425495900/ui.xml, not from the failed run.
+        let xml = r#"<hierarchy>
+<node text="" resource-id="com.mt.mtxx.mtxx:id/U0" class="android.widget.LinearLayout" package="com.mt.mtxx.mtxx" content-desc="" enabled="true" clickable="true" bounds="[18,360][356,408]">
+<node text="Сохранить как шаблон" resource-id="" class="android.widget.TextView" package="com.mt.mtxx.mtxx" content-desc="" enabled="true" clickable="false" bounds="[70,373][356,394]">
+</node>
+</node>
+</hierarchy>"#;
+        let nodes = parse(xml).unwrap();
+        assert_eq!(nodes[0].visible, None);
+        assert!(nodes[0].enabled() && nodes[0].clickable() && !nodes[0].hidden());
+        assert_eq!(nodes[1].parent, Some(0));
+        assert_eq!(nodes[1].enabled, Some(true));
+        assert_eq!(nodes[1].clickable, Some(false));
+        assert_eq!(
+            parse(&xml.replacen(r#"enabled="true""#, "", 1)).unwrap()[0].enabled,
+            None
+        );
+    }
+
+    #[test]
+    fn known_retouch_geometry_waits_for_enablement_without_relaxing_guards() {
+        // Geometry observed in run-mxwki2z3; the flag alternatives are
+        // synthetic because that run did not retain its hierarchy.
+        let xml = r#"<hierarchy>
+<node text="" resource-id="" class="android.widget.FrameLayout" package="com.mt.mtxx.mtxx" content-desc="" enabled="true" clickable="true" bounds="[316,705][374,805]">
+<node text="Ретушь" resource-id="" class="android.widget.TextView" package="com.mt.mtxx.mtxx" content-desc="" enabled="true" clickable="false" bounds="[326,755][364,771]">
+</node>
+</node>
+</hierarchy>"#;
+        let frame = [0, 0, 374, 805];
+        let inspect = |sample: &str| find_control(sample, &["Ретушь"], frame);
+        let marker = r#"enabled="true" clickable="false""#;
+        let inert = r#"enabled="false" clickable="false""#;
+        let disabled_label = xml.replace(marker, inert);
+        assert_eq!(inspect(&disabled_label).unwrap().tap, [345, 763]);
+        let caption = disabled_label
+            .lines()
+            .find(|line| line.contains("TextView"))
+            .unwrap();
+        let wrapper = r#"<node text="" class="android.widget.FrameLayout" package="com.mt.mtxx.mtxx" enabled="false" clickable="false" bounds="[316,705][374,805]">"#;
+        let wrapped = disabled_label.replace(caption, &format!("{wrapper}{caption}</node>"));
+        assert_eq!(inspect(&wrapped).unwrap().tap, [345, 763]);
+        let hidden = disabled_label.replace(inert, &format!(r#"{inert} visible-to-user="false""#));
+        assert!(inspect(&hidden).is_err());
+        let foreign = wrapped.replace(wrapper, &wrapper.replace("com.mt.mtxx.mtxx", "android"));
+        assert!(inspect(&foreign).is_err());
+        let disabled = xml.replacen(r#"enabled="true""#, r#"enabled="false""#, 1);
+        let unavailable = inspect(&disabled).unwrap_err();
+        assert!(unavailable.waits_for_activation());
+        assert!(matches!(unavailable, MatchError::UnsafeControl(detail)
+            if detail.reason == "disabled-node" && detail.path_flags.iter().any(|flags|
+                flags.role == "target" && flags.enabled == Some(false) && flags.blocked)));
+        let omitted = xml.replacen(r#"enabled="true""#, "", 1);
+        let error = inspect(&omitted).unwrap_err();
+        assert!(!error.waits_for_activation());
+        assert!(matches!(error, MatchError::UnsafeControl(detail)
+            if detail.reason == "enabled-not-reported" && detail.path_flags.iter().any(|flags|
+                flags.role == "target" && flags.enabled.is_none() && flags.blocked)));
+        let foreign = xml.replacen("com.mt.mtxx.mtxx", "android", 1);
+        let error = inspect(&foreign).unwrap_err();
+        assert!(!error.waits_for_activation());
+        assert!(matches!(error, MatchError::UnsafeControl(detail)
+            if detail.reason == "foreign-node"));
+        let hidden = xml.replacen(
+            r#"enabled="true""#,
+            r#"enabled="true" visible-to-user="false""#,
+            1,
+        );
+        let error = inspect(&hidden).unwrap_err();
+        assert!(!error.waits_for_activation());
+        assert!(matches!(error, MatchError::UnsafeControl(detail)
+            if detail.reason == "hidden-node"));
+        assert_eq!(inspect(xml).unwrap().tap, [345, 763]);
     }
 }
