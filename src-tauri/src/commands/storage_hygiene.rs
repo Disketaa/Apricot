@@ -7,6 +7,7 @@
 //! that this module classifies as Apricot-owned.
 
 use serde::{Deserialize, Serialize};
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 
@@ -268,6 +269,20 @@ pub type LoadedExportJournal = (Vec<(PathBuf, ExportJournalEntry)>, Vec<(PathBuf
 /// read/parse failures so callers can report them instead of silently
 /// dropping recoverable exports.
 pub fn load_export_journal(project_root: &Path) -> LoadedExportJournal {
+    let (entries, failures) = load_export_journal_with_bytes(project_root);
+    (
+        entries
+            .into_iter()
+            .map(|(path, entry, _)| (path, entry))
+            .collect(),
+        failures,
+    )
+}
+
+type JournalFile = (PathBuf, ExportJournalEntry, Vec<u8>);
+type JournalFailures = Vec<(PathBuf, String)>;
+
+fn load_export_journal_with_bytes(project_root: &Path) -> (Vec<JournalFile>, JournalFailures) {
     let Ok(entries) = std::fs::read_dir(journal_dir(project_root)) else {
         return (Vec::new(), Vec::new());
     };
@@ -278,13 +293,15 @@ pub fn load_export_journal(project_root: &Path) -> LoadedExportJournal {
         if path.extension().and_then(|ext| ext.to_str()) != Some("json") {
             continue;
         }
-        let parsed = std::fs::read_to_string(&path)
+        let parsed = std::fs::read(&path)
             .map_err(|error| error.to_string())
-            .and_then(|text| {
-                serde_json::from_str::<ExportJournalEntry>(&text).map_err(|error| error.to_string())
+            .and_then(|bytes| {
+                serde_json::from_slice::<ExportJournalEntry>(&bytes)
+                    .map(|entry| (entry, bytes))
+                    .map_err(|error| error.to_string())
             });
         match parsed {
-            Ok(entry) => result.push((path, entry)),
+            Ok((entry, bytes)) => result.push((path, entry, bytes)),
             Err(error) => failures.push((path, error)),
         }
     }
@@ -413,38 +430,96 @@ pub fn mark_export_journal_cleanup_deferred(
     Ok(updated)
 }
 
-/// Remove one journal entry after its export was confirmed: the host copy is
-/// verified and the Android file is gone. Matching uses worker AND Android
-/// user AND remote path. Returns Ok(false) when no entry matches, which is
-/// normal for a first confirmation.
-pub fn remove_export_journal_entry(
-    project_root: &Path,
-    worker: usize,
-    android_user: u32,
-    remote_path: &str,
-) -> Result<bool, String> {
-    let _guard = JOURNAL_IO_LOCK
-        .lock()
-        .map_err(|_| "journal lock poisoned")?;
-    let mut removed = false;
-    let (entries, failures) = load_export_journal(project_root);
-    for failure in &failures {
-        eprintln!(
-            "[storage] export journal entry unreadable, preserved: {}: {}",
-            failure.0.display(),
-            failure.1
-        );
-    }
-    for (path, entry) in entries {
-        if entry.worker == worker
-            && entry.android_user == android_user
-            && entry.remote_path == remote_path
-        {
-            std::fs::remove_file(&path).map_err(|error| error.to_string())?;
-            removed = true;
+/// An exact snapshot for one worker/profile teardown. This never grants
+/// filesystem or MediaStore deletion authority; it only retires the original
+/// verified journal files after the existing Android cleanup succeeds.
+#[derive(Default)]
+pub(super) struct ExportJournalRetireIndex {
+    by_remote: HashMap<String, Vec<(PathBuf, Vec<u8>)>>,
+    pub(crate) rereads: usize,
+    pub(crate) retired: usize,
+    pub(crate) preserved: usize,
+}
+
+impl ExportJournalRetireIndex {
+    pub(super) fn load(
+        project_root: &Path,
+        worker: usize,
+        android_user: u32,
+        unknown_output: bool,
+    ) -> Result<(Vec<String>, Self, JournalFailures), String> {
+        let _guard = JOURNAL_IO_LOCK
+            .lock()
+            .map_err(|_| "journal lock poisoned")?;
+        let (entries, failures) = load_export_journal_with_bytes(project_root);
+        let mut index = Self::default();
+        let mut exports = Vec::new();
+        for (file, entry, bytes) in entries {
+            if unknown_output
+                || entry.worker != worker
+                || entry.android_user != android_user
+                || !entry.host_verified
+            {
+                continue;
+            }
+            // Preserve the existing Android deletion plan, including its
+            // ordering and any legacy journal filenames.
+            exports.push(entry.remote_path.clone());
+            if file == journal_entry_path(project_root, &entry) {
+                index
+                    .by_remote
+                    .entry(entry.remote_path)
+                    .or_default()
+                    .push((file, bytes));
+            }
         }
+        Ok((exports, index, failures))
     }
-    Ok(removed)
+
+    /// Called only after exact filesystem removal. Run row reconciliation
+    /// first; if its retry ledger write fails, preserve the export journal.
+    /// Retirement failures remain per-item, so the caller can continue cleanup.
+    pub(super) fn retire_after_media(
+        &mut self,
+        remote_path: &str,
+        reconcile_media: impl FnOnce() -> Result<(), String>,
+    ) -> Result<Option<String>, String> {
+        reconcile_media()?;
+        Ok(self.retire(remote_path).err())
+    }
+
+    fn retire(&mut self, remote_path: &str) -> Result<(), String> {
+        let Some(files) = self.by_remote.remove(remote_path) else {
+            return Ok(());
+        };
+        let _guard = JOURNAL_IO_LOCK
+            .lock()
+            .map_err(|_| "journal lock poisoned")?;
+        let mut first_error = None;
+        for (file, snapshot) in files {
+            // Compare exact bytes (including unknown fields) under the same
+            // lock used by writers. No lock is held during Android cleanup.
+            match std::fs::symlink_metadata(&file) {
+                Ok(metadata) if metadata.file_type().is_file() => {}
+                _ => {
+                    self.preserved += 1;
+                    continue;
+                }
+            }
+            self.rereads += 1;
+            if !std::fs::read(&file).is_ok_and(|current| current == snapshot) {
+                self.preserved += 1;
+                continue;
+            }
+            if let Err(error) = std::fs::remove_file(&file) {
+                self.preserved += 1;
+                first_error.get_or_insert_with(|| error.to_string());
+            } else {
+                self.retired += 1;
+            }
+        }
+        first_error.map_or(Ok(()), Err)
+    }
 }
 
 /// One MediaStore row whose backing file was already deleted but whose row
@@ -776,7 +851,7 @@ Row: 1 _id=1000009000, _data=/storage/emulated/10/DCIM/Camera/dup.jpg
             token: "t1".to_owned(),
             expected_size: Some(1234),
             host_path: None,
-            host_verified: false,
+            host_verified: true,
             cleanup_deferred: false,
         };
         record_export_journal(&root, &entry).expect("record");
@@ -800,12 +875,132 @@ Row: 1 _id=1000009000, _data=/storage/emulated/10/DCIM/Camera/dup.jpg
         // Removing one worker's entry must preserve the other (an
         // unconfirmed export of a different worker stays recoverable), and
         // the same remote path under a different Android user never matches.
-        assert!(remove_export_journal_entry(&root, 2, 11, &entry.remote_path).expect("remove"));
+        let (_, mut retire, _) = ExportJournalRetireIndex::load(&root, 2, 11, false).unwrap();
+        retire.retire(&entry.remote_path).unwrap();
+        assert_eq!(retire.retired, 1);
         let (loaded, _) = load_export_journal(&root);
         assert_eq!(loaded.len(), 1);
         assert_eq!(loaded[0].1, other);
-        assert!(!remove_export_journal_entry(&root, 2, 11, &entry.remote_path).expect("remove"));
+        retire.retire(&entry.remote_path).unwrap();
+        assert_eq!(retire.rereads, 1);
         let _ = std::fs::remove_dir_all(root.join(".meitu-temp").join("journal"));
+    }
+
+    #[test]
+    fn indexed_batch_cleanup_retires_only_unchanged_verified_records() {
+        let root = std::env::temp_dir().join(format!(
+            "apricot-indexed-retire-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        let fixture = |i| ExportJournalEntry {
+            worker: 0,
+            android_user: 0,
+            remote_path: format!("/storage/emulated/0/DCIM/Camera/export_{i}.jpg"),
+            token: format!("token-{i}"),
+            expected_size: Some(123),
+            host_path: Some(format!("X:/fake-bench/export_{i}.jpg")),
+            host_verified: true,
+            cleanup_deferred: true,
+        };
+        let outputs = (0..200).map(fixture).collect::<Vec<_>>();
+        let output_files = outputs
+            .iter()
+            .map(|entry| record_export_journal(&root, entry).unwrap())
+            .collect::<Vec<_>>();
+        let other_profile = ExportJournalEntry {
+            worker: 1,
+            android_user: 10,
+            token: "other-profile".into(),
+            ..fixture(5)
+        };
+        let same_path_unverified = ExportJournalEntry {
+            token: "same-path-unverified".into(),
+            host_verified: false,
+            ..fixture(5)
+        };
+        let malformed = journal_dir(&root).join("malformed.json");
+        std::fs::write(&malformed, "{unreadable").unwrap();
+        let other_file = record_export_journal(&root, &other_profile).unwrap();
+        let unverified_file = record_export_journal(&root, &same_path_unverified).unwrap();
+        let invalid_basename = journal_dir(&root).join("legacy-incorrect-basename.json");
+        std::fs::write(&invalid_basename, serde_json::to_vec(&fixture(5)).unwrap()).unwrap();
+
+        let (exports, mut index, failures) =
+            ExportJournalRetireIndex::load(&root, 0, 0, false).unwrap();
+        assert_eq!(exports.len(), 201); // Include the legacy name in the unchanged Android plan.
+        assert_eq!(index.by_remote.len(), 200);
+        assert_eq!(failures.len(), 1);
+        assert_eq!(failures[0].0, malformed);
+        let (unknown, mut blocked, _) = ExportJournalRetireIndex::load(&root, 0, 0, true).unwrap();
+        assert!(unknown.is_empty());
+        blocked.retire(&outputs[0].remote_path).unwrap();
+        assert_eq!(blocked.rereads, 0);
+
+        // Independent, real journal writer after the snapshot (equivalent to
+        // a host reconciliation arriving between Android removal and retire).
+        let mut updated = fixture(3);
+        updated.host_path = Some("X:/newly-reconciled.jpg".into());
+        record_export_journal(&root, &updated).unwrap();
+        // Token mismatch in an existing filename must never be accepted.
+        let mut different_token = fixture(4);
+        different_token.token = "new-token".into();
+        std::fs::write(
+            &output_files[4],
+            serde_json::to_vec(&different_token).unwrap(),
+        )
+        .unwrap();
+        let mut preserved = vec![other_file, unverified_file, malformed, invalid_basename];
+        preserved.extend(output_files.iter().take(5).skip(1).cloned());
+        let before = preserved
+            .iter()
+            .map(|f| std::fs::read(f).unwrap())
+            .collect::<Vec<_>>();
+
+        for i in 0..200 {
+            let input = format!("/storage/emulated/0/Pictures/Apricot/apricot_0_{i}.jpg");
+            assert_eq!(index.retire_after_media(&input, || Ok(())).unwrap(), None);
+        }
+        assert_eq!(index.rereads, 0);
+        // Output 1 had no filesystem success, so no attempt is made. Output 2
+        // removed its file, but failed to save its pending MediaStore duty.
+        assert!(
+            index
+                .retire_after_media(&outputs[2].remote_path, || Err("ledger failure".into()))
+                .is_err()
+        );
+        assert_eq!(index.rereads, 0);
+        // Output 0's unresolved row is durably recorded before retirement.
+        assert_eq!(
+            index
+                .retire_after_media(&outputs[0].remote_path, || {
+                    record_pending_media_cleanup(&root, 0, &outputs[0].remote_path)
+                        .map_err(|error| error.to_string())
+                })
+                .unwrap(),
+            None
+        );
+        assert_eq!(load_pending_media_cleanup(&root).unwrap().len(), 1);
+        for output in outputs.iter().skip(3) {
+            assert_eq!(
+                index
+                    .retire_after_media(&output.remote_path, || Ok(()))
+                    .unwrap(),
+                None
+            );
+        }
+        assert_eq!(index.rereads, 198);
+        assert_eq!(index.retired, 196);
+        assert_eq!(index.preserved, 2);
+        for (f, expected) in preserved.iter().zip(before) {
+            assert_eq!(std::fs::read(f).unwrap(), expected);
+        }
+        assert!(!output_files[0].exists());
+        assert!(!output_files[5].exists());
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     #[test]

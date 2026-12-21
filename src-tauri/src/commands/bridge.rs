@@ -280,34 +280,27 @@ pub struct DeferredCleanupReport {
 fn run_batch_storage_cleanup(adb: &Path) -> Result<DeferredCleanupReport, String> {
     let started = Instant::now();
     let user = worker::user();
-    let (tracked, deferred_exports) = {
+    let (tracked, deferred_exports, mut journal_retire) = {
         let batch = project_batch().lock().map_err(|error| error.to_string())?;
         let mut tracked = batch.inputs.clone();
         tracked.extend(batch.deferred_inputs.iter().cloned());
-        let (entries, failures) = {
-            let root = crate::commands::projects::root()?;
-            storage_hygiene::load_export_journal(&root)
-        };
+        // An unknown output might have overwritten a previously verified
+        // path. Keep those journal entries until the ambiguity is resolved.
+        let unknown_output = batch.export_pending && batch.export.is_none();
+        let root = crate::commands::projects::root()?;
+        let (exports, retire, failures) = storage_hygiene::ExportJournalRetireIndex::load(
+            &root,
+            worker::index(),
+            user,
+            unknown_output,
+        )?;
         for (path, error) in failures {
             eprintln!(
                 "[storage] export journal entry unreadable, preserved: {}: {error}",
                 path.display()
             );
         }
-        // An unknown output might have overwritten a previously verified
-        // path. Keep those journal entries until the ambiguity is resolved.
-        let unknown_output = batch.export_pending && batch.export.is_none();
-        let exports: Vec<String> = entries
-            .into_iter()
-            .filter(|(_, entry)| {
-                !unknown_output
-                    && entry.worker == worker::index()
-                    && entry.android_user == user
-                    && entry.host_verified
-            })
-            .map(|(_, entry)| entry.remote_path)
-            .collect();
-        (tracked, exports)
+        (tracked, exports, retire)
     };
     // ONE MediaStore inventory query per profile, reused for every deletion.
     let query = format!(
@@ -334,41 +327,38 @@ fn run_batch_storage_cleanup(adb: &Path) -> Result<DeferredCleanupReport, String
         let media_pending = query_output.is_none();
         match remove_android_file(adb, &deletion.remote_path) {
             Ok(()) => {
-                match deletion.media_row.as_deref() {
-                    Some(id) => {
-                        let delete = format!(
-                            "content delete --user {user} --uri content://media/external/images/media/{id}"
-                        );
-                        let delete_result = if worker::index() == 0 {
-                            worker::command(adb, &["shell", &delete])
-                        } else {
-                            worker::root(adb, &delete)
-                        };
-                        if let Err(error) = delete_result {
-                            eprintln!(
-                                "[storage] {} MediaStore delete failed for {}: {error}",
-                                worker_context(),
-                                deletion.canonical_path
+                let reconcile_media = || -> Result<(), String> {
+                    match deletion.media_row.as_deref() {
+                        Some(id) => {
+                            let delete = format!(
+                                "content delete --user {user} --uri content://media/external/images/media/{id}"
                             );
-                            record_pending_media_cleanup(&deletion.canonical_path, user)?;
+                            let delete_result = if worker::index() == 0 {
+                                worker::command(adb, &["shell", &delete])
+                            } else {
+                                worker::root(adb, &delete)
+                            };
+                            if let Err(error) = delete_result {
+                                eprintln!(
+                                    "[storage] {} MediaStore delete failed for {}: {error}",
+                                    worker_context(),
+                                    deletion.canonical_path
+                                );
+                                record_pending_media_cleanup(&deletion.canonical_path, user)?;
+                            }
                         }
+                        None if media_pending => {
+                            // The inventory query failed: never assume the row is
+                            // absent; persist it for retry at the next boundary.
+                            record_pending_media_cleanup(&deletion.canonical_path, user)?;
+                            report.media_pending += 1;
+                        }
+                        None => {}
                     }
-                    None if media_pending => {
-                        // The inventory query failed: never assume the row is
-                        // absent; persist it for retry at the next boundary.
-                        record_pending_media_cleanup(&deletion.canonical_path, user)?;
-                        report.media_pending += 1;
-                    }
-                    None => {}
-                }
-                // Retire the journal duty only after successful removal.
-                if let Ok(root) = crate::commands::projects::root()
-                    && let Err(error) = storage_hygiene::remove_export_journal_entry(
-                        &root,
-                        worker::index(),
-                        user,
-                        &deletion.remote_path,
-                    )
+                    Ok(())
+                };
+                if let Some(error) =
+                    journal_retire.retire_after_media(&deletion.remote_path, reconcile_media)?
                 {
                     eprintln!(
                         "[storage] {} export journal retire failed for {}: {error}",
@@ -409,6 +399,13 @@ fn run_batch_storage_cleanup(adb: &Path) -> Result<DeferredCleanupReport, String
     eprintln!(
         "[audit] batch.deferred_cleanup_ms={} scheduled={} deleted={} failed={} media_pending={}",
         report.elapsed_ms, report.scheduled, report.deleted, report.failed, report.media_pending
+    );
+    eprintln!(
+        "[cleanup.journal] {} rereads={} retired={} preserved={}",
+        worker_context(),
+        journal_retire.rereads,
+        journal_retire.retired,
+        journal_retire.preserved
     );
     Ok(report)
 }
