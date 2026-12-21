@@ -9,7 +9,7 @@ use serde::Serialize;
 use super::{
     ActiveReplay, MEITU_OPERATION, PROJECT_SYSTEM_OPERATION, ProjectEditorPhase, adb_path,
     adb_tap_xy_with_timeout, check_project_transport, hierarchy_target, project_batch,
-    project_command_error, read_macro_editor_ui_for_target, worker,
+    project_command_error, read_worker_hierarchy, worker,
 };
 use crate::commands::{
     meitu_display::{ObservationRequest, ObservationResponse},
@@ -148,7 +148,7 @@ impl Probe<'_> {
 
     fn hierarchy(&self, timeout: Duration) -> Result<String, String> {
         self.check()?;
-        let xml = read_macro_editor_ui_for_target(self.adb, timeout, 0, self.target.clone())
+        let xml = read_worker_hierarchy(self.adb, timeout, 0, self.target.clone(), true)
             .map_err(project_command_error)?;
         self.check()?;
         Ok(xml)

@@ -2759,7 +2759,17 @@ fn read_macro_editor_ui_for_target(
     adb: &Path,
     timeout: Duration,
     worker_id: usize,
+    target: (u32, u32, String),
+) -> Result<String, String> {
+    read_worker_hierarchy(adb, timeout, worker_id, target, false)
+}
+
+fn read_worker_hierarchy(
+    adb: &Path,
+    timeout: Duration,
+    worker_id: usize,
     (id, user_id, path): (u32, u32, String),
+    timed: bool,
 ) -> Result<String, String> {
     let started = Instant::now();
     let mut cmd = adb_cmd(adb);
@@ -2773,7 +2783,18 @@ fn read_macro_editor_ui_for_target(
         &worker_id.to_string(),
         &user_id.to_string(),
     ]);
+    if timed {
+        cmd.arg("timed");
+    }
     let result = run_command(&mut cmd, timeout);
+    if timed
+        && let Some(split) = result
+            .stderr
+            .lines()
+            .find(|line| line.starts_with("[hierarchy.split] "))
+    {
+        eprintln!("{split} host_us={}", started.elapsed().as_micros());
+    }
     if !result.success {
         eprintln!(
             "[hierarchy.error] worker_id={worker_id} user_id={user_id} display_id={id} stage=process elapsed_ms={} timed_out={} exit={:?} stderr={:?}",
