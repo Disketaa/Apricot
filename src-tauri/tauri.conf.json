@@ -19,6 +19,7 @@
         "minHeight": 1050,
         "center": true,
         "maximized": false,
+        "decorations": false,
         "backgroundColor": "#111113"
       }
     ],

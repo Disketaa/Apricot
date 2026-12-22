@@ -116,7 +116,7 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
     }
   };
   return (
-    <main className="flex h-screen w-screen overflow-hidden bg-[#111113] text-white">
+    <main className="flex h-full w-full overflow-hidden bg-[#111113] text-white">
       {deleting && (
         <StudioConfirmDialog
           title="Удалить проект?"

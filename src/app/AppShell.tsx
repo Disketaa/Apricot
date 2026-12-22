@@ -21,6 +21,8 @@ import React, { useEffect, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
 
+import { Titlebar } from "./Titlebar";
+
 const VIEW_MODE_OPTIONS: SegmentedOption<ViewMode>[] = [
   { value: "after", label: "После" },
   { value: "before", label: "До" },
@@ -99,7 +101,7 @@ export const AppShell: React.FC = () => {
   const screen = inProjectPicker ? (
     <ProjectPicker onClose={() => setShowProjects(false)} />
   ) : (
-    <PhotoSelectionSurface className="relative flex h-screen w-screen flex-col overflow-hidden bg-[#111113] text-white select-none">
+    <PhotoSelectionSurface className="relative flex h-full w-full flex-col overflow-hidden bg-[#111113] text-white select-none">
       {/* Fullscreen Viewport behind translucent panels */}
       <div
         className="absolute inset-0 z-0 flex"
@@ -264,8 +266,14 @@ export const AppShell: React.FC = () => {
   );
 
   return (
-    <StudioScreenTransition screenKey={inProjectPicker ? "projects" : "editor"}>
-      {screen}
-    </StudioScreenTransition>
+    <div className="flex h-screen w-screen flex-col overflow-hidden bg-[#111113]">
+      <Titlebar />
+      <StudioScreenTransition
+        screenKey={inProjectPicker ? "projects" : "editor"}
+        className="min-h-0 flex-1"
+      >
+        {screen}
+      </StudioScreenTransition>
+    </div>
   );
 };
