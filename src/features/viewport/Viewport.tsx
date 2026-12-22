@@ -106,7 +106,7 @@ export const Viewport: React.FC = () => {
   }, [batchProgress?.estimatedEndAt, isActivePhotoProcessing, isProjectRun, processingPhotoId]);
 
   const handleMouseDown = (e: React.MouseEvent<HTMLDivElement>) => {
-    if (!activePhoto || isActivePhotoLocked) return;
+    if (!activePhoto) return;
     if (e.button === 2) {
       e.preventDefault();
       if (peekReturnModeRef.current === null) {
@@ -189,7 +189,7 @@ export const Viewport: React.FC = () => {
   };
 
   const handleWheel = (e: React.WheelEvent<HTMLDivElement>) => {
-    if (!activePhoto || isActivePhotoLocked || e.deltaY === 0) return;
+    if (!activePhoto || e.deltaY === 0) return;
     const factor = Math.exp(-e.deltaY * WHEEL_ZOOM_SENSITIVITY);
     setView((prev) => {
       const nextScale = Math.min(MAX_ZOOM, Math.max(MIN_ZOOM, prev.scale * factor));
@@ -204,7 +204,7 @@ export const Viewport: React.FC = () => {
   };
 
   const handleDoubleClick = () => {
-    if (!activePhoto || isActivePhotoLocked) return;
+    if (!activePhoto) return;
     setView({ scale: 1, x: 0, y: 0 });
   };
 
@@ -274,7 +274,7 @@ export const Viewport: React.FC = () => {
                 viewMode={viewMode}
                 splitPercent={splitPercent}
                 onSplitStart={(event) => {
-                  if (event.button !== 0 || isActivePhotoLocked) return;
+                  if (event.button !== 0) return;
                   event.stopPropagation();
                   viewportRef.current?.setPointerCapture(event.pointerId);
                   setIsSplitting(true);
@@ -282,42 +282,46 @@ export const Viewport: React.FC = () => {
               />
             </div>
 
-            {isActivePhotoProcessing ? (
-              <div className="pointer-events-none absolute inset-0 flex items-center justify-center overflow-hidden">
+            {isActivePhotoProcessing && (
+              <div className="pointer-events-none absolute inset-0 overflow-hidden">
                 <StudioLoadingGradient bandClassName="w-[120%] via-white/[0.12]" />
-                <div className="relative flex w-[320px] flex-col gap-2.5 rounded-[12px] border border-white/[0.10] bg-[#1C1C1E]/85 p-4 backdrop-blur-xl">
-                  <div className="flex items-center justify-between gap-3 text-[12px]">
-                    <span className="truncate font-medium text-white/90">
-                      {progress?.stage ?? "Обработка..."}
-                    </span>
-                    <span className="shrink-0 text-white/55 tabular-nums">{percent}%</span>
-                  </div>
-                  <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
-                    <div
-                      className="h-full rounded-full bg-[#FB9F3A] transition-all duration-300"
-                      style={{ width: `${Math.max(5, percent)}%` }}
-                    />
-                  </div>
-                  <div className="flex items-center justify-between text-[11px] text-white/50 tabular-nums">
-                    <span>
-                      {batchProgress
-                        ? `Обработка ${batchProgress.current} из ${batchProgress.total}`
-                        : "Обработка фото"}
-                    </span>
-                    <span>{etaText}</span>
-                  </div>
-                </div>
               </div>
-            ) : isActivePhotoQueued ? (
-              <div className="pointer-events-none absolute inset-0 flex items-center justify-center overflow-hidden">
-                <div className="relative rounded-[12px] border border-white/[0.10] bg-[#1C1C1E]/85 px-4 py-2.5 text-[12px] font-medium text-white/85 backdrop-blur-xl tabular-nums">
-                  {batchProgress
-                    ? `В очереди (${batchProgress.current} из ${batchProgress.total})...`
-                    : "В очереди на обработку..."}
-                </div>
-              </div>
-            ) : null}
+            )}
           </div>
+        </div>
+      )}
+      {activePhoto && isActivePhotoLocked && (
+        <div className="pointer-events-none absolute top-11 right-[var(--sidebar-width)] bottom-[var(--gallery-height)] left-0 flex items-center justify-center overflow-hidden">
+          {isActivePhotoProcessing ? (
+            <div className="relative flex w-[320px] flex-col gap-2.5 rounded-[12px] border border-white/[0.10] bg-[#1C1C1E]/85 p-4 backdrop-blur-xl">
+              <div className="flex items-center justify-between gap-3 text-[12px]">
+                <span className="truncate font-medium text-white/90">
+                  {progress?.stage ?? "Обработка..."}
+                </span>
+                <span className="shrink-0 text-white/55 tabular-nums">{percent}%</span>
+              </div>
+              <div className="h-1.5 w-full overflow-hidden rounded-full bg-white/10">
+                <div
+                  className="h-full rounded-full bg-[#FB9F3A] transition-all duration-300"
+                  style={{ width: `${Math.max(5, percent)}%` }}
+                />
+              </div>
+              <div className="flex items-center justify-between text-[11px] text-white/50 tabular-nums">
+                <span>
+                  {batchProgress
+                    ? `Обработка ${batchProgress.current} из ${batchProgress.total}`
+                    : "Обработка фото"}
+                </span>
+                <span>{etaText}</span>
+              </div>
+            </div>
+          ) : (
+            <div className="relative rounded-[12px] border border-white/[0.10] bg-[#1C1C1E]/85 px-4 py-2.5 text-[12px] font-medium text-white/85 backdrop-blur-xl tabular-nums">
+              {batchProgress
+                ? `В очереди (${batchProgress.current} из ${batchProgress.total})...`
+                : "В очереди на обработку..."}
+            </div>
+          )}
         </div>
       )}
     </main>
