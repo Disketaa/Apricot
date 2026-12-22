@@ -68,6 +68,7 @@ fn navigation_failure_state(error: Option<&MatchError>, xml: Option<&str>) -> &'
         None => "no-confirmed-hierarchy",
         Some(MatchError::RetouchToolbarUnconfirmed) => "retouch-panel-unconfirmed",
         Some(MatchError::TemplatesControlMissing) => "retouch-panel-without-templates-control",
+        Some(MatchError::TemplatePanelEmpty) => "templates-panel-open-empty",
         Some(MatchError::UnsupportedLayout) => {
             match xml.map(|xml| is_retouch_toolbar(xml, EDITOR_FRAME)) {
                 Some(Ok(true)) => "retouch-panel-without-confirmed-carousel",
@@ -1262,6 +1263,7 @@ impl Probe<'_> {
 
 fn error_description(error: &MatchError) -> String {
     match error {
+        MatchError::TemplatePanelEmpty => "Панель шаблонов открыта, но список пуст: дождитесь появления шаблонов Meitu",
         MatchError::InvalidName => "пустое имя шаблона",
         MatchError::InvalidHierarchy => "получено неполное дерево интерфейса",
         MatchError::UnsupportedLayout => "структура ленты шаблонов не подтверждена",
@@ -1326,7 +1328,7 @@ pub enum MeituTemplateNavigationProgress {
 }
 
 fn retouch_navigation(xml: &str) -> Result<RapidNavigation<()>, MatchError> {
-    let window = navigation_window(xml)?;
+    let window = navigation_window(xml, EDITOR_FRAME)?;
     if window == NavigationWindow::Covered {
         return Err(MatchError::RetouchToolbarUnconfirmed);
     }
@@ -1346,9 +1348,12 @@ fn templates_navigation(
     template_name: &str,
     apply: bool,
 ) -> Result<RapidNavigation<Option<TemplateCard>>, MatchError> {
-    let window = navigation_window(xml)?;
+    let window = navigation_window(xml, EDITOR_FRAME)?;
     if window == NavigationWindow::Covered {
         return Err(MatchError::UnsupportedLayout);
+    }
+    if window == NavigationWindow::EmptyTemplatePanel {
+        return Err(MatchError::TemplatePanelEmpty);
     }
     let card = if apply {
         find_template_card_for_apply
@@ -1847,6 +1852,34 @@ mod tests {
         assert!(matches!(
             templates_navigation(&feed(false), "Test", true),
             Err(MatchError::UnsupportedLayout)
+        ));
+        // Reproduces job 6 after WSA recovery: the toolbar remains available
+        // but an explicitly opened empty feed has replaced the card carousel.
+        let empty = r#"<node package="com.mt.mtxx.mtxx" resource-id="com.mt.mtxx.mtxx:id/AQQ" class="android.widget.FrameLayout" enabled="true" bounds="[0,664][374,697]"><node package="com.mt.mtxx.mtxx" resource-id="com.mt.mtxx.mtxx:id/tv_empty" class="android.widget.TextView" enabled="true" text="No templates" bounds="[16,664][358,697]"/></node>"#;
+        let empty_feed = window(&format!("{retouch}{}{empty}", control("Templates", 145)));
+        assert!(matches!(
+            templates_navigation(&empty_feed, "Test", true),
+            Err(MatchError::TemplatePanelEmpty)
+        ));
+        assert!(matches!(
+            templates_navigation(&empty_feed.replace("id/AQQ", "id/other"), "Test", true),
+            Ok(RapidNavigation::Source(_))
+        ));
+        assert!(matches!(
+            templates_navigation(
+                &empty_feed.replace(
+                    "text=\"No templates\"",
+                    "text=\"No templates\" visible-to-user=\"false\""
+                ),
+                "Test",
+                true
+            ),
+            Ok(RapidNavigation::Source(_))
+        ));
+        // A later populated feed is still resolved by the original card selector.
+        assert!(matches!(
+            templates_navigation(&feed(true), "Test", true),
+            Ok(RapidNavigation::Reached(None))
         ));
     }
 

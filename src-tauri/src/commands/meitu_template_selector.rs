@@ -16,6 +16,7 @@ pub enum MatchError {
     Missing,
     RetouchToolbarUnconfirmed,
     TemplatesControlMissing,
+    TemplatePanelEmpty,
     CarouselCanScroll,
     Ambiguous,
     UnsafeCard,
@@ -168,11 +169,15 @@ pub(super) enum NavigationWindow {
     Covered,
     Toolbar,
     CarouselCandidate,
+    EmptyTemplatePanel,
 }
 
 // A repeat is safe only while the toolbar belongs to the single Meitu window
 // and the target feed has not begun appearing, even if its layout is invalid.
-pub(super) fn navigation_window(xml: &str) -> Result<NavigationWindow, MatchError> {
+pub(super) fn navigation_window(
+    xml: &str,
+    frame: [i32; 4],
+) -> Result<NavigationWindow, MatchError> {
     let nodes = parse(xml)?;
     let mut roots = nodes.iter().filter(|node| node.parent.is_none());
     let own_window = roots
@@ -180,6 +185,33 @@ pub(super) fn navigation_window(xml: &str) -> Result<NavigationWindow, MatchErro
         .is_some_and(|node| node.package == MEITU && node.enabled() && !node.hidden());
     if !own_window || roots.next().is_some() {
         return Ok(NavigationWindow::Covered);
+    }
+    // The empty template feed has no RecyclerView. Its real Meitu placeholder
+    // still proves the panel is open and must suppress another toggle.
+    if nodes.iter().enumerate().any(|(index, node)| {
+        node.package == MEITU
+            && node.id == "com.mt.mtxx.mtxx:id/tv_empty"
+            && node.class == "android.widget.TextView"
+            && node.enabled()
+            && !node.hidden()
+            && !node.text.trim().is_empty()
+            && node.bounds.is_some_and(|rect| {
+                lower_band(frame, rect)
+                    && visible_viewport(&nodes, index, frame).is_some_and(|v| contains(v, rect))
+            })
+            && node.parent.is_some_and(|parent| {
+                let parent = &nodes[parent];
+                parent.package == MEITU
+                    && parent.id == "com.mt.mtxx.mtxx:id/AQQ"
+                    && parent.enabled()
+                    && !parent.hidden()
+                    && parent
+                        .bounds
+                        .zip(node.bounds)
+                        .is_some_and(|(outer, inner)| contains(outer, inner))
+            })
+    }) {
+        return Ok(NavigationWindow::EmptyTemplatePanel);
     }
     if nodes
         .iter()
