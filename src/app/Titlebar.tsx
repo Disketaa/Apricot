@@ -16,6 +16,11 @@ export const Titlebar: React.FC = () => {
   const [isFullscreen, setIsFullscreen] = useState(false);
 
   useEffect(() => {
+    document.body.dataset.maximized = String(isMaximized);
+    document.body.dataset.fullscreen = String(isFullscreen);
+  }, [isMaximized, isFullscreen]);
+
+  useEffect(() => {
     let disposed = false;
     const syncWindowState = () => {
       void appWindow.isMaximized().then((value) => {
@@ -82,7 +87,7 @@ export const Titlebar: React.FC = () => {
             icon={isMaximized ? Copy : Square}
             label={isMaximized ? "Восстановить" : "Развернуть"}
             variant="ghost"
-            className="w-11 hover:bg-white/10 active:bg-white/10"
+            className="w-11 hover:bg-white/10 active:bg-white/10 [&>svg]:h-3 [&>svg]:w-3"
             onClick={() => {
               void appWindow.toggleMaximize();
             }}

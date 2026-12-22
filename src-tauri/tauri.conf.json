@@ -20,7 +20,8 @@
         "center": true,
         "maximized": false,
         "decorations": false,
-        "backgroundColor": "#111113"
+        "transparent": true,
+        "shadow": false
       }
     ],
     "security": {

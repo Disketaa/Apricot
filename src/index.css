@@ -36,6 +36,16 @@
     -webkit-user-select: text;
     user-select: text;
   }
+
+  /* Round the undecorated window; the native frame is hidden. */
+  body {
+    clip-path: inset(0 round 8px);
+  }
+
+  body[data-maximized="true"],
+  body[data-fullscreen="true"] {
+    clip-path: none;
+  }
 }
 
 .tabular-nums {
