@@ -1,9 +1,17 @@
 import {
+  MACRO_ICONS,
+  type MacroAppearance,
+  resolveMacroAppearance,
+} from "@features/macro-appearance/macroAppearance";
+import { MacroAppearanceDialog } from "@features/macro-appearance/MacroAppearanceDialog";
+import {
   type MeituTemplateBinding,
   registerMeituTemplate,
+  updateMeituTemplateAppearance,
 } from "@features/meitu-templates/templateBindings";
-import { StudioButton, StudioTextInput } from "@shared/ui";
-import { Layers, Plus, Smartphone } from "lucide-react";
+import { STUDIO_ACCENTS } from "@shared/tokens/studioAccent";
+import { StudioButton, StudioIconButton, StudioTextInput } from "@shared/ui";
+import { Layers, Palette, Plus, Smartphone } from "lucide-react";
 import { useState } from "react";
 
 interface MeituTemplatesWorkspaceProps {
@@ -25,12 +33,26 @@ export function MeituTemplatesWorkspace({
 }: MeituTemplatesWorkspaceProps) {
   const [name, setName] = useState("");
   const [registrationError, setRegistrationError] = useState("");
+  const [appearanceId, setAppearanceId] = useState<string | null>(null);
+  const [appearanceDraft, setAppearanceDraft] = useState<MacroAppearance | null>(null);
+  const appearanceTarget = bindings.find((binding) => binding.id === appearanceId) ?? null;
 
   const register = () => {
     if (disabled || catalogError || !name.trim()) return;
     try {
       onBindingsChange(registerMeituTemplate(name));
       setName("");
+      setRegistrationError("");
+    } catch (error) {
+      setRegistrationError(error instanceof Error ? error.message : String(error));
+    }
+  };
+
+  const saveAppearance = (id: string, appearance: MeituTemplateBinding["appearance"]) => {
+    setAppearanceId(null);
+    if (!appearance) return;
+    try {
+      onBindingsChange(updateMeituTemplateAppearance(id, appearance));
       setRegistrationError("");
     } catch (error) {
       setRegistrationError(error instanceof Error ? error.message : String(error));
@@ -117,16 +139,31 @@ export function MeituTemplatesWorkspace({
         {!catalogError &&
           (bindings.length ? (
             <ul className="divide-y divide-white/[0.06] border-t border-white/[0.08]">
-              {bindings.map((binding) => (
-                <li key={binding.id} className="flex min-w-0 items-center gap-3 px-6 py-2">
-                  <span className="grid size-8 shrink-0 place-items-center rounded-lg bg-white/[0.05] text-white/50">
-                    <Layers size={15} strokeWidth={1.5} />
-                  </span>
-                  <span className="min-w-0 text-sm wrap-anywhere text-white/85">
-                    {binding.meituName}
-                  </span>
-                </li>
-              ))}
+              {bindings.map((binding) => {
+                const appearance = resolveMacroAppearance(binding.appearance);
+                const Icon = MACRO_ICONS[appearance.icon].icon;
+                return (
+                  <li key={binding.id} className="flex min-w-0 items-center gap-3 px-6 py-2">
+                    <span
+                      className="grid size-8 shrink-0 place-items-center rounded-lg bg-white/[0.05]"
+                      style={{ color: STUDIO_ACCENTS[appearance.color] }}
+                    >
+                      <Icon size={15} strokeWidth={1.5} />
+                    </span>
+                    <span className="min-w-0 flex-1 text-sm wrap-anywhere text-white/85">
+                      {binding.meituName}
+                    </span>
+                    <StudioIconButton
+                      icon={Palette}
+                      label={`Оформление шаблона ${binding.meituName}`}
+                      variant="ghost"
+                      accent={appearance.color}
+                      disabled={disabled}
+                      onClick={() => setAppearanceId(binding.id)}
+                    />
+                  </li>
+                );
+              })}
             </ul>
           ) : (
             <div className="flex items-center gap-3 border-t border-white/[0.08] px-6 py-4">
@@ -142,6 +179,23 @@ export function MeituTemplatesWorkspace({
             </div>
           ))}
       </section>
+
+      {appearanceTarget && (
+        <MacroAppearanceDialog
+          key={appearanceTarget.id}
+          name={appearanceTarget.meituName}
+          appearance={appearanceDraft ?? resolveMacroAppearance(appearanceTarget.appearance)}
+          onChange={setAppearanceDraft}
+          onCancel={() => {
+            setAppearanceDraft(null);
+            setAppearanceId(null);
+          }}
+          onSave={(appearance) => {
+            setAppearanceDraft(null);
+            saveAppearance(appearanceTarget.id, appearance);
+          }}
+        />
+      )}
     </div>
   );
 }

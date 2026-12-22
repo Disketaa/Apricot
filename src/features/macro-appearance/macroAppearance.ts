@@ -41,7 +41,7 @@ import {
 
 export const macroAppearanceModule = {
   id: "macro-appearance",
-  name: "Оформление сценария",
+  name: "Оформление",
   iconName: "Palette",
   controls: [],
   defaultValues: { color: "neutral", icon: "wand" },

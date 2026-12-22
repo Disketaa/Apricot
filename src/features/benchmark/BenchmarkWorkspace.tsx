@@ -8,6 +8,7 @@ import {
   type BenchmarkWorkerState,
   runBenchmark,
 } from "@features/benchmark/runBenchmark";
+import { MACRO_ICONS, resolveMacroAppearance } from "@features/macro-appearance/macroAppearance";
 import { Area } from "@features/meitu/WaitEditor";
 import type { MeituTemplateBinding } from "@features/meitu-templates/templateBindings";
 import {
@@ -30,17 +31,7 @@ import {
 } from "@shared/ui";
 import { StudioInputAnimation } from "@shared/ui/StudioImageSurface";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import {
-  Copy,
-  Images,
-  Layers,
-  type LucideIcon,
-  Play,
-  Plus,
-  Smartphone,
-  Square,
-  X,
-} from "lucide-react";
+import { Copy, Images, type LucideIcon, Play, Plus, Smartphone, Square, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
@@ -323,11 +314,15 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
           onClick: () => void copyResult(),
         }
       : { icon: Play, label: "Запустить замер", disabled: !canStart, onClick: start };
-  const templateChoices: BenchmarkChoice[] = templates.map((template) => ({
-    id: template.id,
-    name: template.meituName,
-    icon: Layers,
-  }));
+  const templateChoices: BenchmarkChoice[] = templates.map((template) => {
+    const appearance = resolveMacroAppearance(template.appearance);
+    return {
+      id: template.id,
+      name: template.meituName,
+      icon: MACRO_ICONS[appearance.icon].icon,
+      accent: appearance.color,
+    };
+  });
   const referenceSrc = referencePath ? convertFileSrc(referencePath) : null;
 
   return (

@@ -1,11 +1,28 @@
+import { MACRO_ICONS, type MacroAppearance } from "@features/macro-appearance/macroAppearance";
+import { STUDIO_ACCENTS } from "@shared/tokens/studioAccent";
+
 export interface MeituTemplateBinding {
   id: string;
   meituName: string;
+  appearance?: MacroAppearance;
 }
 
 const STORAGE_KEY = "apricot:meitu-template-bindings";
 
 type BindingStorage = Pick<Storage, "getItem" | "setItem">;
+
+function isAppearance(value: unknown): value is MacroAppearance {
+  return (
+    typeof value === "object" &&
+    value !== null &&
+    "color" in value &&
+    typeof value.color === "string" &&
+    value.color in STUDIO_ACCENTS &&
+    "icon" in value &&
+    typeof value.icon === "string" &&
+    value.icon in MACRO_ICONS
+  );
+}
 
 function isBinding(value: unknown): value is MeituTemplateBinding {
   return (
@@ -16,7 +33,8 @@ function isBinding(value: unknown): value is MeituTemplateBinding {
     Boolean(value.id.trim()) &&
     "meituName" in value &&
     typeof value.meituName === "string" &&
-    Boolean(value.meituName.trim())
+    Boolean(value.meituName.trim()) &&
+    (!("appearance" in value) || value.appearance === undefined || isAppearance(value.appearance))
   );
 }
 
@@ -56,6 +74,22 @@ export function registerMeituTemplate(
 
   // This ID belongs to Apricot, not to Meitu; the native name remains exact.
   const next = [...existing, { id: crypto.randomUUID(), meituName }];
+  storage.setItem(STORAGE_KEY, JSON.stringify(next));
+  return next;
+}
+
+export function updateMeituTemplateAppearance(
+  id: string,
+  appearance: MacroAppearance,
+  storage: BindingStorage = localStorage
+): MeituTemplateBinding[] {
+  const existing = readMeituTemplateBindings(storage);
+  if (!existing.some((binding) => binding.id === id)) {
+    throw new Error("Привязка шаблона не найдена.");
+  }
+  const next = existing.map((binding) =>
+    binding.id === id ? { ...binding, appearance } : binding
+  );
   storage.setItem(STORAGE_KEY, JSON.stringify(next));
   return next;
 }

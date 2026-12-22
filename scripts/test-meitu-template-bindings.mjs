@@ -1,9 +1,22 @@
 import assert from "node:assert/strict";
+import { registerHooks } from "node:module";
 
-import {
-  readMeituTemplateBindings,
-  registerMeituTemplate,
-} from "../src/features/meitu-templates/templateBindings.ts";
+const hooks = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    for (const root of ["@shared/", "@features/"]) {
+      if (specifier.startsWith(root)) {
+        const folder = root === "@shared/" ? "src/shared" : "src/features";
+        const url = new URL(`../${folder}/${specifier.slice(root.length)}.ts`, import.meta.url);
+        return nextResolve(url.href, context);
+      }
+    }
+    return nextResolve(specifier, context);
+  },
+});
+
+const { readMeituTemplateBindings, registerMeituTemplate, updateMeituTemplateAppearance } =
+  await import("../src/features/meitu-templates/templateBindings.ts");
+hooks.deregister();
 
 let stored = null;
 const storage = {
@@ -48,5 +61,29 @@ for (const invalid of ["{broken", "{}", JSON.stringify([milk, milk])]) {
   assert.throws(() => registerMeituTemplate("Новый", storage), /прочитать список/);
   assert.equal(stored, invalid);
 }
+
+stored = JSON.stringify([
+  { id: milk.id, meituName: milk.meituName, appearance: { color: "nope", icon: "wand" } },
+]);
+assert.throws(() => readMeituTemplateBindings(storage), /прочитать список/);
+
+stored = JSON.stringify([
+  { id: milk.id, meituName: milk.meituName, appearance: { color: "rose", icon: "star" } },
+]);
+assert.deepEqual(readMeituTemplateBindings(storage), [
+  { id: milk.id, meituName: milk.meituName, appearance: { color: "rose", icon: "star" } },
+]);
+
+const appearance = { color: "lavender", icon: "gem" };
+const [withAppearance] = updateMeituTemplateAppearance(milk.id, appearance, storage);
+assert.deepEqual(withAppearance, { ...milk, appearance });
+assert.deepEqual(readMeituTemplateBindings(storage), [{ ...milk, appearance }]);
+assert.throws(() => updateMeituTemplateAppearance("missing", appearance, storage), /не найдена/);
+assert.equal(stored, JSON.stringify([{ ...milk, appearance }]));
+
+stored = JSON.stringify([{ id: milk.id, meituName: milk.meituName }]);
+assert.deepEqual(updateMeituTemplateAppearance(milk.id, appearance, storage), [
+  { ...milk, appearance },
+]);
 
 console.log("Meitu template bindings: OK");
