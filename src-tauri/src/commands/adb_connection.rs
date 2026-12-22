@@ -361,29 +361,37 @@ fn append_log(line: &str) {
 }
 
 fn append_rotating_log(path: &Path, line: &str) -> std::io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt;
+    const FILE_SHARE_READ_WRITE: u32 = 0x1 | 0x2;
+
     if let Some(parent) = path.parent() {
         std::fs::create_dir_all(parent)?;
     }
     // Keep a separate lock so the log itself can be renamed while the lease is held.
-    let lease = std::fs::OpenOptions::new()
+    let rotation_lease = std::fs::OpenOptions::new()
         .read(true)
         .write(true)
         .create(true)
         .truncate(false)
-        .open(path.with_extension("log.lock"))?;
-    lease.try_lock().map_err(std::io::Error::other)?;
+        .open(path.with_extension("log.lock"))
+        .ok()
+        .filter(|lease| lease.try_lock().is_ok());
 
     let entry_size = line.len() as u64 + 1;
-    if std::fs::metadata(path).is_ok_and(|metadata| {
-        metadata.len() > 0 && metadata.len().saturating_add(entry_size) > MAX_LOG_BYTES
-    }) {
-        std::fs::rename(path, path.with_extension("log.1"))?;
+    if rotation_lease.is_some()
+        && std::fs::metadata(path).is_ok_and(|metadata| {
+            metadata.len() > 0 && metadata.len().saturating_add(entry_size) > MAX_LOG_BYTES
+        })
+    {
+        let _ = std::fs::rename(path, path.with_extension("log.1"));
     }
+    // Deny delete sharing while appending so a concurrent rotation cannot move this file.
     let mut file = std::fs::OpenOptions::new()
         .create(true)
         .append(true)
+        .share_mode(FILE_SHARE_READ_WRITE)
         .open(path)?;
-    writeln!(file, "{line}")
+    file.write_all(format!("{line}\n").as_bytes())
 }
 
 fn log_connection(tag: &str, message: &str) {
@@ -895,6 +903,8 @@ fn ensure_adb_connected_impl(
 mod tests {
     #[test]
     fn adb_connection_log_replaces_its_single_archive() -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+
         let directory = std::env::temp_dir().join(format!(
             "apricot-adb-log-test-{}-{}",
             std::process::id(),
@@ -911,18 +921,31 @@ mod tests {
             std::fs::File::create(&log)?.set_len(super::MAX_LOG_BYTES - 2)?;
             super::append_rotating_log(&log, "x")?;
             let at_limit = std::fs::metadata(&log)?.len();
+            let lease = std::fs::OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(log.with_extension("log.lock"))?;
+            lease.try_lock().map_err(std::io::Error::other)?;
             super::append_rotating_log(&log, "y")?;
+            drop(lease);
+            super::append_rotating_log(&log, "z")?;
+            let mut archive = std::fs::File::open(archive)?;
+            let mut tail = [0; 4];
+            archive.seek(SeekFrom::End(-4))?;
+            archive.read_exact(&mut tail)?;
             Ok::<_, std::io::Error>((
                 at_limit,
-                std::fs::metadata(&archive)?.len(),
+                archive.metadata()?.len(),
+                tail,
                 std::fs::read(&log)?,
             ))
         })();
         std::fs::remove_dir_all(directory)?;
-        let (at_limit, archived, current) = check?;
+        let (at_limit, archived, tail, current) = check?;
         assert_eq!(at_limit, super::MAX_LOG_BYTES);
-        assert_eq!(archived, super::MAX_LOG_BYTES);
-        assert_eq!(current, b"y\n");
+        assert_eq!(archived, super::MAX_LOG_BYTES + 2);
+        assert_eq!(&tail, b"x\ny\n");
+        assert_eq!(current, b"z\n");
         Ok(())
     }
 
