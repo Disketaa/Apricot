@@ -1,5 +1,6 @@
 import { enabledSteps, loadMacros } from "@features/meitu/macroModel";
 import {
+  cancelMeituReplay,
   cleanupMeituProjectStorage,
   confirmMeituProjectExport,
   finishAndroidAnimationBatch,
@@ -8,6 +9,7 @@ import {
   notifyProcessingTerminal,
   prepareMeituProjectBatch,
   type ProcessingNotificationReason,
+  recoverMeituProjectRuntime,
   replayMeituMacro,
   reserveAndroidAnimationBatch,
   saveMeituPhoto,
@@ -32,6 +34,8 @@ import { startDiagnostics } from "./projectDiagnostics";
 import {
   findPersistedProjectExportPath,
   isProjectRuntimeLoss,
+  isRetryableRuntimeRecovery,
+  MAX_RUNTIME_RECOVERY_ATTEMPTS,
   shouldStopProjectRuntime,
 } from "./projectExportRecovery";
 import {
@@ -138,6 +142,10 @@ export async function runProjectScenarios(
   let saved = 0;
   let activeWorkers = 0;
   let runtimeFailed = false;
+  let runtimeResumeBlocked = false;
+  let requireNoExportProof = false;
+  let pendingConfirmation: { worker: number; path: string } | undefined;
+  let runtimeRecoveryAttempts = 0;
   let commit = Promise.resolve();
   const startedWorkers: number[] = [];
   const animationRunId = `project-${crypto.randomUUID()}`;
@@ -178,6 +186,17 @@ export async function runProjectScenarios(
     if (!message.startsWith("[export]")) diagnostics?.note(message);
     addLog(message);
   };
+  const rememberWorkerContexts = (messages: string[]) => {
+    for (const message of messages) {
+      const match = /worker_id=(\d+) user_id=(\d+) display_id=(\d+)/.exec(message);
+      if (match)
+        workerContexts.set(
+          Number(match[1]),
+          "worker_id=" + match[1] + " user_id=" + match[2] + " display_id=" + match[3]
+        );
+    }
+  };
+
   const updateProcessingPhotos = () => {
     const activeIds = [...activePhotos.values()];
     const processingPhotoId = activeIds[0] ?? null;
@@ -371,14 +390,51 @@ export async function runProjectScenarios(
       // Runtime loss is shared regardless of whether the photo was persisted
       // or whether cleanup is pending. Check both error channels before the
       // export outcome can classify the photo as a local cleanup failure.
-      if (isProjectRuntimeLoss(result.photoError) || isProjectRuntimeLoss(result.error)) {
+      const lostRuntime =
+        isProjectRuntimeLoss(result.photoError) || isProjectRuntimeLoss(result.error);
+      const beforeExport =
+        !context.hostStored && (context.stage === "open" || context.stage === "replay");
+      if (
+        lostRuntime &&
+        workerLimit === 1 &&
+        context.hostStored &&
+        context.persistedPath &&
+        context.stage === "export confirmation" &&
+        !signal.aborted
+      ) {
         runtimeFailed = true;
+        pendingConfirmation = { worker, path: context.persistedPath };
+        return false;
+      }
+      if (
+        lostRuntime &&
+        workerLimit === 1 &&
+        !context.hostStored &&
+        context.stage === "export" &&
+        !signal.aborted
+      ) {
+        runtimeFailed = true;
+        requireNoExportProof = true;
+        return false;
+      }
+      if (!beforeExport) runtimeResumeBlocked = true;
+      if (lostRuntime) {
+        runtimeFailed = true;
+        if (workerLimit === 1 && beforeExport && !signal.aborted) {
+          // Leave this photo pending. A fresh scoped display restarts it from
+          // its original, not from the interrupted editor or a mid-macro step.
+          return false;
+        }
       }
       const workerContext =
         workerContexts.get(worker) ?? `worker_id=${worker} user_id=unknown display_id=unknown`;
       const outcome = classifyExportJobFailure(context.stage, context.hostStored, signal.aborted);
       if (outcome.countedFailed) failedPhotos++;
       if (outcome.pendingCleanup) {
+        if (lostRuntime)
+          recordFailure(
+            "Android отключился до подтверждения. Сохранённое фото не будет обработано повторно."
+          );
         diagnostics?.note(
           `worker_id=${worker} photo=${photo.name} saved=true cleanup_pending=true`
         );
@@ -417,7 +473,26 @@ export async function runProjectScenarios(
     }
   };
 
-  const processQueue = createWorkerQueue(total, () => signal.aborted || runtimeFailed);
+  const runPendingPhotos = async () => {
+    const jobs = targets
+      .map((photo, job) => ({ photo, job }))
+      .filter(({ photo }) => pendingIds.has(photo.id));
+    const processQueue = createWorkerQueue(jobs.length, () => signal.aborted || runtimeFailed);
+    const workerResults = await Promise.allSettled(
+      preparedWorkers.map((worker) =>
+        runQueuedWorker(worker, processQueue, (id, index) => {
+          const { photo, job } = jobs[index];
+          return processPhoto(id, job, photo);
+        })
+      )
+    );
+    for (const result of workerResults) {
+      if (result.status === "rejected") {
+        workerCrashed = true;
+        recordFailure(`Ошибка обработчика: ${errorMessage(result.reason)}`);
+      }
+    }
+  };
   const finishWorker = async (worker: number) => {
     if (finishedWorkers.has(worker)) return;
     finishedWorkers.add(worker);
@@ -449,14 +524,7 @@ export async function runProjectScenarios(
         startedWorkers.push(...workerIds);
         const preparation = await prepareMeituProjectBatch(workerIds, animationRunId, true);
         preparation.forEach(addLog);
-        for (const message of preparation) {
-          const match = /worker_id=(\d+) user_id=(\d+) display_id=(\d+)/.exec(message);
-          if (match)
-            workerContexts.set(
-              Number(match[1]),
-              `worker_id=${match[1]} user_id=${match[2]} display_id=${match[3]}`
-            );
-        }
+        rememberWorkerContexts(preparation);
         preparedWorkers = preparedProjectWorkers(workerIds, preparation);
         for (const worker of workerIds) {
           if (diagnostics) {
@@ -484,19 +552,77 @@ export async function runProjectScenarios(
     // ready — no global first-open barrier. Workers that exhaust their queue
     // or fail stop processing jobs but keep their Android sessions until the
     // final sequential teardown below.
-    const workerResults = await Promise.allSettled(
-      preparedWorkers.map((worker) =>
-        runQueuedWorker(worker, processQueue, (id, index) =>
-          processPhoto(id, index, targets[index])
-        )
-      )
-    );
-    for (const result of workerResults) {
-      if (result.status === "rejected") {
-        workerCrashed = true;
-        recordFailure(`Ошибка обработчика: ${errorMessage(result.reason)}`);
+    await runPendingPhotos();
+    const canRecover = () =>
+      workerLimit === 1 &&
+      preparedWorkers.includes(0) &&
+      runtimeFailed &&
+      !runtimeResumeBlocked &&
+      !signal.aborted &&
+      (pendingIds.size > 0 || pendingConfirmation !== undefined);
+    while (canRecover()) {
+      if (runtimeRecoveryAttempts >= MAX_RUNTIME_RECOVERY_ATTEMPTS) {
+        recordFailure("Android отключился. Попытки восстановления исчерпаны.");
+        break;
       }
+      const attempt = ++runtimeRecoveryAttempts;
+      setProgress({
+        stage: "Восстановление WSA",
+        percent: Math.floor((100 * saved) / total),
+        etaSeconds: 0,
+        determinate: false,
+      });
+      const cancelRecovery = () => {
+        void cancelMeituReplay({ runId: animationRunId }).catch((error: unknown) =>
+          addLog(`[WSA recovery] cancel: ${errorMessage(error)}`)
+        );
+      };
+      signal.addEventListener("abort", cancelRecovery, { once: true });
+      addLog(`[WSA recovery] attempt=${attempt}/${MAX_RUNTIME_RECOVERY_ATTEMPTS}`);
+      try {
+        const recovery = await recoverMeituProjectRuntime(
+          animationRunId,
+          pendingConfirmation?.path,
+          requireNoExportProof || undefined
+        );
+        if (requireNoExportProof && recovery.retrySafeAfterSave !== true)
+          throw new Error("Журнал не подтвердил отсутствие новой фотографии после сохранения.");
+        requireNoExportProof = false;
+        const { messages } = recovery;
+        if (pendingConfirmation) {
+          if (recovery.reconciledHostPath !== pendingConfirmation.path)
+            throw new Error("Android не подтвердил точный путь сохранённого фото.");
+          confirmedExports++;
+          if (diagnostics) diagnostics.workers[pendingConfirmation.worker].confirmed++;
+          pendingConfirmation = undefined;
+        }
+        if (signal.aborted) break;
+        if (!preparedProjectWorkers([0], messages).length)
+          throw new Error("Android не подтвердил готовность дисплея после восстановления.");
+        messages.forEach(addLog);
+        rememberWorkerContexts(messages);
+        workerOpenCounts.clear();
+        runtimeFailed = false;
+      } catch (error) {
+        if (signal.aborted) break;
+        const reason = errorMessage(error);
+        addLog(`[WSA recovery] attempt=${attempt} failed: ${reason}`);
+        if (isRetryableRuntimeRecovery(error) && attempt < MAX_RUNTIME_RECOVERY_ATTEMPTS) continue;
+        recordFailure(
+          `[WSA recovery] Не удалось восстановить Android (${attempt}/${MAX_RUNTIME_RECOVERY_ATTEMPTS}): ${reason}`
+        );
+        break;
+      } finally {
+        signal.removeEventListener("abort", cancelRecovery);
+      }
+      await runPendingPhotos();
     }
+    if (pendingConfirmation)
+      recordFailure("Сохранённое фото не подтверждено и не будет обработано повторно.");
+    if (signal.aborted && requireNoExportProof)
+      recordFailure("Сохранение не подтверждено. Повторный экспорт не выполнялся.");
+    if (signal.aborted && !runtimeResumeBlocked && !pendingConfirmation && !requireNoExportProof)
+      runtimeFailed = false;
   } catch (error) {
     queueCrashed = true;
     throw error;

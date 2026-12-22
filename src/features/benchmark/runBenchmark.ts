@@ -9,7 +9,16 @@ import {
   prefetchLog,
   prefetchSummary,
 } from "@features/project-macros/prefetchPipeline";
-import { createWorkerQueue, runQueuedWorker } from "@features/project-macros/workerQueue";
+import {
+  isProjectRuntimeLoss,
+  isRetryableRuntimeRecovery,
+  MAX_RUNTIME_RECOVERY_ATTEMPTS,
+} from "@features/project-macros/projectExportRecovery";
+import {
+  createWorkerQueue,
+  preparedProjectWorkers,
+  runQueuedWorker,
+} from "@features/project-macros/workerQueue";
 import {
   applyMeituTemplate,
   type BenchmarkTelemetry,
@@ -29,6 +38,7 @@ import {
   openMeituBenchmarkPhoto,
   prepareMeituProjectBatch,
   type ProcessingNotificationReason,
+  recoverMeituProjectRuntime,
   releaseMeituBenchmarkInputs,
   type ReplayInputDispatch,
   replayMeituMacro,
@@ -219,10 +229,13 @@ export async function runBenchmark(
   let failedPhotos = 0;
   let activeWorkers = 0;
   let runtimeFailed = false;
+  let runtimeResumeBlocked = false;
+  let requireNoExportProof = false;
+  let pendingConfirmation: { worker: number; job: number; path: string; error: string } | undefined;
   const pendingRuntimeJobs = new Set(Array.from({ length: totalPhotos }, (_, job) => job));
   const warmWorkers = new Set<number>();
-  const canResumeRuntime = isTemplateProbe && workerLimit > 1 && !distinct;
-  let runtimeRecoveryUsed = false;
+  const canResumeRuntime = isTemplateProbe && !distinct;
+  let runtimeRecoveryAttempts = 0;
   const workerCompleted = new Map<number, number>();
   const workerRecoveries = new Map<number, string[]>();
   // Phase 5.5 accounting: explicit warm counters, recovery outcomes and the
@@ -359,6 +372,9 @@ export async function runBenchmark(
         record(worker, stage, elapsed);
       };
       reportActiveWorkers(++activeWorkers);
+      let exportStartedForJob = false;
+      let waitingOnAndroidSave = false;
+      let persistedHostPath: string | undefined;
       let activeStage = "opening including readiness";
       let activeStageStarted = performance.now();
       let recoveredBeforeOpen = 0;
@@ -574,9 +590,12 @@ export async function runBenchmark(
         }
         setWorkerState(worker, { stage: "exporting" });
         const exportStarted = performance.now();
+        exportStartedForJob = true;
         activeStage = "export";
         activeStageStarted = exportStarted;
+        waitingOnAndroidSave = true;
         const exported = await saveMeituPhoto(true, worker);
+        waitingOnAndroidSave = false;
         phases.push(`save and transfer=${Math.round(performance.now() - exportStarted)}`);
         exported.logs.forEach(addLog);
         if (!exported.processedPath) throw new Error("Meitu не вернула сохранённое фото.");
@@ -588,6 +607,7 @@ export async function runBenchmark(
         const storeStarted = performance.now();
         const stored = await storeBenchmarkExport(exported.processedPath, runId, worker, job + 1);
         phases.push(`store=${Math.round(performance.now() - storeStarted)}`);
+        persistedHostPath = stored;
         resultPaths.push(stored);
         hostStored = true;
         pendingRuntimeJobs.delete(job);
@@ -619,15 +639,40 @@ export async function runBenchmark(
         phase(activeStage, performance.now() - activeStageStarted);
         const detail = errorMessage(error);
         const lostRuntime =
-          detail.includes("Meitu Android runtime lost:") ||
+          isProjectRuntimeLoss(error) ||
           (canResumeRuntime &&
+            workerLimit > 1 &&
             (detail.includes("ImageReader latest channel closed") ||
               (detail.includes("stage=connect ") &&
                 detail.includes("exit=Some(137)") &&
                 detail.includes("InvocationTargetException"))));
+        if (
+          lostRuntime &&
+          canResumeRuntime &&
+          workerLimit === 1 &&
+          persistedHostPath &&
+          activeStage === "export confirmation" &&
+          !signal.aborted
+        ) {
+          runtimeFailed = true;
+          pendingConfirmation = { worker, job: job + 1, path: persistedHostPath, error: detail };
+          return false;
+        }
+        if (
+          lostRuntime &&
+          canResumeRuntime &&
+          workerLimit === 1 &&
+          waitingOnAndroidSave &&
+          !signal.aborted
+        ) {
+          runtimeFailed = true;
+          requireNoExportProof = true;
+          return false;
+        }
+        if (exportStartedForJob) runtimeResumeBlocked = true;
         if (lostRuntime) {
           runtimeFailed = true;
-          if (canResumeRuntime && !runtimeRecoveryUsed && !signal.aborted) {
+          if (canResumeRuntime && !exportStartedForJob && !signal.aborted) {
             runtimeRecoveryLog.push(
               `[WSA recovery] Воркер ${worker + 1}, фото ${job + 1}, этап ${activeStage}: ${detail}`
             );
@@ -704,28 +749,87 @@ export async function runBenchmark(
       if (failure) throw failure.reason;
     };
     if (!signal.aborted) await runPendingJobs();
-    if (canResumeRuntime && runtimeFailed && !signal.aborted && pendingRuntimeJobs.size > 0) {
-      runtimeRecoveryUsed = true;
-      const recoveryStarted = performance.now();
-      for (const worker of [...preparedWorkers].reverse()) await finishWorker(worker);
-      if (!signal.aborted) {
-        try {
-          for (const worker of preparedWorkers) finishedWorkers.delete(worker);
-          const preparation = await prepareMeituProjectBatch(preparedWorkers, runId);
-          runtimeRecoveryLog.push(...preparation);
-          warmWorkers.clear();
-          runtimeFailed = false;
-          runtimeRecoveryLog.push(
-            `[WSA recovery] Сессии восстановлены за ${Math.round(performance.now() - recoveryStarted)} мс. Продолжаем: фото ${[...pendingRuntimeJobs].map((job) => job + 1).join(", ")}.`
-          );
-        } catch (error) {
-          failures.push(
-            `[WSA recovery] Не удалось восстановить сессии за ${Math.round(performance.now() - recoveryStarted)} мс: ${errorMessage(error)}`
-          );
-        }
-        if (!runtimeFailed && !signal.aborted) await runPendingJobs();
+    // Keep distinct jobs out of automatic recovery: their claimed input cursor
+    // must not be rewound. Reuse the existing worker round for safe originals.
+    const canRecover = () =>
+      canResumeRuntime &&
+      runtimeFailed &&
+      !runtimeResumeBlocked &&
+      !signal.aborted &&
+      (pendingRuntimeJobs.size > 0 || pendingConfirmation !== undefined);
+    while (canRecover()) {
+      const limit = workerLimit === 1 ? MAX_RUNTIME_RECOVERY_ATTEMPTS : 1;
+      if (runtimeRecoveryAttempts >= limit) {
+        failures.push("Android отключился. Попытки восстановления исчерпаны.");
+        break;
       }
+      const attempt = ++runtimeRecoveryAttempts;
+      const recoveryStarted = performance.now();
+      runtimeRecoveryLog.push(`[WSA recovery] attempt=${attempt}/${limit}`);
+      try {
+        let messages: string[];
+        if (workerLimit === 1) {
+          const recovery = await recoverMeituProjectRuntime(
+            runId,
+            pendingConfirmation?.path,
+            requireNoExportProof || undefined
+          );
+          if (requireNoExportProof && recovery.retrySafeAfterSave !== true)
+            throw new Error("Журнал не подтвердил отсутствие новой фотографии после сохранения.");
+          requireNoExportProof = false;
+          messages = recovery.messages;
+          if (pendingConfirmation) {
+            if (recovery.reconciledHostPath !== pendingConfirmation.path)
+              throw new Error("Android не подтвердил точный путь сохранённого фото.");
+            confirmedExports++;
+            setWorkerState(pendingConfirmation.worker, {
+              stage: "completed",
+              finishedAt: Date.now(),
+              error: null,
+            });
+            pendingConfirmation = undefined;
+          }
+          if (!preparedProjectWorkers([0], messages).length)
+            throw new Error("Android не подтвердил готовность дисплея после восстановления.");
+        } else {
+          // Preserve the existing multi-worker recovery path for pre-export
+          // failures only; the strict runtime IPC is scoped to one worker.
+          for (const worker of [...preparedWorkers].reverse()) await finishWorker(worker);
+          if (signal.aborted) break;
+          for (const worker of preparedWorkers) finishedWorkers.delete(worker);
+          messages = await prepareMeituProjectBatch(preparedWorkers, runId);
+        }
+        runtimeRecoveryLog.push(...messages);
+        if (signal.aborted) break;
+        warmWorkers.clear();
+        runtimeFailed = false;
+        runtimeRecoveryLog.push(
+          `[WSA recovery] resumed in ${Math.round(performance.now() - recoveryStarted)} ms; pending jobs: ${[...pendingRuntimeJobs].map((job) => job + 1).join(", ")}`
+        );
+      } catch (error) {
+        if (signal.aborted) break;
+        const reason = errorMessage(error);
+        runtimeRecoveryLog.push(`[WSA recovery] attempt=${attempt} failed: ${reason}`);
+        if (workerLimit === 1 && isRetryableRuntimeRecovery(error) && attempt < limit) continue;
+        failures.push(
+          `[WSA recovery] Не удалось восстановить Android (${attempt}/${limit}): ${reason}`
+        );
+        break;
+      }
+      await runPendingJobs();
     }
+    if (pendingConfirmation) {
+      pendingCleanups.push(pendingConfirmation);
+      setWorkerState(pendingConfirmation.worker, {
+        stage: "cleanupPending",
+        finishedAt: Date.now(),
+        error: pendingConfirmation.error,
+      });
+    }
+    if (signal.aborted && requireNoExportProof)
+      failures.push("Сохранение не подтверждено. Повторный экспорт не выполнялся.");
+    if (signal.aborted && !runtimeResumeBlocked && !pendingConfirmation && !requireNoExportProof)
+      runtimeFailed = false;
     if (signal.aborted) {
       for (const worker of preparedWorkers) {
         const state = workerStates.get(worker);

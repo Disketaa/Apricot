@@ -40,11 +40,22 @@ pub async fn store_benchmark_export(
         let target = directory.join(format!("job_{job_id}_worker_{worker}.{extension}"));
         let store_started = std::time::Instant::now();
         store_output(source_path, &target)?;
-        eprintln!(
-            "[export.store.split] host_store_us={}",
-            store_started.elapsed().as_micros(),
-        );
-        Ok(target.to_string_lossy().into_owned())
+        let host_store_us = store_started.elapsed().as_micros();
+        let persisted = target.to_string_lossy().into_owned();
+        // Same staged-token identity as a saved Project. If confirmation IPC
+        // is interrupted, recovery can prove this exact stored benchmark job.
+        if let Err(error) = crate::commands::projects::root().and_then(|root| {
+            super::storage_hygiene::reconcile_export_journal_host_path(&root, &source, &persisted)
+                .and_then(|matched| {
+                    matched
+                        .then_some(())
+                        .ok_or("export journal did not match".into())
+                })
+        }) {
+            eprintln!("[storage] benchmark host result saved; export journal update: {error}");
+        }
+        eprintln!("[export.store.split] host_store_us={host_store_us}");
+        Ok(persisted)
     })
     .await
     .map_err(|e| e.to_string())?

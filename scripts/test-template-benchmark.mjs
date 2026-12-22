@@ -10,20 +10,22 @@ import {
 
 const ops = {};
 const exports = {
-  cancelMeituReplay: async () => {},
+  cancelMeituReplay: (options) => ops.cancel(options),
   cleanupMeituProjectStorage: async () => [],
-  confirmMeituProjectExport: (worker) => ops.confirm(worker),
+  confirmMeituProjectExport: (worker, _hostStored, path) => ops.confirm(worker, path),
   finishAndroidAnimationBatch: () => ops.finishAnimation(),
   finishMeituProjectBatch: (worker) => ops.finish(worker),
   applyMeituTemplate: (...args) => ops.inspect(...args),
   MAX_MEITU_WORKERS: 8,
-  notifyProcessingTerminal: async () => {},
+  notifyProcessingTerminal: (outcome) => ops.notify(outcome),
   openMeituBenchmarkPhoto: (...args) => ops.openDistinct(...args),
   prepareMeituProjectBatch: (...args) => ops.prepare(...args),
+  recoverMeituProjectRuntime: (runId, path, proof) => ops.recoverRuntime(runId, path, proof),
   releaseMeituBenchmarkInputs: (...args) => ops.releaseDistinct(...args),
   reserveAndroidAnimationBatch: async () => {},
   replayMeituMacro: (...args) => ops.replay(...args),
   saveMeituPhoto: (project, worker) => ops.save(project, worker),
+  saveProjectResult: (...args) => ops.saveProject(...args),
   startBenchmarkTelemetry: async () => {},
   stopBenchmarkTelemetry: async () => {
     throw new Error("No telemetry in this test");
@@ -33,13 +35,19 @@ const exports = {
 const mockKey = Symbol.for("apricot.test.templateBenchmark");
 globalThis[mockKey] = {
   tauri: exports,
-  store: { useEditorStore: { getState: () => ({ setProcessing() {}, addLog() {} }) } },
-  opening: { openProjectPhotoWithRecovery: (...args) => ops.open(...args) },
+  store: { useEditorStore: { getState: () => ops.getStore() } },
+  opening: {
+    openProjectPhotoWithRecovery: (...args) => ops.open(...args),
+    recoverProjectPhotoSession: () => assert.fail("Unexpected ordinary worker recovery"),
+  },
+  appearance: { resolveMacroAppearance: () => undefined },
 };
 const mocks = new Map([
   ["@shared/lib/tauri", "tauri"],
   ["@/store/useEditorStore", "store"],
   ["@features/project-macros/openProjectPhotoWithRecovery", "opening"],
+  ["./openProjectPhotoWithRecovery", "opening"],
+  ["@features/macro-appearance/macroAppearance", "appearance"],
 ]);
 const hooks = registerHooks({
   resolve(specifier, context, nextResolve) {
@@ -56,10 +64,27 @@ const hooks = registerHooks({
       );
       return nextResolve(url.href, context);
     }
+    if (
+      specifier.startsWith("./") &&
+      !specifier.slice(2).includes(".") &&
+      context.parentURL?.includes("/src/features/project-macros/")
+    ) {
+      return nextResolve(specifier + ".ts", context);
+    }
     return nextResolve(specifier, context);
+  },
+  load(url, context, nextLoad) {
+    const result = nextLoad(url, context);
+    if (!url.endsWith("/runProjectScenarios.ts")) return result;
+    return {
+      ...result,
+      source: "import.meta.env = { DEV: false };\n" + Buffer.from(result.source).toString("utf8"),
+    };
   },
 });
 const { runBenchmark } = await import("../src/features/benchmark/runBenchmark.ts");
+const { runProjectScenarios } =
+  await import("../src/features/project-macros/runProjectScenarios.ts");
 hooks.deregister();
 delete globalThis[mockKey];
 
@@ -93,6 +118,11 @@ const verifiedTemplate = {
   bounds: [],
   application: { roi: [], meanDelta: 0, baselineMs: 0, markerMs: 0, settledMs: 0 },
 };
+const restoredWorker = {
+  messages: ["worker_id=0 user_id=0 display_id=18 created=true"],
+  reconciledHostPath: null,
+  retrySafeAfterSave: false,
+};
 const run = (kind = nativeTarget, photos = 2, reportText, workers = 2) =>
   runBenchmark(
     kind,
@@ -120,6 +150,11 @@ function reset() {
     save: async (_project, worker) => ({ processedPath: `device-${worker}.jpg`, logs: [] }),
     store: async (_path, _runId, _worker, job) => `host-${job}.jpg`,
     confirm: async () => {},
+    cancel: async () => {},
+    notify: async () => {},
+    getStore: () => ({ setProcessing() {}, addLog() {} }),
+    saveProject: async () => assert.fail("Unexpected Projects save"),
+    recoverRuntime: async () => assert.fail("Unexpected runtime recovery"),
   });
 }
 
@@ -176,7 +211,11 @@ reset();
 {
   ops.inspect = async () => verifiedTemplate;
   ops.confirm = async () => {
-    throw new Error("Confirmation unavailable");
+    throw new Error("Meitu Android runtime lost: confirmation unavailable");
+  };
+  ops.recoverRuntime = async (_runId, hostPath) => {
+    assert.equal(hostPath, "host-1.jpg");
+    return { ...restoredWorker, reconciledHostPath: "unrelated.jpg" };
   };
   const result = await run(nativeTarget, 1, undefined, 1);
   assert.equal(result.completed, 1);
@@ -410,4 +449,292 @@ reset();
   );
 }
 
-console.log("Native template, scenario and prefetch benchmark tests passed");
+reset();
+{
+  const attempted = [];
+  const stored = [];
+  const recovery = [];
+  ops.inspect = async (_name, runId, _worker, job) => {
+    attempted.push(job);
+    if (job === 4 && attempted.length === 4) {
+      recovery.push(runId);
+      throw new Error("Meitu Android runtime lost: hierarchy transport offline");
+    }
+    return verifiedTemplate;
+  };
+  ops.store = async (_path, _runId, _worker, job) => {
+    stored.push(job);
+    return "host.jpg";
+  };
+  ops.recoverRuntime = async (id) => {
+    assert.equal(id, recovery[0]);
+    assert.deepEqual(stored, [1, 2, 3]);
+    return restoredWorker;
+  };
+  const result = await run(nativeTarget, 6, undefined, 1);
+  assert.deepEqual(attempted, [1, 2, 3, 4, 4, 5, 6]);
+  assert.deepEqual(stored, [1, 2, 3, 4, 5, 6]);
+  assert.equal(result.confirmedExports, 6);
+  assert.deepEqual(result.failures, []);
+}
+
+reset();
+{
+  let recovered = 0;
+  let applied = 0;
+  ops.inspect = async () => {
+    applied++;
+    throw new Error("Meitu Android runtime lost: interruption");
+  };
+  ops.recoverRuntime = async () => {
+    recovered++;
+    return restoredWorker;
+  };
+  const result = await run(nativeTarget, 2, undefined, 1);
+  assert.equal(recovered, 3);
+  assert.equal(applied, 4);
+  assert.equal(result.confirmedExports, 0);
+  assert.equal(result.failures.length, 1);
+}
+
+reset();
+{
+  let saveAttempts = 0;
+  ops.inspect = async () => verifiedTemplate;
+  ops.save = async () => {
+    saveAttempts++;
+    throw new Error("Meitu Android runtime lost: unknown Save outcome");
+  };
+  ops.recoverRuntime = async (_runId, hostPath, requireNoExportProof) => {
+    assert.equal(hostPath, undefined);
+    assert.equal(requireNoExportProof, true);
+    throw new Error("[WSA recovery] export journal: found unowned new media");
+  };
+  const result = await run(nativeTarget, 2, undefined, 1);
+  assert.equal(saveAttempts, 1, "Never repeat an ambiguous Save");
+  assert.equal(result.completed, 0);
+  assert.equal(result.failures.length, 1);
+}
+
+reset();
+{
+  const controller = new AbortController();
+  let activeRun;
+  let endRecovery;
+  ops.inspect = async () => {
+    throw new Error("Meitu Android runtime lost: interruption");
+  };
+  ops.recoverRuntime = async (runId) => {
+    activeRun = runId;
+    return new Promise((_resolve, reject) => {
+      endRecovery = reject;
+    });
+  };
+  ops.cancel = async ({ runId }) => {
+    assert.equal(runId, activeRun);
+    endRecovery(new Error("Recovery cancelled"));
+  };
+  const pending = runBenchmark(nativeTarget, ["a.jpg"], 1, 2, controller.signal, () => {});
+  await tick();
+  assert.ok(activeRun);
+  controller.abort();
+  const result = await pending;
+  assert.equal(result.cancelled, true);
+  assert.equal(result.confirmedExports, 0);
+  assert.deepEqual(result.failures, []);
+}
+
+reset();
+{
+  const applied = [];
+  const stored = [];
+  let confirmations = 0;
+  ops.inspect = async (_name, _runId, _worker, job) => {
+    applied.push(job);
+    return verifiedTemplate;
+  };
+  ops.store = async (_path, _runId, _worker, job) => {
+    stored.push(job);
+    return "host-" + job + ".jpg";
+  };
+  ops.confirm = async () => {
+    if (++confirmations === 1) throw new Error("Meitu Android runtime lost: confirming export");
+  };
+  ops.recoverRuntime = async (_runId, hostPath) => {
+    assert.equal(hostPath, "host-1.jpg");
+    return { ...restoredWorker, reconciledHostPath: hostPath };
+  };
+  const result = await run(nativeTarget, 2, undefined, 1);
+  assert.deepEqual(applied, [1, 2], "Do not repeat a reconciled photo");
+  assert.deepEqual(stored, [1, 2]);
+  assert.equal(result.confirmedExports, 2);
+  assert.deepEqual(result.failures, []);
+}
+
+reset();
+{
+  let recovered = 0;
+  let applied = 0;
+  ops.inspect = async () => {
+    if (++applied === 1) throw new Error("Meitu Android runtime lost: interruption");
+    return verifiedTemplate;
+  };
+  ops.recoverRuntime = async () => {
+    recovered++;
+    if (recovered < 3) throw new Error("[WSA recovery] reconnect: ADB not ready");
+    return restoredWorker;
+  };
+  const result = await run(nativeTarget, 1, undefined, 1);
+  assert.equal(recovered, 3);
+  assert.equal(result.confirmedExports, 1);
+  assert.deepEqual(result.failures, []);
+}
+
+for (const proof of [true, false, undefined]) {
+  reset();
+  let saveAttempts = 0;
+  let storeAttempts = 0;
+  ops.inspect = async () => verifiedTemplate;
+  ops.save = async () => {
+    if (++saveAttempts === 1) throw new Error("Meitu Android runtime lost: interrupted Save");
+    return { processedPath: "android.jpg", logs: [] };
+  };
+  ops.store = async () => {
+    storeAttempts++;
+    return "host.jpg";
+  };
+  ops.recoverRuntime = async (_runId, hostPath, requireNoExportProof) => {
+    assert.equal(hostPath, undefined);
+    assert.equal(requireNoExportProof, true);
+    return { ...restoredWorker, retrySafeAfterSave: proof };
+  };
+  const result = await run(nativeTarget, 1, undefined, 1);
+  assert.equal(saveAttempts, proof === true ? 2 : 1);
+  assert.equal(storeAttempts, proof === true ? 1 : 0);
+  assert.equal(result.confirmedExports, proof === true ? 1 : 0);
+  assert.equal(result.failures.length, proof === true ? 0 : 1);
+}
+
+reset();
+{
+  let stores = 0;
+  let recoveryCalls = 0;
+  ops.inspect = async () => verifiedTemplate;
+  ops.store = async () => {
+    stores++;
+    throw new Error("Meitu Android runtime lost: uncertain local store");
+  };
+  ops.recoverRuntime = async () => {
+    recoveryCalls++;
+    return { ...restoredWorker, retrySafeAfterSave: true };
+  };
+  const result = await run(nativeTarget, 1, undefined, 1);
+  assert.equal(stores, 1);
+  assert.equal(recoveryCalls, 0, "Never use Android Save proof to retry an uncertain host store");
+  assert.equal(result.confirmedExports, 0);
+  assert.equal(result.failures.length, 1);
+}
+
+function setupProject() {
+  reset();
+  const sources = ["original-1.jpg", "original-2.jpg", "original-3.jpg"];
+  const photos = sources.map((path) => ({ id: path, path, name: path }));
+  const project = { id: "project", name: "Recovery fixture", photos };
+  const state = {
+    project,
+    photos,
+    selectedPhotoIds: sources,
+    recipes: { [sources[0]]: { macroChain: [scenarioTarget.scenario] } },
+    assignMacroChain: () => true,
+    setProgress() {},
+    setProcessing() {},
+    setViewMode() {},
+    syncProjectPhotos() {},
+    addLog() {},
+  };
+  const opened = [];
+  const saved = [];
+  const notifications = [];
+  ops.getStore = () => state;
+  ops.prepare = async () => restoredWorker.messages;
+  ops.open = async (path) => {
+    opened.push(path);
+    return { readinessMs: null, logs: [] };
+  };
+  ops.replay = async () => {};
+  ops.saveProject = async (_projectId, id) => {
+    saved.push(id);
+    return { photos: [{ id, processedPath: "host-" + id }] };
+  };
+  ops.notify = async (outcome) => notifications.push(outcome);
+  return {
+    sources,
+    opened,
+    saved,
+    notifications,
+    runProject: () => runProjectScenarios(sources[0], 1, new AbortController().signal, () => {}),
+  };
+}
+
+{
+  const { sources, opened, saved, notifications, runProject } = setupProject();
+  let failures = 0;
+  let recoveries = 0;
+  ops.replay = async () => {
+    if (opened.at(-1) === sources[1] && failures++ < 2)
+      throw new Error("Meitu Android runtime lost: replay interrupted");
+  };
+  ops.recoverRuntime = async (_runId, hostPath) => {
+    assert.equal(hostPath, undefined);
+    recoveries++;
+    return restoredWorker;
+  };
+  const result = await runProject();
+  assert.equal(recoveries, 2);
+  assert.deepEqual(opened, [sources[0], sources[1], sources[1], sources[1], sources[2]]);
+  assert.deepEqual(saved, sources);
+  assert.deepEqual(result.failures, []);
+  assert.equal(notifications[0].successful, 3);
+}
+
+{
+  const { sources, opened, saved, notifications, runProject } = setupProject();
+  const firstPath = "host-" + sources[0];
+  ops.confirm = async (_worker, hostPath) => {
+    if (hostPath === firstPath) throw new Error("Meitu Android runtime lost: confirming export");
+  };
+  ops.recoverRuntime = async (_runId, hostPath) => {
+    assert.equal(hostPath, firstPath);
+    return { ...restoredWorker, reconciledHostPath: hostPath };
+  };
+  const result = await runProject();
+  assert.deepEqual(opened, sources);
+  assert.deepEqual(saved, sources);
+  assert.deepEqual(result.failures, []);
+  assert.equal(notifications[0].successful, 3);
+}
+
+{
+  const { sources, opened, saved, notifications, runProject } = setupProject();
+  ops.save = async () => {
+    throw new Error("Meitu Android runtime lost: unknown Save outcome");
+  };
+  ops.recoverRuntime = async (_runId, hostPath, requireNoExportProof) => {
+    assert.equal(hostPath, undefined);
+    assert.equal(requireNoExportProof, true);
+    return restoredWorker;
+  };
+  const reportError = console.error;
+  console.error = () => {};
+  try {
+    const result = await runProject();
+    assert.deepEqual(opened, [sources[0]]);
+    assert.deepEqual(saved, []);
+    assert.equal(result.failures.length, 1);
+    assert.equal(notifications[0].outcome, "critical");
+  } finally {
+    console.error = reportError;
+  }
+}
+
+console.log("Native template, scenario, prefetch and Projects runtime recovery tests passed");

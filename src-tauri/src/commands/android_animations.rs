@@ -21,6 +21,7 @@ const KEYS: [&str; 3] = [
     "animator_duration_scale",
 ];
 const JOURNAL: &str = "android-animations-restore.json";
+const MAX_RUNTIME_RECOVERIES: u8 = 3;
 const VERSION: u32 = 1;
 const TIMEOUT: Duration = Duration::from_secs(5);
 type Scales = [Option<String>; 3];
@@ -47,6 +48,7 @@ struct Batch {
     session: String,
     data: PathBuf,
     prepared: bool,
+    runtime_recoveries: u8,
     _lease: File,
 }
 
@@ -94,6 +96,7 @@ pub(super) fn reserve(app: &tauri::AppHandle, session: String) -> Result<(), Str
         session,
         data,
         prepared: false,
+        runtime_recoveries: 0,
         _lease: lease,
     });
     Ok(())
@@ -120,6 +123,52 @@ pub(super) fn prepare(adb: &Path, session: &str) -> Result<Option<String>, Strin
     let result = begin(&batch.data, session, &mut Adb(adb))?;
     batch.prepared = true;
     Ok(result)
+}
+
+pub(super) fn claim_runtime_recovery(session: &str) -> Result<u8, String> {
+    let mut slot = BATCH.lock().map_err(|error| error.to_string())?;
+    let batch = slot
+        .as_mut()
+        .filter(|batch| batch.session == session && batch.prepared)
+        .ok_or("Meitu: no active prepared queue for runtime recovery")?;
+    next_runtime_recovery(&mut batch.runtime_recoveries)
+}
+
+fn next_runtime_recovery(attempts: &mut u8) -> Result<u8, String> {
+    if *attempts >= MAX_RUNTIME_RECOVERIES {
+        return Err("[WSA recovery] recovery attempt limit reached (3)".into());
+    }
+    *attempts += 1;
+    Ok(*attempts)
+}
+
+pub(super) fn reassert_after_runtime_loss(adb: &Path, session: &str) -> Result<(), String> {
+    let slot = BATCH.lock().map_err(|error| error.to_string())?;
+    let batch = slot
+        .as_ref()
+        .filter(|batch| batch.session == session && batch.prepared)
+        .ok_or("Meitu: animation session changed during runtime recovery")?;
+    reassert_journal(&batch.data, session, &mut Adb(adb)).map_err(pending)
+}
+
+fn reassert_journal(data: &Path, session: &str, device: &mut impl Settings) -> Result<(), String> {
+    let Some(entry) = load(data)? else {
+        // Initial prepare had already restored the baseline after animation-disable failure.
+        return Ok(());
+    };
+    if entry.session != session || device.identity()? != entry.environment {
+        return Err("runtime recovery does not own this Android animation journal".into());
+    }
+    let off: Scales = std::array::from_fn(|_| Some("0".into()));
+    if device.read(&entry.environment)? != off {
+        device.write(&entry.environment, &off, false)?;
+        if device.read(&entry.environment)? != off {
+            return Err("reapplied Android animation settings could not be verified".into());
+        }
+        log(session, "recovery-reassert", None);
+    }
+    // The pre-queue original snapshot survives until the usual finish/restore.
+    Ok(())
 }
 
 pub(super) fn finish(session: &str) -> Result<(), String> {
@@ -433,6 +482,39 @@ mod tests {
             let _ = fs::remove_file(self.0.join(JOURNAL));
             let _ = fs::remove_dir(&self.0);
         }
+    }
+
+    #[test]
+    fn runtime_recovery_budget_is_per_queue_and_capped_at_three() {
+        let mut attempts = 0;
+        for expected in [1, 2, 3] {
+            assert_eq!(next_runtime_recovery(&mut attempts), Ok(expected));
+        }
+        assert!(next_runtime_recovery(&mut attempts).is_err());
+        let mut another_queue = 0;
+        assert_eq!(next_runtime_recovery(&mut another_queue), Ok(1));
+    }
+
+    #[test]
+    fn runtime_reassert_preserves_original_journal_and_requires_same_identity() {
+        let fixture = Fixture::new();
+        let mut device = Fake::new(&fixture.0);
+        let original = device.values.clone();
+        begin(&fixture.0, "queue", &mut device).unwrap();
+        let snapshot = fs::read(fixture.0.join(JOURNAL)).unwrap();
+        device.values = original.clone();
+        reassert_journal(&fixture.0, "queue", &mut device).unwrap();
+        let off: Scales = std::array::from_fn(|_| Some("0".into()));
+        assert_eq!(device.values, off);
+        assert_eq!(fs::read(fixture.0.join(JOURNAL)).unwrap(), snapshot);
+        assert!(reassert_journal(&fixture.0, "other-queue", &mut device).is_err());
+        let environment = device.env.clone();
+        device.env.android_id = "aaaabbbbccccdddd".into();
+        assert!(reassert_journal(&fixture.0, "queue", &mut device).is_err());
+        assert_eq!(fs::read(fixture.0.join(JOURNAL)).unwrap(), snapshot);
+        device.env = environment;
+        restore(&fixture.0, &load(&fixture.0).unwrap().unwrap(), &mut device).unwrap();
+        assert_eq!(device.values, original);
     }
 
     struct Fake {

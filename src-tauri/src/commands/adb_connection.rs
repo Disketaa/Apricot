@@ -492,15 +492,20 @@ pub(crate) fn wsa_client_path() -> Option<PathBuf> {
     resolve_wsa_client(wsa_client_alias_path(), wsa_client_direct_path())
 }
 
-fn launch_wsa_once() {
+fn launch_wsa_once(alias_only: bool) {
     if app_shutting_down() {
         log_connection("WSA", "launch skipped: application shutting down");
         return;
     }
-    let Some(client) = wsa_client_path() else {
+    let client = if alias_only {
+        wsa_client_alias_path().filter(|path| path.is_file())
+    } else {
+        wsa_client_path()
+    };
+    let Some(client) = client else {
         log_connection(
             "WSA",
-            "launch skipped: WsaClient.exe not found (WindowsApps alias or project wsa/WsaClient)",
+            "launch skipped: WsaClient.exe unavailable in the allowed location",
         );
         return;
     };
@@ -530,28 +535,37 @@ fn launch_wsa_once() {
 }
 
 pub(crate) fn wsa_running() -> bool {
-    wsa_running_with_deadline(None)
+    wsa_running_with_deadline(None).unwrap_or(false)
 }
 
-fn wsa_running_with_deadline(deadline: Option<Instant>) -> bool {
+fn wsa_running_with_deadline(deadline: Option<Instant>) -> Option<bool> {
     let timeout = match deadline {
         Some(deadline) => command_budget(budget_remaining(deadline)),
         None => Duration::from_secs(COMMAND_TIMEOUT_SECS),
     };
     if timeout.is_zero() {
         log_connection("ADB", "wsa_running skipped: budget exhausted");
-        return false;
+        return None;
     }
     use std::os::windows::process::CommandExt;
     let mut cmd = Command::new("tasklist");
     cmd.args(["/FI", "IMAGENAME eq WsaClient.exe", "/NH"])
         .creation_flags(CREATE_NO_WINDOW);
     let result = run_command(&mut cmd, timeout);
-    result.stdout.to_lowercase().contains("wsaclient.exe")
+    result
+        .success
+        .then(|| result.stdout.to_lowercase().contains("wsaclient.exe"))
 }
 
-fn connected(adb: &Path, attempt: u32, start: Instant, deadline: Instant) -> Result<(), String> {
-    wait_for_android_services(adb, deadline)?;
+fn connected(
+    adb: &Path,
+    attempt: u32,
+    start: Instant,
+    deadline: Instant,
+    recovery: bool,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(), String> {
+    wait_for_android_services(adb, deadline, recovery, cancelled)?;
     log_connection(
         "ADB",
         &format!(
@@ -562,19 +576,42 @@ fn connected(adb: &Path, attempt: u32, start: Instant, deadline: Instant) -> Res
     Ok(())
 }
 
-fn wait_for_android_services(adb: &Path, deadline: Instant) -> Result<(), String> {
+fn wait_for_android_services(
+    adb: &Path,
+    deadline: Instant,
+    recovery: bool,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(), String> {
     let mut last_error = String::new();
     loop {
         let remaining = command_budget(budget_remaining(deadline));
+        if cancelled() {
+            return Err("WSA recovery cancelled".into());
+        }
         if remaining.is_zero() || app_shutting_down() {
             return Err(format!(
                 "Службы Android package и activity не готовы: {last_error}"
             ));
         }
         let mut command = adb_cmd(adb);
-        command.args(["shell", "service check package; service check activity"]);
+        let services = if recovery {
+            "service check package; service check activity; service check window"
+        } else {
+            "service check package; service check activity"
+        };
+        command.args(["shell", services]);
         let result = run_command(&mut command, remaining);
-        if result.success && android_services_ready(&result.stdout) {
+        if cancelled() {
+            return Err("WSA recovery cancelled".into());
+        }
+        if result.success
+            && android_services_ready(&result.stdout)
+            && (!recovery
+                || result
+                    .stdout
+                    .lines()
+                    .any(|line| line.trim() == "Service window: found"))
+        {
             return Ok(());
         }
         last_error = describe_result(&result);
@@ -582,8 +619,9 @@ fn wait_for_android_services(adb: &Path, deadline: Instant) -> Result<(), String
             "ADB",
             &format!("Waiting for Android services: {last_error}"),
         );
-        std::thread::sleep(
+        sleep_recovery_poll(
             budget_remaining(deadline).min(Duration::from_millis(RETRY_INTERVAL_MS)),
+            cancelled,
         );
     }
 }
@@ -608,16 +646,47 @@ pub(crate) fn format_connection_error(
 }
 
 pub fn ensure_adb_connected(adb: &Path) -> Result<(), String> {
-    ensure_adb_connected_impl(adb)
+    ensure_adb_connected_impl(
+        adb,
+        Instant::now() + Duration::from_secs(CONNECTION_TIMEOUT_SECS),
+        false,
+        &|| false,
+    )
 }
 
-fn ensure_adb_connected_impl(adb: &Path) -> Result<(), String> {
+pub(crate) fn ensure_adb_connected_recovery(
+    adb: &Path,
+    deadline: Instant,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(), String> {
+    ensure_adb_connected_impl(adb, deadline, true, cancelled)
+}
+
+pub(crate) fn sleep_recovery_poll(duration: Duration, cancelled: &impl Fn() -> bool) {
+    let deadline = Instant::now() + duration;
+    while !app_shutting_down() && !cancelled() {
+        let remaining = budget_remaining(deadline);
+        if remaining.is_zero() {
+            break;
+        }
+        sleep_bounded(remaining.min(Duration::from_millis(100)));
+    }
+}
+
+fn ensure_adb_connected_impl(
+    adb: &Path,
+    deadline: Instant,
+    recovery: bool,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(), String> {
+    if cancelled() {
+        return Err("WSA recovery cancelled".into());
+    }
     if app_shutting_down() {
         log_connection("ADB", "connection refused: application shutting down");
         return Err("Application is shutting down".to_string());
     }
     let start = Instant::now();
-    let deadline = start + Duration::from_secs(CONNECTION_TIMEOUT_SECS);
 
     if !adb_executable_exists(adb) {
         let message = format!("ADB executable not found: {}", adb.display());
@@ -633,6 +702,9 @@ fn ensure_adb_connected_impl(adb: &Path) -> Result<(), String> {
 
     // Lock waiting is part of the same 45 s budget.
     let guard = loop {
+        if cancelled() {
+            return Err("WSA recovery cancelled".into());
+        }
         let lock = &ADB_INIT_LOCK;
         match lock.try_lock() {
             Ok(held) => break held,
@@ -662,6 +734,9 @@ fn ensure_adb_connected_impl(adb: &Path) -> Result<(), String> {
 
     loop {
         attempt += 1;
+        if cancelled() {
+            return Err("WSA recovery cancelled".into());
+        }
         if app_shutting_down() {
             log_connection("ADB", "connection aborted: application shutting down");
             return Err("Application is shutting down".to_string());
@@ -679,8 +754,11 @@ fn ensure_adb_connected_impl(adb: &Path) -> Result<(), String> {
             last_error = describe_result(&state_result);
         }
         log_probe("initial-get-state", attempt, start, state, &state_result);
+        if cancelled() {
+            return Err("WSA recovery cancelled".into());
+        }
         if state == AdbConnectionState::Ready {
-            return connected(adb, attempt, start, deadline);
+            return connected(adb, attempt, start, deadline, recovery, cancelled);
         }
 
         // Step 4: connect to the single allowed target.
@@ -689,6 +767,9 @@ fn ensure_adb_connected_impl(adb: &Path) -> Result<(), String> {
             break;
         }
         let connect = adb_connect_probe_with_timeout(adb, remaining);
+        if cancelled() {
+            return Err("WSA recovery cancelled".into());
+        }
         let connect_state = classify_connect(&connect);
         if state_rank(connect_state) >= state_rank(last_state) {
             last_state = connect_state;
@@ -708,6 +789,9 @@ fn ensure_adb_connected_impl(adb: &Path) -> Result<(), String> {
             break;
         }
         let after = probe_get_state(adb, remaining);
+        if cancelled() {
+            return Err("WSA recovery cancelled".into());
+        }
         let after_state = classify_get_state(&after);
         if state_rank(after_state) >= state_rank(last_state) {
             last_state = after_state;
@@ -728,16 +812,24 @@ fn ensure_adb_connected_impl(adb: &Path) -> Result<(), String> {
             command_budget(budget_remaining(deadline)),
         ) {
             ConnectionDecision::Success => {
-                return connected(adb, attempt, start, deadline);
+                return connected(adb, attempt, start, deadline, recovery, cancelled);
             }
             ConnectionDecision::Fail => break,
             ConnectionDecision::LaunchWsa => {
-                launch_wsa_once();
-                launched = true;
+                // A failed process query is not proof WSA needs launching.
+                let needs_launch =
+                    !recovery || wsa_running_with_deadline(Some(deadline)) == Some(false);
+                if cancelled() {
+                    return Err("WSA recovery cancelled".into());
+                }
+                if needs_launch {
+                    launch_wsa_once(recovery);
+                    launched = true;
+                }
                 log_connection(
                     "ADB",
                     &format!(
-                        "wsa_running={} attempt={attempt} elapsed_ms={}",
+                        "wsa_running={:?} attempt={attempt} elapsed_ms={}",
                         wsa_running_with_deadline(Some(deadline)),
                         start.elapsed().as_millis()
                     ),
@@ -751,7 +843,10 @@ fn ensure_adb_connected_impl(adb: &Path) -> Result<(), String> {
         if remaining.is_zero() {
             break;
         }
-        sleep_bounded(remaining.min(Duration::from_millis(RETRY_INTERVAL_MS)));
+        sleep_recovery_poll(
+            remaining.min(Duration::from_millis(RETRY_INTERVAL_MS)),
+            cancelled,
+        );
     }
 
     let message = format_connection_error(
@@ -1028,6 +1123,17 @@ mod tests {
         assert_eq!(describe_result(&r), "error: device not found");
         let timed = result(false, None, "", "", true);
         assert_eq!(describe_result(&timed), "command timed out");
+    }
+
+    #[test]
+    fn recovery_cancellation_is_checked_before_device_access() {
+        let err = ensure_adb_connected_recovery(
+            Path::new("unused-adb"),
+            Instant::now() + Duration::from_secs(3),
+            &|| true,
+        )
+        .unwrap_err();
+        assert_eq!(err, "WSA recovery cancelled");
     }
 
     #[test]

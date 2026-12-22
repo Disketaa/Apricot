@@ -1406,7 +1406,7 @@ pub async fn inspect_meitu_template(
     if template_name.trim().is_empty() || template_name.len() > MAX_TITLE_BYTES {
         return Err("Meitu: недопустимое имя шаблона".into());
     }
-    tauri::async_runtime::spawn_blocking(move || {
+    let outcome: Result<MeituTemplateProbe, String> = tauri::async_runtime::spawn_blocking(move || {
         let _scope = worker::enter_project(worker_id)?;
         worker::require_profile()?;
         let _operation = worker::operation(&MEITU_OPERATION)
@@ -1523,7 +1523,18 @@ pub async fn inspect_meitu_template(
         })
     })
     .await
-    .map_err(|e| e.to_string())?
+    .map_err(|e| e.to_string())?;
+    match outcome {
+        Err(error) if apply && super::is_runtime_capture_symptom(&error) => {
+            let error = tauri::async_runtime::spawn_blocking(move || {
+                super::verify_runtime_capture_failure(error, worker_id)
+            })
+            .await
+            .map_err(|error| error.to_string())?;
+            Err(error)
+        }
+        other => other,
+    }
 }
 
 #[cfg(test)]

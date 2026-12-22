@@ -17,9 +17,10 @@ use std::time::{Duration, Instant};
 use tauri::Emitter;
 
 use crate::commands::adb_connection::{
-    ADB_TARGET, AdbCommandResult, COMMAND_TIMEOUT_SECS, adb_cmd, adb_connect_probe, adb_path,
-    app_shutting_down, describe_result, ensure_adb_connected, is_adb_device_ready, run_command,
-    wsa_running,
+    ADB_TARGET, AdbCommandResult, AdbConnectionState, COMMAND_TIMEOUT_SECS, adb_cmd,
+    adb_connect_probe, adb_path, app_shutting_down, classify_get_state, describe_result,
+    ensure_adb_connected, ensure_adb_connected_recovery, is_adb_device_ready, probe_get_state,
+    run_command, sleep_recovery_poll, wsa_running,
 };
 
 #[derive(Clone, Serialize)]
@@ -108,14 +109,38 @@ pub(super) fn lock_system_operation(write: bool) -> Result<SystemOperationGuard,
 static PROJECT_RUNTIME_ERROR: std::sync::Mutex<Option<String>> = std::sync::Mutex::new(None);
 
 fn wait_for_project_android_boot(adb: &Path) -> Result<(), String> {
-    let deadline = Instant::now() + Duration::from_secs(30);
+    wait_for_project_android_boot_until(adb, Instant::now() + Duration::from_secs(30), &|| false)
+}
+
+fn check_runtime_recovery_budget(
+    deadline: Instant,
+    cancelled: &impl Fn() -> bool,
+) -> Result<Duration, String> {
+    if app_shutting_down() || cancelled() {
+        return Err("WSA recovery cancelled".into());
+    }
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    if remaining.is_zero() {
+        return Err("Android runtime readiness deadline exceeded".into());
+    }
+    Ok(remaining)
+}
+
+fn wait_for_project_android_boot_until(
+    adb: &Path,
+    deadline: Instant,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(), String> {
     let script = "getprop sys.boot_completed; getprop dev.bootcomplete; cmd activity get-started-user-state 0";
     loop {
-        let remaining = deadline.saturating_duration_since(Instant::now());
+        let remaining = check_runtime_recovery_budget(deadline, cancelled)?;
         let status = run_command(
             adb_cmd(adb).args(["shell", script]),
             remaining.min(Duration::from_secs(3)),
         );
+        if cancelled() {
+            return Err("WSA recovery cancelled".into());
+        }
         if status.success
             && status
                 .stdout
@@ -132,7 +157,7 @@ fn wait_for_project_android_boot(adb: &Path) -> Result<(), String> {
                 describe_result(&status)
             ));
         }
-        std::thread::sleep(remaining.min(Duration::from_millis(500)));
+        sleep_recovery_poll(remaining.min(Duration::from_millis(500)), cancelled);
     }
 }
 
@@ -198,6 +223,32 @@ fn check_project_transport(adb: &Path) -> Result<(), String> {
             describe_result(&result)
         )))
     }
+}
+
+fn is_runtime_capture_symptom(error: &str) -> bool {
+    (error.contains("hierarchy") && error.contains("InvocationTargetException"))
+        || error.contains("ImageReader latest channel closed")
+}
+
+fn verify_runtime_capture_failure(error: String, project_worker: Option<usize>) -> String {
+    let Ok(_scope) = worker::enter_project(project_worker) else {
+        return error;
+    };
+    if let Ok(adb) = adb_path() {
+        let state = probe_get_state(&adb, Duration::from_secs(2));
+        if matches!(
+            classify_get_state(&state),
+            AdbConnectionState::Offline
+                | AdbConnectionState::Disconnected
+                | AdbConnectionState::ConnectionRefused
+        ) {
+            return fail_project_runtime(format!(
+                "{error}; ADB probe: {}",
+                describe_result(&state)
+            ));
+        }
+    }
+    error
 }
 
 fn project_command_error(error: String) -> String {
@@ -1118,6 +1169,8 @@ struct ProjectBatch {
     // User and complete pre-Save snapshot. Only an unchanged attempt can
     // be released. Any observed output or uncertainty latches export_pending.
     save_attempt: Option<(u32, Vec<String>)>,
+    // Queue-scoped proof that a stopped Save left the exact prior inventory.
+    runtime_save_proof: Option<String>,
     export_pending: bool,
     /// True once the exported photo has been safely stored on the host
     /// (benchmark cache or project save). The Android-side file may still
@@ -1140,18 +1193,24 @@ impl ProjectBatch {
         current: Result<Vec<String>, String>,
         preparing: bool,
     ) -> Result<(), String> {
-        let Some((owner, before)) = self.save_attempt.take() else {
+        let Some((owner, before)) = self.save_attempt.as_ref() else {
             return Err("Meitu: no clean Save attempt to reconcile".into());
         };
-        self.export_pending = true;
-        if user != owner || current? != before {
+        if self.export_pending || user != *owner {
+            self.export_pending = true;
             return Err("Meitu: uncertain export after Save, preserved for recovery".into());
         }
-        self.export_pending = false;
-        if !preparing {
-            // Recheck at next preparation for files published after teardown.
-            self.save_attempt = Some((owner, before));
+        // Missing inventory is not evidence that Save did or did not complete.
+        // Keep the entire original snapshot so reconnection can prove this later.
+        let current = current?;
+        if &current != before {
+            self.export_pending = true;
+            return Err("Meitu: uncertain export after Save, preserved for recovery".into());
         }
+        if preparing {
+            self.save_attempt = None;
+        }
+        // At stop, retain the snapshot for another check at next preparation.
         Ok(())
     }
 
@@ -1185,6 +1244,7 @@ impl ProjectBatch {
         self.benchmark_confirmed = None;
         self.benchmark_initial_display = None;
         self.prefetch_editor = None;
+        self.runtime_save_proof = None;
         self.phase = ProjectEditorPhase::NewEditorOpening;
         Ok(())
     }
@@ -1251,6 +1311,7 @@ const fn empty_batch() -> std::sync::Mutex<ProjectBatch> {
         deferred_inputs: Vec::new(),
         export: None,
         save_attempt: None,
+        runtime_save_proof: None,
         export_pending: false,
         host_stored: false,
         phase: ProjectEditorPhase::Home,
@@ -1348,18 +1409,34 @@ fn batch_storage(adb: &Path) -> String {
     format!("Временные папки Android (КиБ): {samples}")
 }
 
-fn reconcile_stopped_save(adb: &Path, preparing: bool) -> Result<(), String> {
-    let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
-    if batch.save_attempt.is_some() {
+fn reconcile_stopped_save(adb: &Path, preparing: bool) -> Result<bool, String> {
+    let pending = project_batch()
+        .lock()
+        .map_err(|e| e.to_string())?
+        .save_attempt
+        .is_some();
+    if pending {
         if keep_meitu_open() {
             return Err("Meitu: cannot reconcile Save while editor is running".into());
         }
-        batch.check_stopped_save(worker::user(), recent_meitu_exports(adb), preparing)?;
+        let inventory = recent_meitu_exports(adb);
+        project_batch()
+            .lock()
+            .map_err(|e| e.to_string())?
+            .check_stopped_save(worker::user(), inventory, preparing)?;
     }
-    Ok(())
+    Ok(pending)
 }
 
 fn prepare_project_session(adb: &Path) -> Result<String, String> {
+    prepare_project_session_with_cleanup(adb, true, None)
+}
+
+fn prepare_project_session_with_cleanup(
+    adb: &Path,
+    cleanup: bool,
+    save_proof_session: Option<&str>,
+) -> Result<String, String> {
     {
         let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
         reconcile_project_session_export_with(&mut batch, &worker::storage(), |remote| {
@@ -1408,15 +1485,23 @@ fn prepare_project_session(adb: &Path) -> Result<String, String> {
     eprintln!("[audit] batch.storage_ms={}", phase.elapsed().as_millis());
     let phase = Instant::now();
     force_stop_meitu()?;
-    reconcile_stopped_save(adb, true)?;
+    let reconciled_save = reconcile_stopped_save(adb, true)?;
+    if let Some(session) = save_proof_session.filter(|_| reconciled_save) {
+        project_batch()
+            .lock()
+            .map_err(|error| error.to_string())?
+            .runtime_save_proof = Some(session.to_owned());
+    }
     // Crash recovery: finish pending MediaStore row deletions and sweep
     // inputs orphaned by a previous run. Verified exports, tracked inputs and
     // deferred deletions are completed by the same coordinated teardown the
     // global run boundary uses.
-    retry_pending_media_cleanups(adb)?;
-    sweep_orphan_inputs(adb)?;
-    log_preserved_export_journal()?;
-    run_batch_storage_cleanup(adb)?;
+    if cleanup {
+        retry_pending_media_cleanups(adb)?;
+        sweep_orphan_inputs(adb)?;
+        log_preserved_export_journal()?;
+        run_batch_storage_cleanup(adb)?;
+    }
     eprintln!("[audit] batch.stop_ms={}", phase.elapsed().as_millis());
     let phase = Instant::now();
     clear_meitu_session_temp(adb, worker::user())?;
@@ -1705,6 +1790,249 @@ pub async fn prepare_meitu_project_batch(
     })
     .await
     .map_err(|e| e.to_string())?
+}
+
+// Resolve only the installed Meitu package for the selected owner profile.
+fn meitu_recovery_uid(output: &str) -> Option<u32> {
+    let mut rows = output
+        .lines()
+        .filter_map(|line| line.trim().strip_prefix("package:com.mt.mtxx.mtxx uid:"));
+    let uid = rows.next()?.parse::<u32>().ok()?;
+    (rows.next().is_none() && (10_000..20_000).contains(&uid)).then_some(uid)
+}
+
+fn meitu_recovery_firewall_script(uid: u32) -> String {
+    // Probe both chains before mutating; a failure other than a missing rule
+    // must not cause an insert, and a later check must prove both rules.
+    format!(
+        r#"for tool in iptables ip6tables; do
+        "$tool" -w 2 -S OUTPUT >/dev/null || exit 86; done;
+        for tool in iptables ip6tables; do
+        if "$tool" -w 2 -C OUTPUT -m owner --uid-owner {uid} -j REJECT; then :;
+        else result=$?; [ "$result" -eq 1 ] || exit 87;
+        "$tool" -w 2 -I OUTPUT 1 -m owner --uid-owner {uid} -j REJECT || exit 88; fi; done;
+        for tool in iptables ip6tables; do
+        "$tool" -w 2 -C OUTPUT -m owner --uid-owner {uid} -j REJECT || exit 89; done"#
+    )
+}
+
+fn restore_meitu_runtime_isolation(
+    adb: &Path,
+    deadline: Instant,
+    cancelled: &impl Fn() -> bool,
+) -> Result<(), String> {
+    let timeout = check_runtime_recovery_budget(deadline, cancelled)?
+        .min(Duration::from_secs(COMMAND_TIMEOUT_SECS));
+    let package = run_command(
+        adb_cmd(adb).args([
+            "shell",
+            "pm",
+            "list",
+            "packages",
+            "-U",
+            "--user",
+            "0",
+            "com.mt.mtxx.mtxx",
+        ]),
+        timeout,
+    );
+    if !package.success {
+        return Err(format!(
+            "reading Meitu Android UID: {}",
+            describe_result(&package)
+        ));
+    }
+    let uid = meitu_recovery_uid(&package.stdout)
+        .ok_or("cannot identify the exact Meitu UID in user 0")?;
+    let timeout = check_runtime_recovery_budget(deadline, cancelled)?
+        .min(Duration::from_secs(COMMAND_TIMEOUT_SECS));
+    let script = format!(
+        "su -c {}",
+        worker::quote(&meitu_recovery_firewall_script(uid))
+    );
+    let result = run_command(adb_cmd(adb).args(["shell", &script]), timeout);
+    if !result.success {
+        return Err(format!(
+            "Meitu IPv4/IPv6 isolation could not be verified: {}",
+            describe_result(&result)
+        ));
+    }
+    Ok(())
+}
+
+fn runtime_recovery_stage_error(stage: &str, error: String) -> String {
+    if android_runtime_lost(&error) {
+        return format!(
+            "[WSA recovery] reconnect: {stage}: {}",
+            project_command_error(error)
+        );
+    }
+    format!("[WSA recovery] {stage}: {error}")
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct MeituRuntimeRecovery {
+    messages: Vec<String>,
+    reconciled_host_path: Option<String>,
+    retry_safe_after_save: bool,
+}
+
+fn runtime_export_proof<'a>(
+    entries: impl Iterator<Item = &'a storage_hygiene::ExportJournalEntry>,
+    pending_remote: Option<&str>,
+    host_path: &str,
+) -> Option<&'a storage_hygiene::ExportJournalEntry> {
+    let mut matches = entries.filter(|entry| {
+        entry.worker == 0
+            && entry.android_user == 0
+            && entry.host_verified
+            && entry.host_path.as_deref() == Some(host_path)
+            && pending_remote.map_or(entry.cleanup_deferred, |remote| entry.remote_path == remote)
+            && export_path_in_storage(&entry.remote_path, "/sdcard")
+            && entry.expected_size.is_some_and(|size| size > 0)
+    });
+    let entry = matches.next()?;
+    matches.next().is_none().then_some(entry)
+}
+
+fn runtime_save_proof_matches(batch: &ProjectBatch, session: &str) -> bool {
+    !batch.export_blocked() && batch.runtime_save_proof.as_deref() == Some(session)
+}
+
+fn can_prove_runtime_save(batch: &ProjectBatch, session: &str) -> bool {
+    runtime_save_proof_matches(batch, session)
+        || (batch.export.is_none()
+            && !batch.export_pending
+            && batch
+                .save_attempt
+                .as_ref()
+                .is_some_and(|(owner, _)| *owner == 0))
+}
+
+fn verify_runtime_host_export(host_path: &str) -> Result<(), String> {
+    let mut batch = project_batch().lock().map_err(|error| error.to_string())?;
+    if batch.save_attempt.is_some() || (batch.export_pending && batch.export.is_none()) {
+        return Err("unidentified Android Save result; retry would risk a duplicate".into());
+    }
+    let root = crate::commands::projects::root()?;
+    let (entries, _) = storage_hygiene::load_export_journal(&root);
+    let entry = runtime_export_proof(
+        entries.iter().map(|(_, entry)| entry),
+        batch.export.as_deref(),
+        host_path,
+    )
+    .ok_or("no unique verified export journal entry for this exact host result")?;
+    if !Path::new(host_path).is_file()
+        || !storage_hygiene::verify_host_copy(host_path, entry.expected_size)
+    {
+        return Err("persisted host export no longer matches its journal".into());
+    }
+    if batch.export.is_some() {
+        batch.mark_host_stored();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+pub async fn recover_meitu_project_runtime(
+    animation_session: String,
+    persisted_host_path: Option<String>,
+    require_no_export_proof: Option<bool>,
+) -> Result<MeituRuntimeRecovery, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _scope = worker::enter_project(Some(0))?;
+        android_animations::ensure_owner(&animation_session)?;
+        let _operation = worker::operation(&MEITU_OPERATION)
+            .try_lock()
+            .map_err(|_| "Meitu: operation still active during runtime recovery")?;
+        let replay = ActiveReplay::start(Some(animation_session.clone()))?;
+        let cancelled = || replay.cancelled();
+        photo_prefetch::drain(worker::index());
+        let _system = PROJECT_SYSTEM_OPERATION
+            .try_write()
+            .map_err(|_| "Meitu: another system operation is active during runtime recovery")?;
+        if keep_meitu_open() {
+            return Err("Meitu: runtime recovery requires stopping the previous editor".into());
+        }
+        if project_batch()
+            .lock()
+            .map_err(|e| e.to_string())?
+            .benchmark_photo
+            .is_some()
+        {
+            return Err("Meitu: distinct benchmark input cannot be retried".into());
+        }
+        let require_proof = require_no_export_proof.unwrap_or(false);
+        if require_proof {
+            let batch = project_batch().lock().map_err(|error| error.to_string())?;
+            if persisted_host_path.is_some() || !can_prove_runtime_save(&batch, &animation_session) {
+                return Err("[WSA recovery] session/export reconciliation: no owned pre-Save snapshot; retry would risk a duplicate".into());
+            }
+        }
+        let attempt = android_animations::claim_runtime_recovery(&animation_session)?;
+        let adb = adb_path()?;
+        let started = Instant::now();
+        let adb_deadline =
+            started + Duration::from_secs(super::adb_connection::CONNECTION_TIMEOUT_SECS);
+        let ready_deadline = adb_deadline + Duration::from_secs(30);
+        ensure_adb_connected_recovery(&adb, adb_deadline, &cancelled)
+            .map_err(|error| format!("[WSA recovery] reconnect: {error}"))?;
+        wait_for_project_android_boot_until(&adb, ready_deadline, &cancelled)
+            .map_err(|error| format!("[WSA recovery] reconnect: {error}"))?;
+        check_runtime_recovery_budget(ready_deadline, &cancelled)?;
+        android_animations::reassert_after_runtime_loss(&adb, &animation_session)
+            .map_err(|error| runtime_recovery_stage_error("animation journal", error))?;
+        restore_meitu_runtime_isolation(&adb, ready_deadline, &cancelled)
+            .map_err(|error| runtime_recovery_stage_error("isolation", error))?;
+        check_runtime_recovery_budget(ready_deadline, &cancelled)?;
+        if let Some(host_path) = persisted_host_path.as_deref() {
+            verify_runtime_host_export(host_path).map_err(|error| {
+                runtime_recovery_stage_error("session/export reconciliation", error)
+            })?;
+        }
+        // Reuse the initial preparation, including export journal reconciliation,
+        // exact MediaStore cleanup and safe reset. It force-stops only this editor
+        // and drops its old display; it never replays processing or export.
+        // Keep verified export and MediaStore journals through display retries.
+        // The normal end-of-queue cleanup remains its single retirement owner.
+        prepare_project_session_with_cleanup(&adb, false, require_proof.then_some(animation_session.as_str())).map_err(|error| {
+            runtime_recovery_stage_error("session/export reconciliation", error)
+        })?;
+        check_runtime_recovery_budget(ready_deadline, &cancelled)?;
+        ensure_meitu_resizable(&adb)
+            .map_err(|error| format!("[WSA recovery] editor compatibility: {error}"))?;
+        check_runtime_recovery_budget(ready_deadline, &cancelled)?;
+        let (display, created) = prepare_project_display(&adb)
+            .map_err(|error| format!("[WSA recovery] display: {error}"))?;
+        check_runtime_recovery_budget(ready_deadline, &cancelled)?;
+        *PROJECT_RUNTIME_ERROR.lock().map_err(|e| e.to_string())? = None;
+        check_project_transport(&adb)
+            .map_err(|error| format!("[WSA recovery] reconnect: {error}"))?;
+        check_runtime_recovery_budget(ready_deadline, &cancelled)?;
+        let retry_safe_after_save = if require_proof {
+            let batch = project_batch().lock().map_err(|error| error.to_string())?;
+            if !runtime_save_proof_matches(&batch, &animation_session) {
+                return Err("[WSA recovery] session/export reconciliation: no proof that Save left no output".into());
+            }
+            true
+        } else {
+            false
+        };
+        Ok(MeituRuntimeRecovery {
+            messages: vec![
+                format!(
+                    "[WSA recovery] attempt={attempt} runtime ready elapsed_ms={}",
+                    started.elapsed().as_millis()
+                ),
+                format!("worker_id=0 user_id=0 display_id={display} created={created}"),
+            ],
+            reconciled_host_path: persisted_host_path,
+            retry_safe_after_save,
+        })
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -7057,6 +7385,109 @@ mod meitu_window_tests {
     use super::*;
 
     #[test]
+    fn runtime_recovery_does_not_infer_old_save_safety_from_missing_evidence() {
+        let mut batch = ProjectBatch::default();
+        assert!(!can_prove_runtime_save(&batch, "run-1"));
+        batch.save_attempt = Some((10, Vec::new()));
+        assert!(!can_prove_runtime_save(&batch, "run-1"));
+        batch.save_attempt = Some((0, Vec::new()));
+        assert!(can_prove_runtime_save(&batch, "run-1"));
+        assert!(!runtime_save_proof_matches(&batch, "run-1"));
+        batch.check_stopped_save(0, Ok(Vec::new()), true).unwrap();
+        batch.runtime_save_proof = Some("run-1".into());
+        assert!(runtime_save_proof_matches(&batch, "run-1"));
+        assert!(!runtime_save_proof_matches(&batch, "run-2"));
+        batch.begin_open().unwrap();
+        assert!(!runtime_save_proof_matches(&batch, "run-1"));
+    }
+
+    #[test]
+    fn runtime_recovery_rejects_ambiguous_uid_and_scopes_both_ip_families() {
+        assert_eq!(
+            meitu_recovery_uid("package:com.mt.mtxx.mtxx uid:10084\n"),
+            Some(10084)
+        );
+        assert_eq!(
+            meitu_recovery_uid("package:com.mt.mtxx.mtxx.other uid:10084\n"),
+            None
+        );
+        assert_eq!(
+            meitu_recovery_uid(
+                "package:com.mt.mtxx.mtxx uid:10084\npackage:com.mt.mtxx.mtxx uid:10085"
+            ),
+            None
+        );
+        assert_eq!(
+            meitu_recovery_uid("package:com.mt.mtxx.mtxx uid:1010084"),
+            None
+        );
+        let script = meitu_recovery_firewall_script(10084);
+        assert!(script.contains("for tool in iptables ip6tables"));
+        assert!(script.contains("-C OUTPUT -m owner --uid-owner 10084 -j REJECT"));
+        assert!(script.contains("-I OUTPUT 1 -m owner --uid-owner 10084 -j REJECT"));
+        assert!(!script.contains(" -F "));
+        assert!(!script.contains(" -P "));
+    }
+
+    #[test]
+    fn runtime_recovery_requires_exact_host_and_remote_journal_and_no_ambiguity() {
+        let mut entry = storage_hygiene::ExportJournalEntry {
+            worker: 0,
+            android_user: 0,
+            remote_path: "/sdcard/DCIM/Camera/result.jpg".into(),
+            token: "fixture".into(),
+            expected_size: Some(40),
+            host_path: Some("persisted.jpg".into()),
+            host_verified: true,
+            cleanup_deferred: false,
+        };
+        assert!(
+            runtime_export_proof(
+                [&entry].into_iter(),
+                Some(&entry.remote_path),
+                "persisted.jpg"
+            )
+            .is_some()
+        );
+        assert!(
+            runtime_export_proof(
+                [&entry].into_iter(),
+                Some(&entry.remote_path),
+                "another.jpg"
+            )
+            .is_none()
+        );
+        assert!(
+            runtime_export_proof(
+                [&entry, &entry].into_iter(),
+                Some(&entry.remote_path),
+                "persisted.jpg"
+            )
+            .is_none()
+        );
+        assert!(runtime_export_proof([&entry].into_iter(), None, "persisted.jpg").is_none());
+        entry.cleanup_deferred = true;
+        assert!(runtime_export_proof([&entry].into_iter(), None, "persisted.jpg").is_some());
+        entry.android_user = 10;
+        assert!(runtime_export_proof([&entry].into_iter(), None, "persisted.jpg").is_none());
+    }
+
+    #[test]
+    fn runtime_recovery_deadline_and_cancel_stop_before_commands() {
+        assert!(check_runtime_recovery_budget(Instant::now(), &|| false).is_err());
+        assert_eq!(
+            check_runtime_recovery_budget(Instant::now() + Duration::from_secs(5), &|| true)
+                .unwrap_err(),
+            "WSA recovery cancelled"
+        );
+        assert!(is_runtime_capture_symptom(
+            "hierarchy stage=connect InvocationTargetException"
+        ));
+        assert!(!is_runtime_capture_symptom(
+            "template hierarchy exact card not found"
+        ));
+    }
+    #[test]
     fn concurrent_prefetched_input_is_never_an_export_candidate() {
         let input = "10|100|/sdcard/Pictures/Apricot/apricot_0_999.jpg".to_owned();
         let exported = "11|200|/sdcard/DCIM/Camera/after.jpg".to_owned();
@@ -7595,7 +8026,6 @@ mod meitu_window_tests {
             Ok(vec!["2|20|/sdcard/DCIM/new.jpg".into()]),
             Ok(vec!["2|20|/sdcard/DCIM/old.jpg".into()]),
             Ok(vec![]),
-            Err("inventory unavailable".into()),
         ] {
             let mut batch = attempt();
             batch
@@ -7609,6 +8039,20 @@ mod meitu_window_tests {
                     .is_err()
             );
         }
+        let mut batch = attempt();
+        assert!(
+            batch
+                .check_stopped_save(0, Err("device offline".into()), true)
+                .is_err()
+        );
+        assert!(batch.export_blocked());
+        assert_eq!(batch.save_attempt, Some((0, original.clone())));
+        assert!(
+            batch
+                .check_stopped_save(0, Ok(original.clone()), true)
+                .is_ok()
+        );
+        assert!(!batch.export_blocked());
         let mut batch = attempt();
         assert!(batch.check_stopped_save(10, Ok(original), true).is_err());
         assert!(batch.export_blocked());

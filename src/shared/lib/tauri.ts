@@ -168,6 +168,22 @@ export const confirmMeituProjectExport = (
     hostStored,
     hostPath,
   });
+export interface MeituRuntimeRecovery {
+  messages: string[];
+  reconciledHostPath: string | null;
+  retrySafeAfterSave: boolean;
+}
+
+export const recoverMeituProjectRuntime = (
+  animationSession: string,
+  persistedHostPath?: string,
+  requireNoExportProof?: boolean
+) =>
+  loggedInvoke<MeituRuntimeRecovery>("recover_meitu_project_runtime", {
+    animationSession,
+    persistedHostPath,
+    requireNoExportProof,
+  });
 export const recoverMeituProjectOpen = (projectWorker: number) =>
   loggedInvoke<string>("recover_meitu_project_open", { projectWorker });
 export const recoverMeituProjectPhoto = (projectWorker: number, resetRecovery = false) =>

@@ -64,6 +64,7 @@ pub fn run() {
             commands::bridge::prepare_meitu_project_batch,
             commands::bridge::confirm_meitu_project_export,
             commands::bridge::recover_meitu_project_open,
+            commands::bridge::recover_meitu_project_runtime,
             commands::bridge::finish_meitu_project_batch,
             commands::processing_notification::notify_processing_terminal,
             commands::processing_notification::test_processing_notification,
