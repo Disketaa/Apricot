@@ -111,6 +111,7 @@ pub fn run() {
                             let exit_code = code.unwrap_or(0);
                             tauri::async_runtime::spawn_blocking(move || {
                                 commands::bridge::stop_meitu_on_exit();
+                                commands::meitu_visual_trace::finish_on_exit();
                                 commands::adb_connection::complete_app_shutdown();
                                 app_handle.exit(exit_code);
                             });
@@ -119,7 +120,7 @@ pub fn run() {
                         {
                             let _ = (api, code, app);
                             commands::bridge::stop_meitu_on_exit();
-
+                            commands::meitu_visual_trace::finish_on_exit();
                             commands::adb_connection::complete_app_shutdown();
                         }
                     }

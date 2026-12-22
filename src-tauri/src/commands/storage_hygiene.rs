@@ -2068,8 +2068,19 @@ Row: 2 _id=333, _data=/storage/emulated/10/DCIM/Camera/MEITU_2.jpg
 
     #[test]
     fn cleanup_deferred_marking_is_targeted_and_durable() {
-        let root = std::env::temp_dir().join(format!("apricot-defer-{}", std::process::id()));
-        let _ = std::fs::remove_dir_all(root.join(".meitu-temp").join("journal"));
+        struct TestRoot(PathBuf);
+        impl Drop for TestRoot {
+            fn drop(&mut self) {
+                let _ = std::fs::remove_dir_all(&self.0);
+            }
+        }
+
+        let stamp = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let fixture = TestRoot(std::env::temp_dir().join(format!("apricot-defer-{stamp}")));
+        let root = &fixture.0;
         let entry = ExportJournalEntry {
             worker: 1,
             android_user: 10,
@@ -2080,10 +2091,10 @@ Row: 2 _id=333, _data=/storage/emulated/10/DCIM/Camera/MEITU_2.jpg
             host_verified: false,
             cleanup_deferred: false,
         };
-        record_export_journal(&root, &entry).expect("record");
+        record_export_journal(root, &entry).expect("record");
         // A different worker's export with the same remote path must not match.
         record_export_journal(
-            &root,
+            root,
             &ExportJournalEntry {
                 worker: 2,
                 token: "t2".to_owned(),
@@ -2092,9 +2103,9 @@ Row: 2 _id=333, _data=/storage/emulated/10/DCIM/Camera/MEITU_2.jpg
         )
         .expect("record");
         let updated =
-            mark_export_journal_cleanup_deferred(&root, 1, 10, &entry.remote_path).expect("mark");
+            mark_export_journal_cleanup_deferred(root, 1, 10, &entry.remote_path).expect("mark");
         assert!(updated);
-        let (entries, failures) = load_export_journal(&root);
+        let (entries, failures) = load_export_journal(root);
         assert!(failures.is_empty());
         for (path, loaded) in &entries {
             if loaded.worker == 1 {
@@ -2106,6 +2117,5 @@ Row: 2 _id=333, _data=/storage/emulated/10/DCIM/Camera/MEITU_2.jpg
                 assert!(!loaded.host_verified);
             }
         }
-        let _ = std::fs::remove_dir_all(root.join(".meitu-temp").join("journal"));
     }
 }

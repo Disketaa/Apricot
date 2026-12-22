@@ -16,6 +16,7 @@ pub(crate) const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 
 const POLL_INTERVAL_MS: u64 = 25;
 const LOG_FILE_NAME: &str = "adb_connection.log";
+const MAX_LOG_BYTES: u64 = 5 * 1024 * 1024;
 const MAX_LOG_FRAGMENT: usize = 300;
 static ADB_INIT_LOCK: Mutex<()> = Mutex::new(());
 static WSA_COMMAND_LOCK: Mutex<()> = Mutex::new(());
@@ -348,16 +349,7 @@ fn append_log(line: &str) {
     let Some(path) = project_root().map(|root| root.join("logs").join(LOG_FILE_NAME)) else {
         return;
     };
-    let directory_ready = path
-        .parent()
-        .is_some_and(|parent| std::fs::create_dir_all(parent).is_ok());
-    if directory_ready
-        && let Ok(mut file) = std::fs::OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-        && writeln!(file, "{line}").is_ok()
-    {
+    if append_rotating_log(&path, line).is_ok() {
         return;
     }
     if !LOG_FALLBACK_WARNED.swap(true, Ordering::Relaxed) {
@@ -366,6 +358,32 @@ fn append_log(line: &str) {
             path
         );
     }
+}
+
+fn append_rotating_log(path: &Path, line: &str) -> std::io::Result<()> {
+    if let Some(parent) = path.parent() {
+        std::fs::create_dir_all(parent)?;
+    }
+    // Keep a separate lock so the log itself can be renamed while the lease is held.
+    let lease = std::fs::OpenOptions::new()
+        .read(true)
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(path.with_extension("log.lock"))?;
+    lease.try_lock().map_err(std::io::Error::other)?;
+
+    let entry_size = line.len() as u64 + 1;
+    if std::fs::metadata(path).is_ok_and(|metadata| {
+        metadata.len() > 0 && metadata.len().saturating_add(entry_size) > MAX_LOG_BYTES
+    }) {
+        std::fs::rename(path, path.with_extension("log.1"))?;
+    }
+    let mut file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)?;
+    writeln!(file, "{line}")
 }
 
 fn log_connection(tag: &str, message: &str) {
@@ -875,6 +893,39 @@ fn ensure_adb_connected_impl(
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn adb_connection_log_replaces_its_single_archive() -> std::io::Result<()> {
+        let directory = std::env::temp_dir().join(format!(
+            "apricot-adb-log-test-{}-{}",
+            std::process::id(),
+            super::SystemTime::now()
+                .duration_since(super::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir(&directory)?;
+        let check = (|| {
+            let log = directory.join(super::LOG_FILE_NAME);
+            let archive = log.with_extension("log.1");
+            std::fs::write(&archive, b"old archive")?;
+            std::fs::File::create(&log)?.set_len(super::MAX_LOG_BYTES - 2)?;
+            super::append_rotating_log(&log, "x")?;
+            let at_limit = std::fs::metadata(&log)?.len();
+            super::append_rotating_log(&log, "y")?;
+            Ok::<_, std::io::Error>((
+                at_limit,
+                std::fs::metadata(&archive)?.len(),
+                std::fs::read(&log)?,
+            ))
+        })();
+        std::fs::remove_dir_all(directory)?;
+        let (at_limit, archived, current) = check?;
+        assert_eq!(at_limit, super::MAX_LOG_BYTES);
+        assert_eq!(archived, super::MAX_LOG_BYTES);
+        assert_eq!(current, b"y\n");
+        Ok(())
+    }
+
     #[test]
     fn android_services_must_both_be_registered() {
         assert!(super::android_services_ready(

@@ -2,11 +2,8 @@ use std::{
     collections::HashMap,
     fs::{self, OpenOptions},
     io::Write,
-    path::PathBuf,
-    sync::{
-        Mutex, OnceLock,
-        atomic::{AtomicBool, Ordering},
-    },
+    path::{Path, PathBuf},
+    sync::{Arc, Mutex},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 
@@ -20,20 +17,53 @@ struct TraceState {
 type FrameKey = (usize, u32);
 type LastFrame = (u64, Option<Instant>);
 
-static TRACE_STATE: OnceLock<TraceState> = OnceLock::new();
-static ENABLED: AtomicBool = AtomicBool::new(false);
+const COMPLETE: &str = ".complete";
+const KEEP_RUNS: usize = 3;
 
-pub(super) fn set_enabled(enabled: bool) {
-    ENABLED.store(enabled, Ordering::Relaxed);
+struct TraceSession {
+    enabled: bool,
+    closed: bool,
+    run: Option<Arc<TraceState>>,
 }
 
-fn state() -> Option<&'static TraceState> {
-    let opted_in = ENABLED.load(Ordering::Relaxed)
-        || std::env::var("APRICOT_VISUAL_TRACE").as_deref() == Ok("1");
-    if !opted_in || !meitu_worker::project_mode() {
+static TRACE_SESSION: Mutex<TraceSession> = Mutex::new(TraceSession {
+    enabled: false,
+    closed: false,
+    run: None,
+});
+
+fn enabled_by_environment() -> bool {
+    std::env::var("APRICOT_VISUAL_TRACE").as_deref() == Ok("1")
+}
+
+pub(super) fn set_enabled(enabled: bool) {
+    let finished = TRACE_SESSION.lock().ok().and_then(|mut session| {
+        session.enabled = enabled;
+        if !enabled && !enabled_by_environment() {
+            return session.run.take();
+        }
+        None
+    });
+    drop(finished);
+}
+
+pub(crate) fn finish_on_exit() {
+    let finished = TRACE_SESSION.lock().ok().and_then(|mut session| {
+        session.closed = true;
+        session.run.take()
+    });
+    drop(finished);
+}
+
+fn state() -> Option<Arc<TraceState>> {
+    if !meitu_worker::project_mode() {
         return None;
     }
-    Some(TRACE_STATE.get_or_init(|| {
+    let mut session = TRACE_SESSION.lock().ok()?;
+    if session.closed || !(session.enabled || enabled_by_environment()) {
+        return None;
+    }
+    Some(Arc::clone(session.run.get_or_insert_with(|| {
         let root = std::env::var_os("APRICOT_VISUAL_TRACE_DIR")
             .map(PathBuf::from)
             .unwrap_or_else(|| std::env::temp_dir().join("apricot-visual-trace"));
@@ -41,11 +71,66 @@ fn state() -> Option<&'static TraceState> {
             .duration_since(UNIX_EPOCH)
             .unwrap_or_default()
             .as_nanos();
-        TraceState {
-            root: root.join(format!("run-{run}")),
+        schedule_prune(root.clone());
+        Arc::new(TraceState {
+            root: root.join(format!("run-{run}-{}", std::process::id())),
             last_frames: Mutex::new(HashMap::new()),
+        })
+    })))
+}
+
+impl Drop for TraceState {
+    fn drop(&mut self) {
+        // The last capture has released its reference, so no frame can still be writing.
+        if fs::write(self.root.join(COMPLETE), []).is_ok()
+            && let Some(parent) = self.root.parent()
+        {
+            schedule_prune(parent.to_owned());
         }
-    }))
+    }
+}
+
+fn schedule_prune(root: PathBuf) {
+    let _ = std::thread::Builder::new()
+        .name("visual-trace-retention".into())
+        .spawn(move || prune_completed_runs(&root));
+}
+
+fn prune_completed_runs(root: &Path) {
+    use std::os::windows::fs::MetadataExt;
+    const REPARSE_POINT: u32 = 0x400;
+
+    if !fs::symlink_metadata(root)
+        .is_ok_and(|metadata| metadata.is_dir() && metadata.file_attributes() & REPARSE_POINT == 0)
+    {
+        return;
+    }
+    let Ok(entries) = fs::read_dir(root) else {
+        return;
+    };
+    let mut completed: Vec<_> = entries
+        .flatten()
+        .filter_map(|entry| {
+            let name = entry.file_name();
+            let (stamp, pid) = name.to_str()?.strip_prefix("run-")?.split_once('-')?;
+            stamp.parse::<u128>().ok()?;
+            pid.parse::<u32>().ok()?;
+            let path = entry.path();
+            let info = fs::symlink_metadata(&path).ok()?;
+            if !info.is_dir() || info.file_attributes() & REPARSE_POINT != 0 {
+                return None;
+            }
+            let marker = fs::symlink_metadata(path.join(COMPLETE)).ok()?;
+            if !marker.is_file() || marker.file_attributes() & REPARSE_POINT != 0 {
+                return None;
+            }
+            Some((marker.modified().ok()?, path))
+        })
+        .collect();
+    completed.sort_unstable();
+    for (_, path) in completed.into_iter().rev().skip(KEEP_RUNS) {
+        let _ = fs::remove_dir_all(path);
+    }
 }
 
 fn frame_state(
@@ -69,7 +154,7 @@ pub(super) fn capture(group: &str, action_index: usize, phase: &str, label: &str
         return;
     };
     let started = Instant::now();
-    if let Err(error) = write_trace(state, group, action_index, phase, label, started) {
+    if let Err(error) = write_trace(&state, group, action_index, phase, label, started) {
         eprintln!("[visual-trace] capture failed: {error}");
     }
 }
@@ -153,6 +238,36 @@ fn write_trace(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn visual_trace_retention_preserves_active_and_legacy_runs() -> std::io::Result<()> {
+        let stamp = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+        let root = std::env::temp_dir().join(format!("apricot-trace-test-{}", stamp.as_nanos()));
+        fs::create_dir(&root)?;
+        let check = (|| {
+            for name in [
+                "run-1-2", "run-2-2", "run-3-2", "run-4-2", "run-5-2", "run-0",
+            ] {
+                fs::create_dir(root.join(name))?;
+            }
+            for index in 1..=4 {
+                let marker = fs::File::create(root.join(format!("run-{index}-2")).join(COMPLETE))?;
+                marker.set_modified(UNIX_EPOCH + std::time::Duration::from_secs(index))?;
+            }
+            prune_completed_runs(&root);
+            let mut retained = fs::read_dir(&root)?
+                .map(|entry| entry.map(|entry| entry.file_name()))
+                .collect::<std::io::Result<Vec<_>>>()?;
+            retained.sort_unstable();
+            Ok::<_, std::io::Error>(retained)
+        })();
+        fs::remove_dir_all(root)?;
+        assert_eq!(
+            check?,
+            ["run-0", "run-2-2", "run-3-2", "run-4-2", "run-5-2"]
+        );
+        Ok(())
+    }
 
     #[test]
     fn frame_state_distinguishes_cached_and_new_frames() {

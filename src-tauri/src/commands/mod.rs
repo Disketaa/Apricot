@@ -14,7 +14,7 @@ mod meitu_display_live_probe;
 mod meitu_hierarchy;
 mod meitu_template_selector;
 mod meitu_video;
-mod meitu_visual_trace;
+pub(crate) mod meitu_visual_trace;
 mod meitu_worker;
 pub mod processing_notification;
 pub mod project_diagnostics;
