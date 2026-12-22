@@ -301,33 +301,10 @@ pub struct DeferredCleanupReport {
     pub scheduled: usize,
     pub deleted: usize,
     pub failed: usize,
-    /// Rows whose MediaStore deletion could not be resolved or failed and
-    /// were persisted for retry at the next preparation.
+    /// Exact paths with cleanup duties retained in the durable MediaStore
+    /// retry ledger. This includes staged paths after uncertain teardown.
     pub media_pending: usize,
     pub elapsed_ms: u128,
-}
-
-#[derive(Clone, Copy)]
-enum CleanupMediaOutcome {
-    RowDeleteCommandAccepted,
-    RowDeleteFailed,
-    RowAbsent,
-    InventoryUnavailable,
-}
-
-fn account_cleanup_media(
-    media: CleanupMediaOutcome,
-    report: &mut DeferredCleanupReport,
-    persist_retry: impl FnOnce() -> Result<(), String>,
-) -> Result<(), String> {
-    match media {
-        CleanupMediaOutcome::RowDeleteFailed | CleanupMediaOutcome::InventoryUnavailable => {
-            persist_retry()?;
-            report.media_pending += 1;
-        }
-        CleanupMediaOutcome::RowDeleteCommandAccepted | CleanupMediaOutcome::RowAbsent => {}
-    }
-    Ok(())
 }
 
 #[derive(Default)]
@@ -430,31 +407,281 @@ fn retry_media_accepted(
     }
 }
 
-/// Coordinated Android storage teardown for the CURRENT worker's profile:
-/// deletes every tracked input (still-tracked plus deferred-previous) and
-/// every journal-verified export using ONE MediaStore inventory query per
-/// profile. Journal entries are retired only after successful filesystem
-/// removal; unresolved MediaStore rows are persisted for retry; failures keep
-/// their records so the next preparation or run boundary retries them. This
-/// is the single deletion path shared by the global run boundary and crash
-/// recovery.
+type CleanupGroup = storage_hygiene::CleanupGroup;
+type BatchDeletion = storage_hygiene::BatchDeletion;
+use storage_hygiene::CleanupFileState;
+
+fn run_cleanup_batch_shell(
+    adb: &Path,
+    group: CleanupGroup,
+    script: &str,
+) -> Result<AdbCommandResult, String> {
+    // Bound a host ADB argument well below the Windows command-line limit,
+    // including the extra quoting for the secondary profile's su wrapper.
+    if worker::quote(script).len() > 20_000 {
+        return Err("Android cleanup command exceeds batch size budget".into());
+    }
+    let result = run_cleanup_media(adb, group.user, script)?;
+    if !result.success || result.timed_out {
+        return Err(describe_result(&result));
+    }
+    Ok(result)
+}
+
+fn query_cleanup_batch(
+    adb: &Path,
+    group: CleanupGroup,
+    entries: &[&BatchDeletion],
+) -> Result<String, String> {
+    let selection = storage_hygiene::cleanup_query_selection(group, entries)?;
+    let command = format!(
+        "content query --user {} --uri {} --projection _id:_data --where {}",
+        group.user,
+        group.uri(),
+        worker::quote(&selection),
+    );
+    let result = run_cleanup_batch_shell(adb, group, &command)?;
+    let output = cleanup_media_inventory(&result)?;
+    if !storage_hygiene::cleanup_inventory_scoped(output, entries) {
+        return Err("MediaStore cleanup inventory included a path outside the selection".into());
+    }
+    Ok(result.stdout)
+}
+
+fn delete_cleanup_batch_rows(
+    adb: &Path,
+    group: CleanupGroup,
+    entries: &[&BatchDeletion],
+) -> Result<(), String> {
+    let Some(selection) = storage_hygiene::cleanup_delete_selection(group, entries)? else {
+        return Ok(());
+    };
+    let command = format!(
+        "content delete --user {} --uri {} --where {}",
+        group.user,
+        group.uri(),
+        worker::quote(&selection),
+    );
+    cleanup_media_delete_result(&run_cleanup_batch_shell(adb, group, &command)?)
+}
+
+fn delete_one_cleanup_row(
+    adb: &Path,
+    group: CleanupGroup,
+    entry: &BatchDeletion,
+) -> Result<(), String> {
+    let Some(id) = entry.media_row.as_deref() else {
+        return Ok(());
+    };
+    let selection = storage_hygiene::cleanup_delete_selection(group, &[entry])?
+        .ok_or("MediaStore cleanup fallback could not verify row ownership")?;
+    let command = format!(
+        "content delete --user {} --uri {}/{id} --where {}",
+        group.user,
+        group.uri(),
+        worker::quote(&selection),
+    );
+    cleanup_media_delete_result(&run_cleanup_batch_shell(adb, group, &command)?)
+}
+
+fn cleanup_batch_files(
+    adb: &Path,
+    group: CleanupGroup,
+    entries: &[&BatchDeletion],
+    delete: bool,
+) -> Result<Vec<CleanupFileState>, String> {
+    let command = storage_hygiene::file_cleanup_script(group, entries, delete)?;
+    let result = run_cleanup_batch_shell(adb, group, &command)?;
+    let output = cleanup_media_stdout(&result)?;
+    storage_hygiene::parse_file_cleanup_status(output, entries.len())
+}
+
+fn cleanup_transport_lost(error: &str) -> bool {
+    android_runtime_lost(error) || error.contains("command timed out")
+}
+
+#[derive(Default)]
+struct BatchCleanupEvidence {
+    after_delete: Vec<CleanupFileState>,
+    final_files: Vec<CleanupFileState>,
+    inventory: Option<String>,
+    transport_lost: bool,
+}
+
+#[derive(Default)]
+struct BatchedCleanupTiming {
+    ownership: CleanupStageTiming,
+    files: CleanupStageTiming,
+    media_rows: CleanupStageTiming,
+    verify: CleanupStageTiming,
+    journal: CleanupStageTiming,
+}
+
+impl BatchCleanupEvidence {
+    fn final_absence(&self, index: usize) -> bool {
+        self.final_files.get(index) == Some(&CleanupFileState::Absent)
+    }
+
+    fn saw_absence(&self, index: usize) -> bool {
+        self.final_absence(index) || self.after_delete.get(index) == Some(&CleanupFileState::Absent)
+    }
+    fn last_known_file(&self, index: usize) -> CleanupFileState {
+        self.final_files
+            .get(index)
+            .copied()
+            .filter(|state| *state != CleanupFileState::Unknown)
+            .or_else(|| self.after_delete.get(index).copied())
+            .unwrap_or(CleanupFileState::Unknown)
+    }
+    fn error(&mut self, step: &str, error: &str) {
+        self.transport_lost |= cleanup_transport_lost(error);
+        eprintln!("[storage] {} cleanup {step}: {error}", worker_context());
+    }
+}
+
+#[derive(Clone, Copy)]
+enum CleanupMode {
+    Batch,
+    Point { delete_backing: bool },
+}
+fn execute_cleanup_group(
+    adb: &Path,
+    group: CleanupGroup,
+    entries: &mut [BatchDeletion],
+    timing: &mut BatchedCleanupTiming,
+    mode: CleanupMode,
+) -> BatchCleanupEvidence {
+    let mut evidence = BatchCleanupEvidence::default();
+    let refs: Vec<_> = entries.iter().collect();
+    let inventory = match timing
+        .ownership
+        .measure(|| query_cleanup_batch(adb, group, &refs))
+    {
+        Ok(inventory) => inventory,
+        Err(error) => {
+            evidence.error("ownership inventory", &error);
+            return evidence;
+        }
+    };
+    for entry in &mut *entries {
+        entry.media_row =
+            storage_hygiene::extract_media_id_for_path(&inventory, &entry.canonical_path);
+    }
+    let refs: Vec<_> = entries.iter().collect();
+    let delete_backing = !matches!(
+        mode,
+        CleanupMode::Point {
+            delete_backing: false
+        }
+    );
+    match timing
+        .files
+        .measure(|| cleanup_batch_files(adb, group, &refs, delete_backing))
+    {
+        Ok(files_absent) => {
+            evidence.after_delete = files_absent;
+            let removed: Vec<_> = refs
+                .iter()
+                .copied()
+                .zip(&evidence.after_delete)
+                .filter_map(|(entry, state)| (*state == CleanupFileState::Absent).then_some(entry))
+                .collect();
+            // MediaProvider itself can delete a backing file. Delete rows only
+            // for files already proven absent by the scoped filesystem check.
+            if let Err(error) = timing.media_rows.measure(|| {
+                if matches!(mode, CleanupMode::Point { .. }) {
+                    match removed.as_slice() {
+                        [] => Ok(()),
+                        [entry] => delete_one_cleanup_row(adb, group, entry),
+                        _ => Err("invalid point cleanup scope".into()),
+                    }
+                } else {
+                    delete_cleanup_batch_rows(adb, group, &removed)
+                }
+            }) {
+                evidence.error("MediaStore batch delete", &error);
+            }
+        }
+        Err(error) => evidence.error("file batch delete", &error),
+    }
+    if evidence.transport_lost {
+        return evidence;
+    }
+    let check = timing
+        .verify
+        .measure(|| query_cleanup_batch(adb, group, &refs));
+    match check {
+        Ok(inventory) => evidence.inventory = Some(inventory),
+        Err(error) => evidence.error("MediaStore batch verification", &error),
+    }
+    if !evidence.transport_lost {
+        match timing
+            .verify
+            .measure(|| cleanup_batch_files(adb, group, &refs, false))
+        {
+            Ok(files_absent) => evidence.final_files = files_absent,
+            Err(error) => evidence.error("file batch verification", &error),
+        }
+    }
+    evidence
+}
+
+/// The same exact filesystem/MediaStore operations, never a broader fallback.
+/// Run for one unresolved path only, with a new ownership query and verification.
+fn cleanup_one_unconfirmed(
+    adb: &Path,
+    group: CleanupGroup,
+    entry: &BatchDeletion,
+    timing: &mut BatchedCleanupTiming,
+    delete_backing: bool,
+) -> BatchCleanupEvidence {
+    execute_cleanup_group(
+        adb,
+        group,
+        &mut [entry.clone()],
+        timing,
+        CleanupMode::Point { delete_backing },
+    )
+}
+
+/// Batch teardown is serialized by the caller's existing profile and system
+/// operation guards. Only verified absences retire tracking or export journals.
 fn run_batch_storage_cleanup(adb: &Path) -> Result<DeferredCleanupReport, String> {
+    use std::collections::HashSet;
+    if keep_meitu_open() || hierarchy_target().is_some() {
+        eprintln!(
+            "[cleanup.batch] {} skipped=editor-may-be-active",
+            worker_context()
+        );
+        return Ok(DeferredCleanupReport::default());
+    }
     let started = Instant::now();
     let user = worker::user();
+    let root = crate::commands::projects::root()?;
+    let mut timing = BatchedCleanupTiming::default();
+    let ownership_started = Instant::now();
     let (tracked, deferred_exports, mut journal_retire) = {
         let batch = project_batch().lock().map_err(|error| error.to_string())?;
         let mut tracked = batch.inputs.clone();
         tracked.extend(batch.deferred_inputs.iter().cloned());
-        // An unknown output might have overwritten a previously verified
-        // path. Keep those journal entries until the ambiguity is resolved.
         let unknown_output = batch.export_pending && batch.export.is_none();
-        let root = crate::commands::projects::root()?;
         let (exports, retire, failures) = storage_hygiene::ExportJournalRetireIndex::load(
             &root,
             worker::index(),
             user,
             unknown_output,
         )?;
+        let current_export = batch
+            .export
+            .as_deref()
+            .and_then(|path| storage_hygiene::canonical_media_path(user, path));
+        let exports: Vec<_> = exports
+            .into_iter()
+            .filter(|path| {
+                storage_hygiene::canonical_media_path(user, path)
+                    .is_some_and(|path| Some(&path) != current_export.as_ref())
+            })
+            .collect();
         for (path, error) in failures {
             eprintln!(
                 "[storage] export journal entry unreadable, preserved: {}: {error}",
@@ -463,122 +690,155 @@ fn run_batch_storage_cleanup(adb: &Path) -> Result<DeferredCleanupReport, String
         }
         (tracked, exports, retire)
     };
-    // ONE MediaStore inventory query per profile, reused for every deletion.
-    let mut inventory_timing = CleanupStageTiming::default();
-    let mut filesystem_timing = CleanupStageTiming::default();
-    let mut row_timing = CleanupStageTiming::default();
-    let mut retry_timing = CleanupStageTiming::default();
-    let mut journal_timing = CleanupStageTiming::default();
-    let query_result = inventory_timing.measure(|| query_cleanup_media(adb, user));
-    if let Err(error) = &query_result {
-        eprintln!(
-            "[storage] {} MediaStore inventory failed: {error}",
-            worker_context()
-        );
-    }
-    let query_output = query_result.ok();
-    let plan = storage_hygiene::plan_batch_cleanup(
-        user,
-        &tracked,
-        &deferred_exports,
-        query_output.as_deref(),
-    );
+    let plan = storage_hygiene::plan_batch_cleanup(user, &tracked, &deferred_exports, None);
+    let groups = storage_hygiene::group_batch_cleanup(plan.into_iter().map(|entry| (user, entry)));
+    timing.ownership.record(ownership_started);
+    let scheduled = groups.values().map(Vec::len).sum();
+    // Staged inputs do not have an export journal. Durably remember their
+    // media duty before any deletion; recovery verifies absence before use.
+    let staged_media = groups
+        .values()
+        .flatten()
+        .filter_map(|entry| {
+            storage_hygiene::canonical_apricot_input_path(user, &entry.canonical_path)
+        })
+        .collect();
+    timing.journal.measure(|| {
+        storage_hygiene::reconcile_batch_pending_media(&root, user, &HashSet::new(), &staged_media)
+    })?;
     let mut report = DeferredCleanupReport {
-        scheduled: plan.len(),
+        scheduled,
         ..Default::default()
     };
-    let mut deleted_paths: Vec<String> = Vec::new();
-    for deletion in plan {
-        match filesystem_timing.measure(|| remove_android_file(adb, &deletion.remote_path)) {
-            Ok(()) => {
-                let mut journal_started = None;
-                let reconcile_media = || -> Result<(), String> {
-                    let outcome = match deletion.media_row.as_deref() {
-                        Some(id) => {
-                            let delete_result =
-                                row_timing.measure(|| request_cleanup_media_delete(adb, user, id));
-                            if let Err(error) = delete_result {
-                                eprintln!(
-                                    "[storage] {} MediaStore delete failed for {}: {error}",
-                                    worker_context(),
-                                    deletion.canonical_path
-                                );
-                                CleanupMediaOutcome::RowDeleteFailed
-                            } else {
-                                CleanupMediaOutcome::RowDeleteCommandAccepted
-                            }
-                        }
-                        // A failed inventory cannot establish that the row is absent.
-                        None if query_output.is_none() => CleanupMediaOutcome::InventoryUnavailable,
-                        None => CleanupMediaOutcome::RowAbsent,
-                    };
-                    account_cleanup_media(outcome, &mut report, || {
-                        retry_timing.measure(|| {
-                            record_pending_media_cleanup(&deletion.canonical_path, user)
-                        })
-                    })?;
-                    journal_started = Some(Instant::now());
-                    Ok(())
-                };
-                let retire_error =
-                    journal_retire.retire_after_media(&deletion.remote_path, reconcile_media)?;
-                if let Some(started) = journal_started {
-                    journal_timing.record(started);
-                }
-                if let Some(error) = retire_error {
-                    eprintln!(
-                        "[storage] {} export journal retire failed for {}: {error}",
-                        worker_context(),
-                        deletion.remote_path
+    let mut confirmed_paths = HashSet::new();
+    let mut confirmed_media = HashSet::new();
+    let mut unresolved_media = HashSet::new();
+    let mut fallback_entries = 0;
+    let mut transport_lost = false;
+    eprintln!(
+        "[cleanup.batch] {} entries={scheduled} groups={}",
+        worker_context(),
+        groups.len()
+    );
+    for (group, mut entries) in groups {
+        // Bound each operation. Forty normal staged inputs/exports fit one chunk.
+        for chunk in entries.chunks_mut(64) {
+            if transport_lost {
+                break;
+            }
+            let evidence =
+                execute_cleanup_group(adb, group, chunk, &mut timing, CleanupMode::Batch);
+            transport_lost |= evidence.transport_lost;
+            for (index, entry) in chunk.iter().enumerate() {
+                let mut file_state = evidence.last_known_file(index);
+                let mut complete = storage_hygiene::batch_entry_verified(
+                    evidence.final_absence(index),
+                    evidence.inventory.as_deref(),
+                    entry,
+                );
+                if !complete && !transport_lost {
+                    fallback_entries += 1;
+                    // Never delete a replacement that appeared at a previously absent path.
+                    let fallback = cleanup_one_unconfirmed(
+                        adb,
+                        group,
+                        entry,
+                        &mut timing,
+                        !evidence.saw_absence(index),
+                    );
+                    transport_lost |= fallback.transport_lost;
+                    let newer = fallback.last_known_file(0);
+                    if newer != CleanupFileState::Unknown {
+                        file_state = newer;
+                    }
+                    complete = storage_hygiene::batch_entry_verified(
+                        fallback.final_absence(0),
+                        fallback.inventory.as_deref(),
+                        entry,
                     );
                 }
-                deleted_paths.push(deletion.remote_path);
-                report.deleted += 1;
+                if complete {
+                    confirmed_media.insert(entry.canonical_path.clone());
+                    confirmed_paths.insert(entry.remote_path.clone());
+                } else if file_state == CleanupFileState::Absent {
+                    // The existing durable retry ledger covers only proven absent files.
+                    unresolved_media.insert(entry.canonical_path.clone());
+                }
             }
-            Err(error) => {
-                report.failed += 1;
+        }
+    }
+    timing.journal.measure(|| {
+        storage_hygiene::reconcile_batch_pending_media(
+            &root,
+            user,
+            &confirmed_media,
+            &unresolved_media,
+        )
+    })?;
+    unresolved_media.retain(|path| !confirmed_media.contains(path));
+    report.media_pending = unresolved_media
+        .union(&staged_media)
+        .filter(|path| !confirmed_media.contains(*path))
+        .count();
+    timing.journal.measure(|| -> Result<(), String> {
+        for path in &confirmed_paths {
+            if let Some(error) = journal_retire.retire_after_media(path, || Ok(()))? {
                 eprintln!(
-                    "[storage] {} deferred cleanup failed for {}: {error}",
-                    worker_context(),
-                    deletion.remote_path
+                    "[storage] {} export journal retire failed for {path}: {error}",
+                    worker_context()
                 );
             }
         }
-    }
-    if !deleted_paths.is_empty() {
-        let mut batch = project_batch().lock().map_err(|error| error.to_string())?;
-        batch.inputs.retain(|path| !deleted_paths.contains(path));
-        if let Some((user, before)) = &mut batch.save_attempt
-            && *user == worker::user()
-        {
-            before.retain(|row| {
-                !deleted_paths
-                    .iter()
-                    .any(|path| row.splitn(3, '|').nth(2) == Some(path.as_str()))
-            });
+        if !confirmed_paths.is_empty() {
+            let mut batch = project_batch().lock().map_err(|error| error.to_string())?;
+            batch.inputs.retain(|path| !confirmed_paths.contains(path));
+            batch
+                .deferred_inputs
+                .retain(|path| !confirmed_paths.contains(path));
+            if let Some((user, before)) = &mut batch.save_attempt
+                && *user == worker::user()
+            {
+                before.retain(|row| {
+                    row.splitn(3, '|')
+                        .nth(2)
+                        .is_none_or(|path| !confirmed_paths.contains(path))
+                });
+            }
         }
-        batch
-            .deferred_inputs
-            .retain(|path| !deleted_paths.contains(path));
-    }
+        Ok(())
+    })?;
+    report.deleted = confirmed_paths.len();
+    report.failed = report.scheduled.saturating_sub(report.deleted);
     report.elapsed_ms = started.elapsed().as_millis();
     eprintln!(
+        "[cleanup.batch] {} ownership_ms={} files_ms={} media_rows_ms={} verify_ms={} journal_ms={} fallback_entries={fallback_entries} confirmed={} pending={} total_ms={}",
+        worker_context(),
+        timing.ownership.sum_us / 1_000,
+        timing.files.sum_us / 1_000,
+        timing.media_rows.sum_us / 1_000,
+        timing.verify.sum_us / 1_000,
+        timing.journal.sum_us / 1_000,
+        report.deleted,
+        report.failed,
+        report.elapsed_ms,
+    );
+    eprintln!(
         "[audit] batch.deferred_cleanup_ms={} scheduled={} deleted={} failed={} media_pending={}",
-        report.elapsed_ms, report.scheduled, report.deleted, report.failed, report.media_pending
+        report.elapsed_ms, report.scheduled, report.deleted, report.failed, report.media_pending,
     );
     for (stage, timing) in [
-        ("inventory", inventory_timing),
-        ("filesystem", filesystem_timing),
-        ("media_row", row_timing),
-        ("retry_ledger", retry_timing),
-        ("journal", journal_timing),
+        ("inventory", timing.ownership),
+        ("filesystem", timing.files),
+        ("media_row", timing.media_rows),
+        ("verify", timing.verify),
+        ("journal", timing.journal),
     ] {
         eprintln!(
             "[cleanup.split] {} stage={stage} count={} sum_us={} max_us={}",
             worker_context(),
             timing.count,
             timing.sum_us,
-            timing.max_us
+            timing.max_us,
         );
     }
     eprintln!(
@@ -586,7 +846,7 @@ fn run_batch_storage_cleanup(adb: &Path) -> Result<DeferredCleanupReport, String
         worker_context(),
         journal_retire.rereads,
         journal_retire.retired,
-        journal_retire.preserved
+        journal_retire.preserved,
     );
     Ok(report)
 }
@@ -637,40 +897,81 @@ fn record_pending_media_cleanup(canonical: &str, user: u32) -> Result<(), String
         .map_err(|error| format!("pending MediaStore cleanup journal write failed: {error}"))
 }
 
-/// Retries pending MediaStore row deletions for this worker's profile. A
-/// failed query is never treated as a missing row: only a successful query
-/// without a match retires the pending entry.
+/// Recovery of existing media-only duties must never delete a reappearing file.
+/// Keep the ledger entry unless scoped filesystem and MediaStore verification agree.
 fn retry_pending_media_cleanups(adb: &Path) -> Result<(), String> {
-    let root = crate::commands::projects::root().map_err(|error| error.to_string())?;
+    use std::collections::HashSet;
+    if keep_meitu_open() || hierarchy_target().is_some() {
+        eprintln!(
+            "[cleanup.batch] {} skipped=pending-media-editor-may-be-active",
+            worker_context()
+        );
+        return Ok(());
+    }
+    let root = crate::commands::projects::root()?;
     let user = worker::user();
     let pending = storage_hygiene::load_pending_media_cleanup(&root)
         .map_err(|error| format!("pending MediaStore cleanup journal unreadable: {error}"))?;
-    for entry in pending {
-        if entry.android_user != user {
-            continue;
-        }
-        let query_result = query_cleanup_media(adb, user);
-        match retry_media_accepted(query_result.as_deref().ok(), &entry.canonical_path, |id| {
-            request_cleanup_media_delete(adb, user, id)
-        }) {
-            Ok(true) => {
-                storage_hygiene::remove_pending_media_cleanup(&root, user, &entry.canonical_path)?
+    let paths = storage_hygiene::plan_pending_media_retry(user, &pending);
+    let group = CleanupGroup::primary_images(user);
+    let mut confirmed = HashSet::new();
+    for chunk in paths.chunks(64) {
+        let verify = (|| -> Result<Vec<String>, String> {
+            let refs: Vec<_> = chunk.iter().collect();
+            let files_absent = cleanup_batch_files(adb, group, &refs, false)?;
+            let mut candidates: Vec<_> = chunk
+                .iter()
+                .zip(files_absent)
+                .filter_map(|(entry, state)| {
+                    (state == CleanupFileState::Absent).then_some(entry.clone())
+                })
+                .collect();
+            if candidates.is_empty() {
+                return Ok(Vec::new());
             }
-            Ok(false) => {
+            let refs: Vec<_> = candidates.iter().collect();
+            let before = query_cleanup_batch(adb, group, &refs)?;
+            for entry in &mut candidates {
+                entry.media_row =
+                    storage_hygiene::extract_media_id_for_path(&before, &entry.canonical_path);
+            }
+            let refs: Vec<_> = candidates.iter().collect();
+            let delete = delete_cleanup_batch_rows(adb, group, &refs);
+            if let Err(error) = delete
+                && cleanup_transport_lost(&error)
+            {
+                return Err(error);
+            }
+            // Even a reported delete failure may have removed some rows.
+            let after = query_cleanup_batch(adb, group, &refs)?;
+            let absent = cleanup_batch_files(adb, group, &refs, false)?;
+            Ok(candidates
+                .into_iter()
+                .zip(absent)
+                .filter_map(|(entry, absent)| {
+                    storage_hygiene::batch_entry_verified(
+                        absent == CleanupFileState::Absent,
+                        Some(&after),
+                        &entry,
+                    )
+                    .then_some(entry.canonical_path)
+                })
+                .collect())
+        })();
+        match verify {
+            Ok(paths) => confirmed.extend(paths),
+            Err(error) => {
                 eprintln!(
-                    "[storage] {} MediaStore retry query failed for {}",
-                    worker_context(),
-                    entry.canonical_path,
+                    "[storage] {} pending MediaStore cleanup preserved: {error}",
+                    worker_context()
                 );
+                if cleanup_transport_lost(&error) {
+                    break;
+                }
             }
-            Err(error) => eprintln!(
-                "[storage] {} MediaStore retry delete failed for {}: {error}",
-                worker_context(),
-                entry.canonical_path,
-            ),
         }
     }
-    Ok(())
+    storage_hygiene::reconcile_batch_pending_media(&root, user, &confirmed, &HashSet::new())
 }
 
 /// Removes orphaned Apricot input files (current and legacy names) that a
@@ -1584,7 +1885,7 @@ pub async fn finish_meitu_project_batch(project_worker: Option<usize>) -> Result
 /// Coordinated Android storage teardown at the GLOBAL processing-run boundary:
 /// called once after every worker promise has settled, on success,
 /// cancellation and partial failure alike. Cleans each participating profile
-/// sequentially (one MediaStore inventory query per profile), deletes only
+/// sequentially (scoped MediaStore batches for each profile), deletes only
 /// tracked inputs and journal-verified exports, preserves unconfirmed exports
 /// and unresolved journal entries, and reports scheduled/deleted/failed per
 /// worker so benchmark reports can separate scheduled from failed cleanup.
@@ -7023,14 +7324,6 @@ mod meitu_window_tests {
             .is_err(),
             "pending duty is not retired on a provider failure"
         );
-        let mut report = DeferredCleanupReport::default();
-        assert!(
-            account_cleanup_media(CleanupMediaOutcome::RowDeleteFailed, &mut report, || Err(
-                "ledger unavailable".into()
-            ))
-            .is_err()
-        );
-        assert_eq!(report.media_pending, 0, "could not claim durable pending");
         let empty = response("No result found.\n", "", Some(0), false);
         assert!(
             retry_media_accepted(cleanup_media_inventory(&empty).ok(), canonical, |_| panic!(
@@ -7049,46 +7342,6 @@ mod meitu_window_tests {
                 .is_err()
         );
         assert!(cleanup_media_delete_result(&response("", "", Some(0), false)).is_ok());
-    }
-
-    #[test]
-    fn batch_cleanup_media_reporting_requires_durable_retry() {
-        let mut report = DeferredCleanupReport::default();
-        for outcome in [
-            CleanupMediaOutcome::RowDeleteCommandAccepted,
-            CleanupMediaOutcome::RowAbsent,
-        ] {
-            account_cleanup_media(outcome, &mut report, || {
-                panic!("resolved item must not write a retry")
-            })
-            .unwrap();
-        }
-        assert_eq!(report.media_pending, 0);
-        let attempts = std::cell::Cell::new(0);
-        let unavailable =
-            account_cleanup_media(CleanupMediaOutcome::RowDeleteFailed, &mut report, || {
-                attempts.set(attempts.get() + 1);
-                Err("retry ledger write failed".into())
-            });
-        assert_eq!(unavailable.unwrap_err(), "retry ledger write failed");
-        assert_eq!(attempts.get(), 1);
-        assert_eq!(report.media_pending, 0);
-
-        for (index, outcome) in [
-            CleanupMediaOutcome::RowDeleteFailed,
-            CleanupMediaOutcome::InventoryUnavailable,
-        ]
-        .into_iter()
-        .enumerate()
-        {
-            account_cleanup_media(outcome, &mut report, || {
-                attempts.set(attempts.get() + 1);
-                Ok(())
-            })
-            .unwrap();
-            assert_eq!(report.media_pending, index + 1);
-            assert_eq!(attempts.get(), index + 2);
-        }
     }
 
     #[test]
@@ -7614,10 +7867,10 @@ mod meitu_window_tests {
         // Simulated finished batch: nothing is mutated after construction, so
         // finish (release profile only) provably preserves every tracked path.
         let batch = ProjectBatch {
-            inputs: vec!["/data/media/10/Pictures/Apricot/current.jpg".into()],
+            inputs: vec!["/data/media/10/Pictures/Apricot/apricot_1_100.jpg".into()],
             deferred_inputs: vec![
-                "/data/media/10/Pictures/Apricot/photo1.jpg".into(),
-                "/data/media/10/Pictures/Apricot/photo2.jpg".into(),
+                "/data/media/10/Pictures/Apricot/apricot_1_101.jpg".into(),
+                "/data/media/10/Pictures/Apricot/apricot_1_102.jpg".into(),
             ],
             export: Some("/data/media/10/DCIM/Camera/MEITU_4.jpg".into()),
             export_pending: false,

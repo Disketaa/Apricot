@@ -7,7 +7,7 @@
 //! that this module classifies as Apricot-owned.
 
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
@@ -469,11 +469,18 @@ impl ExportJournalRetireIndex {
         let (entries, failures) = load_export_journal_with_bytes(project_root);
         let mut index = Self::default();
         let mut exports = Vec::new();
+        let unverified: HashSet<_> = entries
+            .iter()
+            .filter(|(_, entry, _)| entry.android_user == android_user && !entry.host_verified)
+            .filter_map(|(_, entry, _)| canonical_media_path(android_user, &entry.remote_path))
+            .collect();
         for (file, entry, bytes) in entries {
             if unknown_output
                 || entry.worker != worker
                 || entry.android_user != android_user
                 || !entry.host_verified
+                || canonical_media_path(android_user, &entry.remote_path)
+                    .is_none_or(|path| unverified.contains(&path))
             {
                 continue;
             }
@@ -537,10 +544,9 @@ impl ExportJournalRetireIndex {
     }
 }
 
-/// One MediaStore row whose backing file was already deleted but whose row
-/// could not be removed (failed query or failed delete). Persisted on the
-/// host so the cleanup is retried at the next session preparation instead of
-/// being silently lost.
+/// One unresolved MediaStore cleanup duty, persisted on the host. A batch
+/// can record an owned staged path before deleting it. A retry must always
+/// independently prove filesystem absence before touching its media row.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct PendingMediaCleanup {
@@ -608,18 +614,12 @@ pub fn record_pending_media_cleanup(
     android_user: u32,
     canonical_path: &str,
 ) -> Result<(), String> {
-    let mut pending = load_pending_media_cleanup(project_root)?;
-    let entry = PendingMediaCleanup {
+    reconcile_batch_pending_media(
+        project_root,
         android_user,
-        canonical_path: canonical_path.to_owned(),
-    };
-    if pending.contains(&entry) {
-        return Ok(());
-    }
-    pending.push(entry);
-    write_pending_media_cleanup(&pending_media_path(project_root), &pending, |from, to| {
-        std::fs::rename(from, to)
-    })
+        &HashSet::new(),
+        &HashSet::from([canonical_path.to_owned()]),
+    )
 }
 
 /// Load pending MediaStore cleanups. Read/parse failures are reported as
@@ -633,23 +633,18 @@ pub fn load_pending_media_cleanup(project_root: &Path) -> Result<Vec<PendingMedi
     }
 }
 
-/// Drop one pending entry after its row was deleted or confirmed absent.
-pub fn remove_pending_media_cleanup(
+#[cfg(test)]
+fn remove_pending_media_cleanup(
     project_root: &Path,
     android_user: u32,
     canonical_path: &str,
 ) -> Result<(), String> {
-    let mut pending = load_pending_media_cleanup(project_root)?;
-    let previous_count = pending.len();
-    pending.retain(|entry| {
-        entry.android_user != android_user || entry.canonical_path != canonical_path
-    });
-    if pending.len() == previous_count {
-        return Ok(());
-    }
-    write_pending_media_cleanup(&pending_media_path(project_root), &pending, |from, to| {
-        std::fs::rename(from, to)
-    })
+    reconcile_batch_pending_media(
+        project_root,
+        android_user,
+        &HashSet::from([canonical_path.to_owned()]),
+        &HashSet::new(),
+    )
 }
 
 /// Outcome of one MediaStore retry attempt against a fresh query result.
@@ -677,58 +672,342 @@ pub fn classify_media_retry(query_output: Option<&str>, canonical_path: &str) ->
     }
 }
 
-/// One planned deletion at the batch teardown: an exact Android path plus,
-/// when the MediaStore inventory resolved it, the row id to delete.
+/// Existing pending MediaStore ledger, reconciled atomically for one profile.
+pub(super) fn reconcile_batch_pending_media(
+    project_root: &Path,
+    android_user: u32,
+    confirmed: &HashSet<String>,
+    unresolved: &HashSet<String>,
+) -> Result<(), String> {
+    if confirmed.is_empty() && unresolved.is_empty() {
+        return Ok(());
+    }
+    let _guard = JOURNAL_IO_LOCK.lock().map_err(|_| "journal lock poisoned")?;
+    let mut pending = load_pending_media_cleanup(project_root)?;
+    let previous = pending.clone();
+    pending.retain(|entry| {
+        entry.android_user != android_user || !confirmed.contains(&entry.canonical_path)
+    });
+    let mut unresolved: Vec<_> = unresolved.difference(confirmed).collect();
+    unresolved.sort_unstable();
+    for canonical_path in unresolved {
+        let entry = PendingMediaCleanup {
+            android_user,
+            canonical_path: canonical_path.clone(),
+        };
+        if !pending.contains(&entry) {
+            pending.push(entry);
+        }
+    }
+    if pending == previous {
+        return Ok(());
+    }
+    write_pending_media_cleanup(&pending_media_path(project_root), &pending, |from, to| {
+        std::fs::rename(from, to)
+    })
+}
+
+/// One exact Android path, plus an optional row from a validated scoped inventory.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct BatchDeletion {
+pub(super) struct BatchDeletion {
     pub remote_path: String,
     pub canonical_path: String,
     pub media_row: Option<String>,
 }
 
-/// Pure plan for the coordinated batch teardown of one Android profile.
-///
-/// `tracked_inputs` are the profile's own staged input paths (still-tracked
-/// plus deferred-previous), `verified_exports` are journal remote paths whose
-/// host persistence was verified (cleanup already deferred to this teardown).
-/// Everything else — unconfirmed exports, other profiles' paths — is never
-/// planned here. `query_output` is the single per-profile
-/// `content query --projection _id:_data` result; `None` means the inventory
-/// query failed, in which case rows stay unresolved and the caller must
-/// record them for retry instead of assuming absence.
-pub fn plan_batch_cleanup(
+// Only the primary emulated image collection is used by the existing Apricot
+// staging and export flow. Never treat the synthetic external volume as mutable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub(super) struct CleanupGroup {
+    pub user: u32,
+    volume: &'static str,
+    collection: &'static str,
+}
+
+impl CleanupGroup {
+    pub(super) fn primary_images(user: u32) -> Self {
+        Self {
+            user,
+            volume: "external_primary",
+            collection: "images/media",
+        }
+    }
+
+    pub(super) fn uri(self) -> String {
+        format!("content://media/{}/{}", self.volume, self.collection)
+    }
+
+    pub(super) fn root(self) -> String {
+        if self.user == 0 {
+            "/sdcard".into()
+        } else {
+            format!("/data/media/{}", self.user)
+        }
+    }
+
+    fn relative_path(self, entry: &BatchDeletion) -> Option<&str> {
+        let relative = entry
+            .canonical_path
+            .strip_prefix(&format!("/storage/emulated/{}/", self.user))?;
+        valid_cleanup_path(&entry.canonical_path).then_some(relative)
+    }
+}
+
+fn valid_cleanup_path(path: &str) -> bool {
+    path.starts_with('/')
+        && !path.chars().any(|c| c.is_control() || c == '\u{fffd}')
+        && path[1..]
+            .split('/')
+            .all(|segment| !matches!(segment, "" | "." | ".."))
+}
+
+fn owned_export_path(canonical: &str, user: u32) -> bool {
+    let root = format!("/storage/emulated/{user}/");
+    let Some(relative) = canonical.strip_prefix(&root) else {
+        return false;
+    };
+    let Some((parent, name)) = relative.rsplit_once('/') else {
+        return false;
+    };
+    let directory = parent.split('/').next().unwrap_or_default();
+    let extension = name
+        .rsplit_once('.')
+        .map(|(_, ext)| ext.to_ascii_lowercase());
+    matches!(directory, "DCIM" | "Pictures" | "MTXX")
+        && !name.starts_with('.')
+        && !path_is_in_apricot_dir(user, canonical)
+        && extension.is_some_and(|ext| matches!(ext.as_str(), "jpg" | "jpeg" | "png" | "webp"))
+}
+
+/// Reuse tracked Apricot input paths and verified export journal paths. Invalid
+/// or foreign paths are preserved, never passed through to filesystem fallback.
+pub(super) fn plan_batch_cleanup(
     android_user: u32,
     tracked_inputs: &[String],
     verified_exports: &[String],
     query_output: Option<&str>,
 ) -> Vec<BatchDeletion> {
+    let mut seen = HashSet::new();
     let mut plan = Vec::new();
-    for path in tracked_inputs
+    for (path, input) in tracked_inputs
         .iter()
-        .map(String::as_str)
-        .chain(verified_exports.iter().map(String::as_str))
+        .map(|path| (path, true))
+        .chain(verified_exports.iter().map(|path| (path, false)))
     {
-        let Some(canonical) = canonical_media_path(android_user, path) else {
-            // Not MediaStore-deletable: filesystem removal only. Profile
-            // isolation is preserved because canonicalization rejects
-            // foreign profiles.
-            eprintln!("[storage] {path} not MediaStore-deletable, filesystem removal only");
-            plan.push(BatchDeletion {
-                remote_path: path.to_owned(),
-                canonical_path: path.to_owned(),
-                media_row: None,
-            });
+        let canonical = if input {
+            canonical_apricot_input_path(android_user, path)
+        } else {
+            canonical_media_path(android_user, path)
+                .filter(|path| owned_export_path(path, android_user))
+        };
+        let Some(canonical) =
+            canonical.filter(|canonical| valid_cleanup_path(path) && valid_cleanup_path(canonical))
+        else {
+            eprintln!("[storage] unowned deferred cleanup path preserved: {path:?}");
             continue;
         };
-        let media_row =
-            query_output.and_then(|output| extract_media_id_for_path(output, &canonical));
+        if !seen.insert(path.as_str()) {
+            continue;
+        }
         plan.push(BatchDeletion {
-            remote_path: path.to_owned(),
+            remote_path: path.clone(),
+            media_row: query_output.and_then(|rows| extract_media_id_for_path(rows, &canonical)),
             canonical_path: canonical,
-            media_row,
         });
     }
     plan
+}
+
+/// The trusted retry ledger proves only MediaStore ownership, not that any
+/// file now occupying that path belongs to Apricot.
+pub(super) fn plan_pending_media_retry(
+    user: u32,
+    pending: &[PendingMediaCleanup],
+) -> Vec<BatchDeletion> {
+    let mut seen = HashSet::new();
+    pending
+        .iter()
+        .filter(|entry| entry.android_user == user)
+        .filter_map(|entry| {
+            let path = &entry.canonical_path;
+            let owned_path = (canonical_apricot_input_path(user, path).is_some()
+                || owned_export_path(path, user))
+                && valid_cleanup_path(path)
+                && canonical_media_path(user, path).as_ref() == Some(path);
+            (owned_path && seen.insert(path)).then(|| BatchDeletion {
+                remote_path: path.clone(),
+                canonical_path: path.clone(),
+                media_row: None,
+            })
+        })
+        .collect()
+}
+
+pub(super) fn group_batch_cleanup(
+    plans: impl IntoIterator<Item = (u32, BatchDeletion)>,
+) -> BTreeMap<CleanupGroup, Vec<BatchDeletion>> {
+    let mut groups = BTreeMap::<_, Vec<_>>::new();
+    for (user, entry) in plans {
+        let group = CleanupGroup::primary_images(user);
+        if group.relative_path(&entry).is_some() {
+            groups.entry(group).or_default().push(entry);
+        }
+    }
+    groups
+}
+
+fn sql_literal(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+pub(super) fn cleanup_query_selection(
+    group: CleanupGroup,
+    entries: &[&BatchDeletion],
+) -> Result<String, String> {
+    if entries.is_empty() {
+        return Err("empty MediaStore cleanup lookup".into());
+    }
+    let mut values = Vec::new();
+    for entry in entries {
+        group
+            .relative_path(entry)
+            .ok_or("invalid MediaStore cleanup scope")?;
+        values.push(sql_literal(&entry.canonical_path));
+    }
+    if let [value] = values.as_slice() {
+        Ok(format!("_data={value}"))
+    } else {
+        Ok(format!("_data IN ({})", values.join(",")))
+    }
+}
+
+pub(super) fn cleanup_delete_selection(
+    group: CleanupGroup,
+    entries: &[&BatchDeletion],
+) -> Result<Option<String>, String> {
+    let mut clauses = Vec::new();
+    for entry in entries {
+        group
+            .relative_path(entry)
+            .ok_or("invalid MediaStore cleanup scope")?;
+        if let Some(id) = &entry.media_row {
+            if !valid_media_row_id(id) {
+                return Err("invalid MediaStore cleanup row ID".into());
+            }
+            clauses.push(format!(
+                "(_id={id} AND _data={})",
+                sql_literal(&entry.canonical_path)
+            ));
+        }
+    }
+    Ok((!clauses.is_empty()).then(|| clauses.join(" OR ")))
+}
+
+/// Verify the inventory contains only the requested paths. The caller has
+/// already checked exit code, stderr, row framing and uniqueness.
+pub(super) fn cleanup_inventory_scoped(output: &str, entries: &[&BatchDeletion]) -> bool {
+    output
+        .lines()
+        .filter_map(media_inventory_row)
+        .all(|(_, _, path)| entries.iter().any(|entry| entry.canonical_path == path))
+}
+
+pub(super) fn file_cleanup_script(
+    group: CleanupGroup,
+    entries: &[&BatchDeletion],
+    delete: bool,
+) -> Result<String, String> {
+    let root = group.root();
+    let mut paths = Vec::new();
+    for entry in entries {
+        let relative = group
+            .relative_path(entry)
+            .ok_or("invalid filesystem cleanup scope")?;
+        paths.push(super::meitu_worker::quote(&format!("{root}/{relative}")));
+    }
+    let setup = format!(
+        "root={}; set -- {};",
+        super::meitu_worker::quote(&root),
+        paths.join(" ")
+    );
+    // Status 1 means an absent leaf or absent ancestor under a readable,
+    // searchable directory. Symlink, directory or inaccessible means unknown.
+    let inspect = r#"
+        test -d "$root" && test -r "$root" && test -x "$root" || exit 1
+        probe_path() {
+            rest=${1#"$root"/}; base=$root
+            while [ "$rest" != "${rest#*/}" ]; do
+                base=$base/${rest%%/*}; rest=${rest#*/}
+                [ ! -L "$base" ] || return 2
+                [ -e "$base" ] || return 1
+                [ -d "$base" ] && [ -r "$base" ] && [ -x "$base" ] || return 2
+            done
+            [ ! -L "$1" ] || return 2
+            [ -e "$1" ] || return 1
+            [ -f "$1" ] || return 2
+        }
+    "#;
+    let remove = r#"
+        remove_owned() {
+            n=$#
+            for file do
+                if probe_path "$file"; then set -- "$@" "$file"; fi
+            done
+            while [ "$n" -gt 0 ]; do shift; n=$((n - 1)); done
+            if [ "$#" -gt 0 ]; then rm -f -- "$@" >/dev/null 2>&1 || :; fi
+        }
+        remove_owned "$@"
+    "#;
+    let verify = r#"
+        i=0
+        for file do
+            probe_path "$file"; status=$?
+            printf 'APRICOT_FILE %s %s\n' "$i" "$status"
+            i=$((i + 1))
+        done
+        printf 'APRICOT_FILES_COMPLETE\n'
+    "#;
+    Ok(format!(
+        "{setup}\n{inspect}\n{}\n{verify}",
+        if delete { remove } else { "" }
+    ))
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum CleanupFileState {
+    Present,
+    Absent,
+    Unknown,
+}
+
+pub(super) fn parse_file_cleanup_status(
+    output: &str,
+    count: usize,
+) -> Result<Vec<CleanupFileState>, String> {
+    let mut lines = output.lines();
+    let mut absent = Vec::with_capacity(count);
+    for i in 0..count {
+        let prefix = format!("APRICOT_FILE {i} ");
+        match lines.next().and_then(|line| line.strip_prefix(&prefix)) {
+            Some("0") => absent.push(CleanupFileState::Present),
+            Some("1") => absent.push(CleanupFileState::Absent),
+            Some("2") => absent.push(CleanupFileState::Unknown),
+            _ => return Err("unrecognized filesystem cleanup verification".into()),
+        }
+    }
+    if lines.next() != Some("APRICOT_FILES_COMPLETE") || lines.next().is_some() {
+        return Err("incomplete filesystem cleanup verification".into());
+    }
+    Ok(absent)
+}
+
+pub(super) fn batch_entry_verified(
+    file_absent: bool,
+    inventory: Option<&str>,
+    entry: &BatchDeletion,
+) -> bool {
+    file_absent
+        && classify_media_retry(inventory, &entry.canonical_path) == MediaRetryOutcome::RowAbsent
 }
 
 #[cfg(test)]
@@ -992,8 +1271,8 @@ Row: 1 _id=1000009000, _data=/storage/emulated/10/DCIM/Camera/dup.jpg
 
         let (exports, mut index, failures) =
             ExportJournalRetireIndex::load(&root, 0, 0, false).unwrap();
-        assert_eq!(exports.len(), 201); // Include the legacy name in the unchanged Android plan.
-        assert_eq!(index.by_remote.len(), 200);
+        assert_eq!(exports.len(), 199); // Both journal aliases of output 5 are blocked.
+        assert_eq!(index.by_remote.len(), 199);
         assert_eq!(failures.len(), 1);
         assert_eq!(failures[0].0, malformed);
         let (unknown, mut blocked, _) = ExportJournalRetireIndex::load(&root, 0, 0, true).unwrap();
@@ -1015,7 +1294,7 @@ Row: 1 _id=1000009000, _data=/storage/emulated/10/DCIM/Camera/dup.jpg
         )
         .unwrap();
         let mut preserved = vec![other_file, unverified_file, malformed, invalid_basename];
-        preserved.extend(output_files.iter().take(5).skip(1).cloned());
+        preserved.extend(output_files.iter().take(6).skip(1).cloned());
         let before = preserved
             .iter()
             .map(|f| std::fs::read(f).unwrap())
@@ -1053,14 +1332,14 @@ Row: 1 _id=1000009000, _data=/storage/emulated/10/DCIM/Camera/dup.jpg
                 None
             );
         }
-        assert_eq!(index.rereads, 198);
-        assert_eq!(index.retired, 196);
+        assert_eq!(index.rereads, 197);
+        assert_eq!(index.retired, 195);
         assert_eq!(index.preserved, 2);
         for (f, expected) in preserved.iter().zip(before) {
             assert_eq!(std::fs::read(f).unwrap(), expected);
         }
         assert!(!output_files[0].exists());
-        assert!(!output_files[5].exists());
+        assert!(output_files[5].exists());
         std::fs::remove_dir_all(&root).unwrap();
     }
 
@@ -1620,13 +1899,143 @@ Row: 2 _id=333, _data=/storage/emulated/10/DCIM/Camera/MEITU_2.jpg
             &["/storage/emulated/11/DCIM/Camera/MEITU_1.jpg".to_owned()],
             Some("Row: 0 _id=444, _data=/storage/emulated/11/DCIM/Camera/MEITU_1.jpg\n"),
         );
-        // All three are rejected for profile 10 (raw path kept, no row).
-        assert_eq!(plan.len(), 3);
-        assert!(plan.iter().all(|deletion| deletion.media_row.is_none()));
-        assert!(
-            plan.iter()
-                .all(|deletion| !deletion.canonical_path.starts_with("/storage/emulated/10"))
+        assert!(plan.is_empty());
+    }
+
+    #[test]
+    fn batch_cleanup_groups_and_request_fields_are_scoped() {
+        let first = plan_batch_cleanup(
+            0,
+            &[
+                "/sdcard/Pictures/Apricot/apricot_0_1.jpg".into(),
+                "/sdcard/Pictures/Apricot/personal.jpg".into(),
+            ],
+            &[],
+            None,
+        )
+        .pop()
+        .unwrap();
+        let second = plan_batch_cleanup(
+            10,
+            &[],
+            &[
+                "/data/media/10/DCIM/Camera/a'b.jpg".into(),
+                "/data/media/10/Android/data/notes.jpg".into(),
+            ],
+            None,
+        )
+        .pop()
+        .unwrap();
+        let groups = group_batch_cleanup([(0, first), (10, second.clone()), (0, second.clone())]);
+        assert_eq!(groups.len(), 2);
+        assert_eq!(groups[&CleanupGroup::primary_images(0)].len(), 1);
+        let group = CleanupGroup::primary_images(10);
+        assert_eq!(groups[&group].len(), 1);
+        assert_eq!(group.uri(), "content://media/external_primary/images/media");
+        assert_eq!(
+            cleanup_query_selection(group, &[&second]).unwrap(),
+            "_data='/storage/emulated/10/DCIM/Camera/a''b.jpg'"
         );
+        assert!(cleanup_query_selection(CleanupGroup::primary_images(11), &[&second]).is_err());
+        let other = BatchDeletion {
+            remote_path: "/data/media/10/DCIM/Camera/other.jpg".into(),
+            canonical_path: "/storage/emulated/10/DCIM/Camera/other.jpg".into(),
+            media_row: None,
+        };
+        assert_eq!(
+            cleanup_query_selection(group, &[&second, &other]).unwrap(),
+            "_data IN ('/storage/emulated/10/DCIM/Camera/a''b.jpg','/storage/emulated/10/DCIM/Camera/other.jpg')"
+        );
+        let row = BatchDeletion {
+            media_row: Some("42".into()),
+            ..second
+        };
+        assert_eq!(
+            cleanup_delete_selection(group, &[&row]).unwrap().as_deref(),
+            Some("(_id=42 AND _data='/storage/emulated/10/DCIM/Camera/a''b.jpg')")
+        );
+        let script = file_cleanup_script(group, &[&row], true).unwrap();
+        assert!(script.contains(r#"'/data/media/10/DCIM/Camera/a'\''b.jpg'"#));
+        assert!(script.contains(r#"rm -f -- "$@""#));
+        assert!(!script.contains("rm -rf"));
+        let unsafe_row = BatchDeletion {
+            media_row: Some("42 OR 1=1".into()),
+            ..row
+        };
+        assert!(cleanup_delete_selection(group, &[&unsafe_row]).is_err());
+    }
+
+    #[test]
+    fn batch_cleanup_partial_evidence_never_confirms_unknown_or_reindexed_rows() {
+        let plans = plan_batch_cleanup(
+            0,
+            &[
+                "/sdcard/Pictures/Apricot/apricot_0_1.jpg".into(),
+                "/sdcard/Pictures/Apricot/apricot_0_2.jpg".into(),
+                "/sdcard/Pictures/Apricot/apricot_0_3.jpg".into(),
+            ],
+            &[],
+            None,
+        );
+        let files = parse_file_cleanup_status("APRICOT_FILE 0 1\r\nAPRICOT_FILE 1 1\r\nAPRICOT_FILE 2 2\r\nAPRICOT_FILES_COMPLETE\r\n", 3).unwrap();
+        assert_eq!(
+            files,
+            vec![
+                CleanupFileState::Absent,
+                CleanupFileState::Absent,
+                CleanupFileState::Unknown
+            ]
+        );
+        let after = "Row: 0 _id=99, _data=/storage/emulated/0/Pictures/Apricot/apricot_0_2.jpg\n";
+        assert_eq!(
+            plans
+                .iter()
+                .zip(files)
+                .map(|(entry, absent)| batch_entry_verified(
+                    absent == CleanupFileState::Absent,
+                    Some(after),
+                    entry
+                ))
+                .collect::<Vec<_>>(),
+            vec![true, false, false]
+        );
+        assert!(!batch_entry_verified(true, None, &plans[0]));
+        assert!(!batch_entry_verified(
+            true,
+            Some("provider error\n"),
+            &plans[0]
+        ));
+        assert!(parse_file_cleanup_status("APRICOT_FILE 0 1\n", 1).is_err());
+    }
+
+    #[test]
+    fn batch_cleanup_ledger_retires_confirmed_only_for_the_exact_user() {
+        let root = std::env::temp_dir().join(pending_media_temp_name());
+        let cleaned = "/storage/emulated/0/DCIM/Camera/cleaned.jpg";
+        let failed = "/storage/emulated/0/DCIM/Camera/failed.jpg";
+        let unresolved = "/storage/emulated/0/DCIM/Camera/unresolved.jpg";
+        record_pending_media_cleanup(&root, 0, cleaned).unwrap();
+        record_pending_media_cleanup(&root, 0, failed).unwrap();
+        let foreign = "/storage/emulated/10/DCIM/Camera/foreign.jpg";
+        record_pending_media_cleanup(&root, 10, foreign).unwrap();
+        reconcile_batch_pending_media(
+            &root,
+            0,
+            &HashSet::from([cleaned.into()]),
+            &HashSet::from([unresolved.into()]),
+        )
+        .unwrap();
+        let rows = load_pending_media_cleanup(&root).unwrap();
+        assert_eq!(
+            rows.iter()
+                .map(|row| row.canonical_path.as_str())
+                .collect::<Vec<_>>(),
+            vec![failed, foreign, unresolved]
+        );
+        assert_eq!(plan_pending_media_retry(10, &rows).len(), 1);
+        std::fs::remove_file(pending_media_path(&root)).unwrap();
+        std::fs::remove_dir(root.join(".meitu-temp")).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]
