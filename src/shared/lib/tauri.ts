@@ -166,20 +166,29 @@ export interface MeituTemplateProbe {
   application: TemplateApplication | null;
 }
 
+export type MeituTemplateNavigationStage = "openingRetouch" | "openingTemplates" | "applying";
+export type MeituTemplateNavigationProgress =
+  | { kind: "stage"; stage: MeituTemplateNavigationStage }
+  | { kind: "tap"; id: number; attempt: number; x: number; y: number };
+
 export const inspectMeituTemplate = (
   templateName: string,
   runId: string,
   apply = false,
   workerId = 0,
-  jobId?: number
-) =>
-  loggedInvoke<MeituTemplateProbe>("inspect_meitu_template", {
+  jobId?: number,
+  onProgress?: (progress: MeituTemplateNavigationProgress) => void
+) => {
+  const navigationProgress = new Channel<MeituTemplateNavigationProgress>(onProgress);
+  return loggedInvoke<MeituTemplateProbe>("inspect_meitu_template", {
     templateName,
     runId,
     apply,
     workerId,
     jobId,
+    navigationProgress,
   });
+};
 
 export async function saveMeituPhoto(
   projectScenario = false,

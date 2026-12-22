@@ -15,6 +15,7 @@ import {
   MAX_MEITU_WORKERS,
   type MeituBenchmarkInputs,
   type MeituMacroStep,
+  type MeituTemplateNavigationStage,
   type MeituTemplateProbe,
   openMeituBenchmarkPhoto,
   prepareMeituProjectBatch,
@@ -56,11 +57,12 @@ export type BenchmarkWorkerStage =
 export interface BenchmarkWorkerState {
   runId: string;
   worker: number;
-  inputs?: { index: number; dispatch: ReplayInputDispatch }[];
+  inputs?: { index: number; dispatch: ReplayInputDispatch; receivedAt?: number }[];
   waiting?: ReplayStepProgress | null;
   job: number | null;
   completedPhotos: number;
   stage: BenchmarkWorkerStage;
+  templatePhase?: MeituTemplateNavigationStage | null;
   actionIndex: number;
   actionTotal: number;
   actionType: string;
@@ -367,6 +369,7 @@ export async function runBenchmark(
         }
         setWorkerState(worker, {
           stage: "opening",
+          templatePhase: null,
           inputs: [],
           waiting: null,
           job: job + 1,
@@ -437,13 +440,47 @@ export async function runBenchmark(
         if (isTemplateProbe) {
           activeStage = applyTemplate ? "template application" : "template inspection";
           activeStageStarted = performance.now();
-          setWorkerState(worker, { stage: "running", actionName: "Проверка шаблона" });
+          setWorkerState(worker, { stage: "running", templatePhase: "openingRetouch" });
           const probe = await inspectMeituTemplate(
             target.meituName,
             runId,
             applyTemplate,
             worker,
-            job + 1
+            job + 1,
+            (progress) => {
+              const current = workerStates.get(worker);
+              if (
+                signal.aborted ||
+                current?.runId !== runId ||
+                current.job !== job + 1 ||
+                current.stage !== "running"
+              ) {
+                return;
+              }
+              if (progress.kind === "stage") {
+                setWorkerState(worker, { templatePhase: progress.stage });
+              } else {
+                setWorkerState(worker, {
+                  inputs: [
+                    ...(current.inputs ?? []).slice(-3),
+                    {
+                      index: progress.attempt - 1,
+                      receivedAt: Date.now(),
+                      dispatch: {
+                        id: progress.id,
+                        type: "tap",
+                        x: progress.x,
+                        y: progress.y,
+                        x2: null,
+                        y2: null,
+                        durationMs: 0,
+                        retryIndex: progress.attempt - 1,
+                      },
+                    },
+                  ],
+                });
+              }
+            }
           );
           if (signal.aborted) {
             markCancelled(worker);

@@ -163,6 +163,34 @@ fn ancestors(nodes: &[Node], index: usize) -> impl Iterator<Item = usize> + '_ {
     std::iter::successors(nodes[index].parent, |&i| nodes[i].parent)
 }
 
+#[derive(PartialEq, Eq)]
+pub(super) enum NavigationWindow {
+    Covered,
+    Toolbar,
+    CarouselCandidate,
+}
+
+// A repeat is safe only while the toolbar belongs to the single Meitu window
+// and the target feed has not begun appearing, even if its layout is invalid.
+pub(super) fn navigation_window(xml: &str) -> Result<NavigationWindow, MatchError> {
+    let nodes = parse(xml)?;
+    let mut roots = nodes.iter().filter(|node| node.parent.is_none());
+    let own_window = roots
+        .next()
+        .is_some_and(|node| node.package == MEITU && node.enabled() && !node.hidden());
+    if !own_window || roots.next().is_some() {
+        return Ok(NavigationWindow::Covered);
+    }
+    if nodes
+        .iter()
+        .any(|node| node.package == MEITU && node.id == CAROUSEL)
+    {
+        Ok(NavigationWindow::CarouselCandidate)
+    } else {
+        Ok(NavigationWindow::Toolbar)
+    }
+}
+
 /// Profile/display freshness and full-carousel uniqueness belong to the caller.
 /// This matcher only checks the supported layout of a single hierarchy sample.
 pub fn find_template_card(xml: &str, exact_title: &str) -> Result<TemplateCard, MatchError> {

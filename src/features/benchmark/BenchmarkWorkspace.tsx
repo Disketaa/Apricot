@@ -710,6 +710,19 @@ const STAGE_LABELS: Record<BenchmarkWorkerState["stage"], string> = {
   cancelled: "Отменён",
 };
 
+const TEMPLATE_PHASE_LABELS: Record<NonNullable<BenchmarkWorkerState["templatePhase"]>, string> = {
+  openingRetouch: "Открытие ретуши",
+  openingTemplates: "Открытие шаблонов",
+  applying: "Применение шаблона",
+};
+
+function workerStageLabel(state: BenchmarkWorkerState): string {
+  if (state.stage === "running" && state.templatePhase) {
+    return TEMPLATE_PHASE_LABELS[state.templatePhase];
+  }
+  return STAGE_LABELS[state.stage];
+}
+
 function formatElapsed(from: number, to: number): string {
   const seconds = Math.max(0, Math.floor((to - from) / 1000));
   const minutes = Math.floor(seconds / 60);
@@ -852,7 +865,7 @@ function WorkerPreview({
               state.stage === "failed" ? "text-red-300" : ""
             }`}
           >
-            {STAGE_LABELS[state.stage]}
+            {workerStageLabel(state)}
           </span>
         ) : null}
       </div>
@@ -862,9 +875,9 @@ function WorkerPreview({
             Фото {state.job ?? "—"} · завершено {state.completedPhotos}
           </span>
           <span className="truncate tabular-nums">
-            {state.stage === "running" && state.actionName
+            {state.stage === "running" && !state.templatePhase && state.actionName
               ? `Действие ${state.actionIndex}/${state.actionTotal}: ${state.actionName}`
-              : STAGE_LABELS[state.stage]}
+              : workerStageLabel(state)}
           </span>
           {state.startedAt ? (
             <span className="tabular-nums">
@@ -936,7 +949,7 @@ function PreviewLightbox({
     >
       <div className="flex items-center gap-3 text-sm text-white/80">
         <span className="font-medium tabular-nums">{`Воркер ${index}`}</span>
-        {state ? <span>{STAGE_LABELS[state.stage]}</span> : null}
+        {state ? <span>{workerStageLabel(state)}</span> : null}
         <StudioIconButton icon={X} label="Закрыть" variant="ghost" onClick={onClose} />
       </div>
       <div
@@ -946,6 +959,9 @@ function PreviewLightbox({
           ref={canvasRef}
           className={`h-full w-full object-contain ${hasFrame ? "" : "hidden"}`}
         />
+        {hasFrame && state?.stage === "running" && state.templatePhase && (
+          <WorkerPlayback key={state.job} state={state} />
+        )}
         {!hasFrame ? (
           <div className="flex h-full w-full items-center justify-center text-white/30">
             <Smartphone size={36} strokeWidth={1.5} />
@@ -958,12 +974,13 @@ function PreviewLightbox({
 
 function WorkerPlayback({ state }: { state: BenchmarkWorkerState }) {
   const [finished, setFinished] = useState<Set<number>>(() => new Set());
+  const [oldestTap] = useState(() => Date.now() - 400);
   const waiting = state.waiting;
   const wait = waiting?.wait;
   return (
     <div className="pointer-events-none absolute inset-x-0 top-0 h-[99.876%]">
-      {state.inputs?.map(({ index, dispatch }) =>
-        finished.has(dispatch.id) ? null : (
+      {state.inputs?.map(({ index, dispatch, receivedAt }) =>
+        finished.has(dispatch.id) || (receivedAt !== undefined && receivedAt < oldestTap) ? null : (
           <StudioInputAnimation
             key={dispatch.id}
             index={index}
