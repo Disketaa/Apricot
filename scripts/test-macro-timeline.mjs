@@ -145,10 +145,10 @@ for (const ms of [0, 2000]) {
   const change = nextWait(original, 0.5);
   assert.equal(change.mode, "change");
   assert.equal(change.region.width * 0.5, change.region.height);
-  const result = nextWait(change, 0.5);
-  assert.equal(result.mode, "result");
-  assert.deepEqual(result.region, change.region);
-  const restored = nextWait(result, 0.5);
+  const resultWait = nextWait(change, 0.5);
+  assert.equal(resultWait.mode, "result");
+  assert.deepEqual(resultWait.region, change.region);
+  const restored = nextWait(resultWait, 0.5);
   assert.equal(restored.mode, original.mode);
   assert.equal(restored.fixedMs, ms);
 }

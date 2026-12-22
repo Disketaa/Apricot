@@ -682,7 +682,9 @@ pub(super) fn reconcile_batch_pending_media(
     if confirmed.is_empty() && unresolved.is_empty() {
         return Ok(());
     }
-    let _guard = JOURNAL_IO_LOCK.lock().map_err(|_| "journal lock poisoned")?;
+    let _guard = JOURNAL_IO_LOCK
+        .lock()
+        .map_err(|_| "journal lock poisoned")?;
     let mut pending = load_pending_media_cleanup(project_root)?;
     let previous = pending.clone();
     pending.retain(|entry| {

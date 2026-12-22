@@ -2774,7 +2774,10 @@ fn template_benchmark_edit_plan(
     } else if completed_launch_task.is_none() {
         (LEGACY_EDIT_FLAGS, "no_completed_launch_task")
     } else {
-        (ALBUM_EDIT_FLAGS, "confirmed_export_and_completed_transition")
+        (
+            ALBUM_EDIT_FLAGS,
+            "confirmed_export_and_completed_transition",
+        )
     }
 }
 
@@ -2888,7 +2891,9 @@ fn pending_album_window(section: &str) -> bool {
             line.trim_start()
                 .strip_prefix("Surface:")
                 .is_some_and(|surface| {
-                    surface.split_whitespace().any(|field| field == "shown=false")
+                    surface
+                        .split_whitespace()
+                        .any(|field| field == "shown=false")
                 })
         })
         && section
@@ -3142,7 +3147,10 @@ fn transition_previous_editor_to_launch_screen(
             }
         };
         let album_loading = retain_task
-            && state.scoped_dump.split("Window #").any(pending_album_window);
+            && state
+                .scoped_dump
+                .split("Window #")
+                .any(pending_album_window);
         if album_loading && state.blocking_dialog.is_some() {
             state = calibration_window_from_scoped_dump(state.scoped_dump, true, true);
         }
@@ -3154,7 +3162,9 @@ fn transition_previous_editor_to_launch_screen(
             ));
             trace.previous_task_id = trace.previous_task_id.or(state.editor_root_task);
             if trace.previous_editor_window.is_none() {
-                trace.previous_editor_window.clone_from(&state.editor_window);
+                trace
+                    .previous_editor_window
+                    .clone_from(&state.editor_window);
             }
         }
         transition_diag(
@@ -3258,17 +3268,19 @@ fn transition_previous_editor_to_launch_screen(
 
         let launch_window = meitu_launch_window(&state);
         let launch_screen = launch_window.map(|(activity, _)| activity);
-        let action = if home_preflight.observe(&state, launch_window.is_some() || album_loading, backs_sent) {
-            HomeTransitionAction::StartHome
-        } else {
-            home_transition_action(
-                &state,
-                discard_point,
-                discard_sent,
-                launch_screen.is_some(),
-                backs_sent,
-            )
-        };
+        let action =
+            if home_preflight.observe(&state, launch_window.is_some() || album_loading, backs_sent)
+            {
+                HomeTransitionAction::StartHome
+            } else {
+                home_transition_action(
+                    &state,
+                    discard_point,
+                    discard_sent,
+                    launch_screen.is_some(),
+                    backs_sent,
+                )
+            };
         let action_started = Instant::now();
         transition_diag(
             started,
@@ -8634,7 +8646,10 @@ mod meitu_window_tests {
         };
         assert_eq!(
             template_benchmark_edit_plan(true, &batch, Some(392)),
-            (ALBUM_EDIT_FLAGS, "confirmed_export_and_completed_transition")
+            (
+                ALBUM_EDIT_FLAGS,
+                "confirmed_export_and_completed_transition"
+            )
         );
         assert_eq!(
             template_benchmark_edit_plan(true, &batch, None).0,
@@ -8698,11 +8713,21 @@ mod meitu_window_tests {
     #[test]
     fn pending_album_is_not_a_dialog_and_visible_gallery_completes_transition() {
         let pending = scoped_window(
-            0, 0, 41, MEITU_ALBUM_ACTIVITY, "APPLICATION", "151,354,223,450",
+            0,
+            0,
+            41,
+            MEITU_ALBUM_ACTIVITY,
+            "APPLICATION",
+            "151,354,223,450",
         ) + "Surface: shown=false\nmDrawState=DRAW_PENDING\nisReadyForDisplay()=false\n";
         assert!(pending_album_window(&pending));
         let album = scoped_window(
-            1, 0, 41, MEITU_ALBUM_ACTIVITY, "BASE_APPLICATION", "0,0,374,805",
+            1,
+            0,
+            41,
+            MEITU_ALBUM_ACTIVITY,
+            "BASE_APPLICATION",
+            "0,0,374,805",
         );
         let parse = |dump: &str| {
             calibration_window_from_scoped_dump(windows_for_worker(dump, 41, 0), true, true)
@@ -8732,7 +8757,10 @@ mod meitu_window_tests {
             .replace("shown=false", "shown=true")
             .replace("DRAW_PENDING", "HAS_DRAWN")
             .replace("isReadyForDisplay()=false", "isReadyForDisplay()=true");
-        for dump in [format!("{dialog}{album}"), format!("{pending}{dialog}{album}")] {
+        for dump in [
+            format!("{dialog}{album}"),
+            format!("{pending}{dialog}{album}"),
+        ] {
             let state = parse(&dump);
             assert!(state.blocking_dialog.is_some());
             assert!(warm_discard_needs_hierarchy(&state, None));

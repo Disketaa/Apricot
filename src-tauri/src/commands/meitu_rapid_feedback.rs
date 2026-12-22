@@ -247,7 +247,7 @@ impl State {
         {
             stage.acquired_first.get_or_insert((acquired, received));
             stage.acquired_last = Some((acquired, received));
-            if let Some(frame) = &frame {
+            if frame.is_some() {
                 stage.frames += 1;
                 stage.fingerprint_total_us += fingerprint_us;
                 stage.fingerprint_max_us = stage.fingerprint_max_us.max(fingerprint_us);

@@ -1672,12 +1672,12 @@ mod tests {
         let client = TcpStream::connect(address).unwrap();
         let mut display =
             std::mem::ManuallyDrop::new(AndroidDisplay::test_project_display(88, 10, None));
-        display.project_channel = Some(Mutex::new(ProjectChannel {
+        display.project_channel = Some(Arc::new(Mutex::new(ProjectChannel {
             reader: BufReader::new(client.try_clone().unwrap()),
             writer: client,
             broken: false,
             pending_response: false,
-        }));
+        })));
         let first = display.try_latest_frame(0).unwrap().unwrap_err();
         assert!(first.contains("transferred=7 expected=24"), "{first}");
         let second = display.try_latest_frame(0).unwrap().unwrap_err();

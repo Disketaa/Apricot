@@ -443,10 +443,10 @@ export const MeituMacroPanel: React.FC = () => {
         },
         surface
       )
-        .catch((error: unknown) => {
+        .catch((captureError: unknown) => {
           if (sessionRef.current !== session) return;
           sampling.current = false;
-          setTimelineWarning(String(error));
+          setTimelineWarning(String(captureError));
         })
         .finally(() => {
           saving = false;

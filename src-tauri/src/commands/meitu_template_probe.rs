@@ -8,8 +8,8 @@ use std::{
 use serde::Serialize;
 
 use super::{
-    ActiveReplay, MEITU_OPERATION, PROJECT_SYSTEM_OPERATION, PointerGesture, ProjectEditorPhase, adb_path,
-    adb_tap_xy_with_timeout, check_project_transport, hierarchy_target, project_batch,
+    ActiveReplay, MEITU_OPERATION, PROJECT_SYSTEM_OPERATION, PointerGesture, ProjectEditorPhase,
+    adb_path, adb_tap_xy_with_timeout, check_project_transport, hierarchy_target, project_batch,
     project_command_error, read_worker_hierarchy, run_meitu_input, worker,
 };
 use crate::commands::{
@@ -893,14 +893,22 @@ impl Probe<'_> {
         });
         let sampled_at = Instant::now();
         let directory = job.directory.with_extension(format!("{stage}.navigation"));
-        std::fs::create_dir_all(directory.parent().expect("diagnostic directory has a parent"))
-            .map_err(|error| error.to_string())?;
+        std::fs::create_dir_all(
+            directory
+                .parent()
+                .expect("diagnostic directory has a parent"),
+        )
+        .map_err(|error| error.to_string())?;
         std::fs::create_dir(&directory).map_err(|error| error.to_string())?;
         if let Some((xml, _)) = last_xml {
             std::fs::write(directory.join("last.xml"), xml).map_err(|error| error.to_string())?;
         }
         let frame = match snapshot {
-            Ok(ObservationResponse::Snapshot { published, acquired, rgba }) => {
+            Ok(ObservationResponse::Snapshot {
+                published,
+                acquired,
+                rgba,
+            }) => {
                 let status = match rgba {
                     Some(rgba) => match save_diagnostic_png(&directory.join("frame.png"), &rgba) {
                         Ok(()) => "saved".into(),
@@ -1954,8 +1962,14 @@ mod tests {
     fn navigation_diagnostic_distinguishes_retained_retouch_panel() {
         let panel = r#"<hierarchy><node text="Editor" package="com.mt.mtxx.mtxx" enabled="true" clickable="true" bounds="[12,700][68,748]"/><node text="Teeth" package="com.mt.mtxx.mtxx" enabled="true" clickable="true" bounds="[74,700][130,748]"/></hierarchy>"#;
         let error = Some(&MatchError::UnsupportedLayout);
-        assert_eq!(navigation_failure_state(error, Some(panel)), "retouch-panel-without-confirmed-carousel");
-        assert_eq!(navigation_failure_state(error, Some("<hierarchy></hierarchy>")), "carousel-unconfirmed-and-retouch-panel-absent");
+        assert_eq!(
+            navigation_failure_state(error, Some(panel)),
+            "retouch-panel-without-confirmed-carousel"
+        );
+        assert_eq!(
+            navigation_failure_state(error, Some("<hierarchy></hierarchy>")),
+            "carousel-unconfirmed-and-retouch-panel-absent"
+        );
     }
 
     #[test]
