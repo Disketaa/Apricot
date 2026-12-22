@@ -1,5 +1,6 @@
 mod adaptive_wait;
 pub mod adb_connection;
+mod android_animations;
 pub mod benchmark;
 pub mod benchmark_telemetry;
 pub mod bridge;

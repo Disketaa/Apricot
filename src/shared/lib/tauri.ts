@@ -95,8 +95,20 @@ export const openMeituBenchmarkPhoto = (
 
 export const startMeituProjectBatch = (projectWorker: number) =>
   loggedInvoke<string>("start_meitu_project_batch", { projectWorker });
-export const prepareMeituProjectBatch = (projectWorkers: number[], allowPartial = false) =>
-  loggedInvoke<string[]>("prepare_meitu_project_batch", { projectWorkers, allowPartial });
+export const reserveAndroidAnimationBatch = (session: string) =>
+  loggedInvoke<void>("reserve_android_animation_batch", { session });
+export const finishAndroidAnimationBatch = (session: string) =>
+  loggedInvoke<void>("finish_android_animation_batch", { session });
+export const prepareMeituProjectBatch = (
+  projectWorkers: number[],
+  animationSession: string,
+  allowPartial = false
+) =>
+  loggedInvoke<string[]>("prepare_meitu_project_batch", {
+    projectWorkers,
+    animationSession,
+    allowPartial,
+  });
 export const confirmMeituProjectExport = (
   projectWorker: number,
   hostStored?: boolean,

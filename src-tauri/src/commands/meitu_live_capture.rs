@@ -556,14 +556,37 @@ fn benchmark_preview_frame_sync(
     Ok(tauri::ipc::Response::new(bytes))
 }
 
-#[tauri::command]
-pub async fn start_meitu_live_capture(id: String) -> Result<(), String> {
-    let mut slot = PREVIEW.lock().map_err(|e| e.to_string())?;
-    if let Some(preview) = slot.as_mut() {
-        preview.cancel_touch();
+pub(super) fn manual_session_active() -> Result<bool, String> {
+    if PREVIEW.lock().map_err(|error| error.to_string())?.is_some() {
+        return Ok(true);
     }
-    *slot = Some(Preview::new(id));
-    Ok(())
+    for worker in 0..super::meitu_worker::MAX_WORKERS {
+        if live_display_slot(worker)
+            .lock()
+            .map_err(|error| error.to_string())?
+            .is_some()
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+pub async fn start_meitu_live_capture(app: tauri::AppHandle, id: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _system = super::bridge::lock_system_operation(true)?;
+        let adb = super::adb_connection::adb_path()?;
+        let _animation_lease = super::android_animations::manual(&app, &adb)?;
+        let mut slot = PREVIEW.lock().map_err(|e| e.to_string())?;
+        if let Some(preview) = slot.as_mut() {
+            preview.cancel_touch();
+        }
+        *slot = Some(Preview::new(id));
+        Ok(())
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 #[tauri::command]
@@ -573,9 +596,13 @@ pub(crate) async fn meitu_preview_touch(
     x: f32,
     y: f32,
 ) -> Result<Option<u64>, String> {
-    tauri::async_runtime::spawn_blocking(move || preview_touch(&id, action, x, y))
-        .await
-        .map_err(|error| error.to_string())?
+    tauri::async_runtime::spawn_blocking(move || {
+        let _system = super::bridge::lock_system_operation(true)?;
+        super::android_animations::ensure_no_queue()?;
+        preview_touch(&id, action, x, y)
+    })
+    .await
+    .map_err(|error| error.to_string())?
 }
 
 fn preview_touch(id: &str, action: TouchAction, x: f32, y: f32) -> Result<Option<u64>, String> {

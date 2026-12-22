@@ -2,10 +2,12 @@ import { enabledSteps, loadMacros } from "@features/meitu/macroModel";
 import {
   cleanupMeituProjectStorage,
   confirmMeituProjectExport,
+  finishAndroidAnimationBatch,
   finishMeituProjectBatch,
   MAX_MEITU_WORKERS,
   prepareMeituProjectBatch,
   replayMeituMacro,
+  reserveAndroidAnimationBatch,
   saveMeituPhoto,
   saveProjectResult,
 } from "@shared/lib/tauri";
@@ -41,6 +43,7 @@ interface ProjectRunResult {
   saved: number;
   failures: string[];
   cancelled: boolean;
+  restoreFailed?: boolean;
 }
 
 interface PhotoAttemptContext {
@@ -129,6 +132,9 @@ export async function runProjectScenarios(
   let runtimeFailed = false;
   let commit = Promise.resolve();
   const startedWorkers: number[] = [];
+  const animationRunId = `project-${crypto.randomUUID()}`;
+  let animationReserved = false;
+  let restoreFailed = false;
   // Hoisted for the global run boundary in the finally block.
   let preparedWorkers: number[] = [];
   const globalWorkerIds = Array.from({ length: workerLimit }, (_, worker) => worker);
@@ -408,10 +414,12 @@ export async function runProjectScenarios(
       targetIds.slice(workerLimit),
       [...activePhotos.values()]
     );
-    startedWorkers.push(...workerIds);
     if (!signal.aborted) {
       try {
-        const preparation = await prepareMeituProjectBatch(workerIds, true);
+        await reserveAndroidAnimationBatch(animationRunId);
+        animationReserved = true;
+        startedWorkers.push(...workerIds);
+        const preparation = await prepareMeituProjectBatch(workerIds, animationRunId, true);
         preparation.forEach(addLog);
         for (const message of preparation) {
           const match = /worker_id=(\d+) user_id=(\d+) display_id=(\d+)/.exec(message);
@@ -461,36 +469,49 @@ export async function runProjectScenarios(
       }
     }
   } finally {
-    for (const worker of startedWorkers.reverse()) {
-      await finishWorker(worker);
-    }
-    // Global processing-run boundary (after every worker promise has
-    // settled): coordinated Android storage teardown, sequentially per
-    // participating profile with one MediaStore query per profile. Runs on
-    // success, cancellation and partial failure; unconfirmed exports and
-    // unresolved journal entries are preserved by the backend.
-    const deferredCleanupStarted = performance.now();
     try {
-      const participants = preparedWorkers.length ? preparedWorkers : globalWorkerIds;
-      const reports = await cleanupMeituProjectStorage(participants);
-      diagnostics?.outcomes.push(...reports.map((report) => `cleanup ${JSON.stringify(report)}`));
-      const scheduled = reports.reduce((sum, report) => sum + report.scheduled, 0);
-      const deleted = reports.reduce((sum, report) => sum + report.deleted, 0);
-      const failed = reports.reduce((sum, report) => sum + report.failed, 0);
-      const mediaPending = reports.reduce((sum, report) => sum + report.mediaPending, 0);
-      addLog(
-        `Отложенная очистка Android: запланировано ${scheduled}, удалено ${deleted}, ` +
-          `не удалено ${failed}` +
-          (mediaPending ? `, MediaStore ожидает ${mediaPending}` : "") +
-          ` (${Math.round(performance.now() - deferredCleanupStarted)} мс)`
-      );
-      if (failed > 0)
-        addLog(
-          "Отложенная очистка Android: есть неудачные удаления — они сохранены в журнале восстановления"
-        );
-    } catch (error) {
-      diagnostics?.outcomes.push(`cleanup failed: ${errorMessage(error)}`);
-      addLog(`Отложенная очистка Android не выполнена: ${errorMessage(error)}`);
+      if (animationReserved) {
+        for (const worker of startedWorkers.reverse()) {
+          await finishWorker(worker);
+        }
+        // Global processing-run boundary (after every worker promise has
+        // settled): coordinated Android storage teardown, sequentially per
+        // participating profile with one MediaStore query per profile. Runs on
+        // success, cancellation and partial failure; unconfirmed exports and
+        // unresolved journal entries are preserved by the backend.
+        const deferredCleanupStarted = performance.now();
+        try {
+          const participants = preparedWorkers.length ? preparedWorkers : globalWorkerIds;
+          const reports = await cleanupMeituProjectStorage(participants);
+          diagnostics?.outcomes.push(...reports.map((report) => `cleanup ${JSON.stringify(report)}`));
+          const scheduled = reports.reduce((sum, report) => sum + report.scheduled, 0);
+          const deleted = reports.reduce((sum, report) => sum + report.deleted, 0);
+          const failed = reports.reduce((sum, report) => sum + report.failed, 0);
+          const mediaPending = reports.reduce((sum, report) => sum + report.mediaPending, 0);
+          addLog(
+            `Отложенная очистка Android: запланировано ${scheduled}, удалено ${deleted}, ` +
+              `не удалено ${failed}` +
+              (mediaPending ? `, MediaStore ожидает ${mediaPending}` : "") +
+              ` (${Math.round(performance.now() - deferredCleanupStarted)} мс)`
+          );
+          if (failed > 0)
+            addLog(
+              "Отложенная очистка Android: есть неудачные удаления — они сохранены в журнале восстановления"
+            );
+        } catch (error) {
+          diagnostics?.outcomes.push(`cleanup failed: ${errorMessage(error)}`);
+          addLog(`Отложенная очистка Android не выполнена: ${errorMessage(error)}`);
+        }
+      }
+    } finally {
+      if (animationReserved) {
+        try {
+          await finishAndroidAnimationBatch(animationRunId);
+        } catch (error) {
+          restoreFailed = true;
+          recordFailure(errorMessage(error));
+        }
+      }
     }
     addLog(`Время обработки: ${Math.round((performance.now() - startedAt) / 1000)} сек`);
     diagnostics?.finish(
@@ -501,5 +522,5 @@ export async function runProjectScenarios(
     );
     setProcessing(false);
   }
-  return { total, saved, failures, cancelled: signal?.aborted === true && saved < total };
+  return { total, saved, failures, restoreFailed, cancelled: signal.aborted && saved < total };
 }

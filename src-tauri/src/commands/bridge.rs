@@ -3,6 +3,7 @@ pub(crate) mod meitu_benchmark_inputs;
 #[path = "meitu_template_probe.rs"]
 pub(crate) mod meitu_template_probe;
 
+use super::android_animations;
 use super::meitu_display::{ObservationRequest, ObservationResponse};
 use meitu_template_probe::ProjectObservation;
 
@@ -79,12 +80,12 @@ static PROJECT_SYSTEM_OPERATION: std::sync::RwLock<()> = std::sync::RwLock::new(
 /// block another worker's open or replay.
 // Guards are held only for their Drop side effect.
 #[allow(dead_code)]
-enum SystemOperationGuard {
+pub(super) enum SystemOperationGuard {
     Read(std::sync::RwLockReadGuard<'static, ()>),
     Write(std::sync::RwLockWriteGuard<'static, ()>),
 }
 
-fn lock_system_operation(write: bool) -> Result<SystemOperationGuard, String> {
+pub(super) fn lock_system_operation(write: bool) -> Result<SystemOperationGuard, String> {
     if write {
         Ok(SystemOperationGuard::Write(
             PROJECT_SYSTEM_OPERATION
@@ -233,12 +234,14 @@ fn ensure_other_workers_idle() -> Result<(), String> {
 
 #[tauri::command]
 pub async fn stop_meitu() -> Result<(), String> {
+    android_animations::ensure_no_queue()?;
     let _ = cancel_meitu_replay(None, None);
     tauri::async_runtime::spawn_blocking(|| {
         let _operation = MEITU_OPERATION.lock().map_err(|error| error.to_string())?;
         let _system = PROJECT_SYSTEM_OPERATION
             .write()
             .map_err(|error| error.to_string())?;
+        android_animations::ensure_no_queue()?;
         ensure_other_workers_idle()?;
         force_stop_meitu()?;
         cleanup_batch_inputs()
@@ -1445,7 +1448,10 @@ fn project_preparation_error(stage: &str, error: String) -> String {
 }
 
 #[tauri::command]
-pub async fn start_meitu_project_batch(project_worker: Option<usize>) -> Result<String, String> {
+pub async fn start_meitu_project_batch(
+    app: tauri::AppHandle,
+    project_worker: Option<usize>,
+) -> Result<String, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _scope = worker::enter_project(project_worker)?;
         let _operation = worker::operation(&MEITU_OPERATION)
@@ -1457,7 +1463,9 @@ pub async fn start_meitu_project_batch(project_worker: Option<usize>) -> Result<
         let batch_started = Instant::now();
         let adb = adb_path()?;
         let phase = Instant::now();
+        android_animations::ensure_no_queue()?;
         ensure_adb_connected(&adb)?;
+        let _animation_lease = android_animations::manual(&app, &adb)?;
         worker::ensure_profile(&adb)?;
         eprintln!("[audit] batch.adb_ms={}", phase.elapsed().as_millis());
         let before = prepare_project_session(&adb)?;
@@ -1501,11 +1509,78 @@ fn prepare_worker_phase(
     Ok(())
 }
 
+/// Called only after the application's existing ADB startup path succeeded.
+pub(crate) fn recover_android_animations_at_startup(
+    app: &tauri::AppHandle,
+    adb: &Path,
+) -> Result<(), String> {
+    let _system = lock_system_operation(true)?;
+    let _lease = android_animations::manual(app, adb)?;
+    Ok(())
+}
+
+fn meitu_visible_on_default_display(adb: &Path) -> Result<bool, String> {
+    let result = run_command(
+        adb_cmd(adb).args(["shell", "dumpsys", "window", "windows"]),
+        Duration::from_secs(COMMAND_TIMEOUT_SECS),
+    );
+    if !result.success {
+        return Err(format!(
+            "Meitu: невозможно проверить ручное окно: {}",
+            describe_result(&result)
+        ));
+    }
+    Ok(result.stdout.split("Window #").skip(1).any(|window| {
+        let mut lines = window.lines();
+        lines
+            .next()
+            .is_some_and(|heading| heading.contains(" com.mt.mtxx.mtxx/"))
+            && window
+                .split_whitespace()
+                .any(|token| token == "mDisplayId=0")
+            && lines.any(|line| {
+                line.trim_start().starts_with("isVisible=true")
+                    || line.trim_start().starts_with("isOnScreen=true")
+            })
+    }))
+}
+
+#[tauri::command]
+pub async fn reserve_android_animation_batch(
+    app: tauri::AppHandle,
+    session: String,
+) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _system = lock_system_operation(true)?;
+        if meitu_live_capture::manual_session_active()? {
+            return Err("Meitu: завершите ручной сеанс Meitu перед пакетной обработкой".into());
+        }
+        let adb = adb_path()?;
+        if is_adb_device_ready(&adb) && meitu_visible_on_default_display(&adb)? {
+            return Err("Meitu: закройте ручное окно Meitu перед пакетной обработкой".into());
+        }
+        android_animations::reserve(&app, session)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub async fn finish_android_animation_batch(session: String) -> Result<(), String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let _system = lock_system_operation(true)?;
+        android_animations::finish(&session)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
 /// Prepares all project workers in phase order. No worker can enter the next
 /// phase while another worker is still performing system operations.
 #[tauri::command]
 pub async fn prepare_meitu_project_batch(
     project_workers: Vec<usize>,
+    animation_session: String,
     allow_partial: Option<bool>,
 ) -> Result<Vec<String>, String> {
     tauri::async_runtime::spawn_blocking(move || {
@@ -1523,11 +1598,15 @@ pub async fn prepare_meitu_project_batch(
             .map_err(|error| error.to_string())?;
         let adb = adb_path()?;
         let mut messages = Vec::new();
+        android_animations::ensure_owner(&animation_session)?;
 
         // ADB readiness is shared by all project workers.
         ensure_adb_connected(&adb).map_err(|error| project_preparation_error("ADB", error))?;
         wait_for_project_android_boot(&adb)
             .map_err(|error| project_preparation_error("Android boot", error))?;
+        if let Some(warning) = android_animations::prepare(&adb, &animation_session)? {
+            messages.push(warning);
+        }
         *PROJECT_RUNTIME_ERROR.lock().map_err(|e| e.to_string())? = None;
         let partial = allow_partial.unwrap_or(false);
         let prepare_cold_probe = workers.as_slice() == [0]
@@ -2196,7 +2275,10 @@ fn ensure_meitu_running(adb: &Path) -> Result<bool, String> {
     Ok(started)
 }
 #[tauri::command]
-pub async fn open_meitu_consent(project_worker: Option<usize>) -> Result<(), String> {
+pub async fn open_meitu_consent(
+    app: tauri::AppHandle,
+    project_worker: Option<usize>,
+) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let worker_id = project_worker.unwrap_or(1);
         let _scope = worker::enter(Some(worker_id))?;
@@ -2207,7 +2289,9 @@ pub async fn open_meitu_consent(project_worker: Option<usize>) -> Result<(), Str
             .write()
             .map_err(|error| error.to_string())?;
         let adb = adb_path()?;
+        android_animations::ensure_no_queue()?;
         ensure_adb_connected(&adb)?;
+        let _animation_lease = android_animations::manual(&app, &adb)?;
         worker::ensure_profile(&adb)?;
         let mut command = adb_cmd(&adb);
         command.args([
@@ -2232,8 +2316,8 @@ pub async fn open_meitu_consent(project_worker: Option<usize>) -> Result<(), Str
 }
 
 #[tauri::command]
-pub async fn ensure_meitu_launched() -> Result<bool, String> {
-    tauri::async_runtime::spawn_blocking(|| {
+pub async fn ensure_meitu_launched(app: tauri::AppHandle) -> Result<bool, String> {
+    tauri::async_runtime::spawn_blocking(move || {
         let _operation = MEITU_OPERATION
             .try_lock()
             .map_err(|_| "Meitu operation already in progress")?;
@@ -2241,7 +2325,9 @@ pub async fn ensure_meitu_launched() -> Result<bool, String> {
             .write()
             .map_err(|error| error.to_string())?;
         let adb = adb_path()?;
+        android_animations::ensure_no_queue()?;
         ensure_adb_connected(&adb)?;
+        let _animation_lease = android_animations::manual(&app, &adb)?;
         let launched = ensure_meitu_running(&adb)?;
 
         Ok(launched)
@@ -5046,6 +5132,12 @@ pub async fn open_photo_in_meitu(
         // Meitu, reset previews or clean shared temp dirs and keeps the
         // exclusive write side.
         let _system = lock_system_operation(!project_scenario)?;
+        let adb = adb_path()?;
+        let _animation_lease = if project_scenario {
+            None
+        } else {
+            Some(android_animations::manual(&app, &adb)?)
+        };
         worker::require_profile()?;
         let prepared_initial_display = if project_scenario {
             let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
@@ -5090,7 +5182,6 @@ pub async fn open_photo_in_meitu(
                 && is_bundled_cold_probe_reference(&app, Path::new(&path))
         });
         let mut logs = Vec::new();
-        let adb = adb_path()?;
         let benchmark_job = (project_scenario && worker::index() == 0 && worker::user() == 0)
             .then(|| benchmark_job_id.or_else(|| selected_benchmark.as_ref().map(|(req, _, _)| req.job + 1)))
             .flatten();
@@ -6253,7 +6344,9 @@ pub async fn apply_meitu_auto(
             .map_err(|error| error.to_string())?;
         let mut logs = Vec::new();
         let adb = adb_path()?;
+        android_animations::ensure_no_queue()?;
         ensure_adb_connected(&adb)?;
+        let _animation_lease = android_animations::manual(&app, &adb)?;
         let frame = get_meitu_frame(&adb)?;
 
         emit_progress(&app, "Применение параметров...", 45, 3);
@@ -6307,11 +6400,14 @@ pub async fn save_meitu_photo(
             let _system = lock_system_operation(!project_scenario)?;
             let mut logs = Vec::new();
             let adb = adb_path()?;
-            if project_scenario {
+            let _animation_lease = if project_scenario {
                 check_project_transport(&adb)?;
+                None
             } else {
+                android_animations::ensure_no_queue()?;
                 ensure_adb_connected(&adb)?;
-            }
+                Some(android_animations::manual(&app, &adb)?)
+            };
             let processed_path = if project_scenario {
                 Some(
                     save_project_scenario_photo(&adb, &mut logs, true).map_err(|error| {
@@ -6406,6 +6502,7 @@ pub async fn refresh_meitu_capture_geometry(id: String) -> Result<(), String> {
             .write()
             .map_err(|error| error.to_string())?;
         let adb = adb_path()?;
+        android_animations::ensure_no_queue()?;
         let frame = get_macro_input_frame(&adb)?;
         if frame[2] - frame[0] != 374 || frame[3] - frame[1] != 805 {
             return Err("Размер окна Meitu изменился: повторите настройку макроса".into());
@@ -6420,6 +6517,7 @@ pub async fn refresh_meitu_capture_geometry(id: String) -> Result<(), String> {
 
 #[tauri::command]
 pub async fn meitu_preview_tap(
+    app: tauri::AppHandle,
     x: f32,
     y: f32,
     capture_session_id: Option<String>,
@@ -6439,6 +6537,7 @@ pub async fn meitu_preview_tap(
             return Err("Некорректные координаты".into());
         }
         let adb = adb_path()?;
+        let _animation_lease = android_animations::manual(&app, &adb)?;
         let frame = get_macro_input_frame(&adb)?;
         verify_macro_capture(capture_session_id.as_deref(), frame)?;
         let before = capture_session_id
@@ -6705,9 +6804,7 @@ pub async fn replay_meitu_macro(
         {
             return Err("Meitu: scenario replay is disabled for a distinct benchmark editor".into());
         }
-        let _system = PROJECT_SYSTEM_OPERATION
-            .read()
-            .map_err(|error| error.to_string())?;
+        let _system = lock_system_operation(project_worker.is_none())?;
         if steps.is_empty() || steps.len() > 200 {
             return Err("Макрос должен содержать от 1 до 200 шагов".into());
         }
@@ -6723,6 +6820,11 @@ pub async fn replay_meitu_macro(
             return Err("На тапе выбора шаблона требуется ожидание «До результата»".into());
         }
         let adb = adb_path()?;
+        let _animation_lease = if project_worker.is_none() {
+            Some(android_animations::manual(&app, &adb)?)
+        } else {
+            None
+        };
         if project_worker.is_some() {
             check_project_transport(&adb)?;
             if project_batch().lock().map_err(|e| e.to_string())?.phase
@@ -6741,7 +6843,9 @@ pub async fn replay_meitu_macro(
             std::thread::sleep(Duration::from_millis(ms));
             let operation = worker::operation(&MEITU_OPERATION).try_lock()
                 .map_err(|_| "Meitu operation already in progress")?;
-            let system = PROJECT_SYSTEM_OPERATION.try_read().map_err(|e| e.to_string())?;
+            let system = SystemOperationGuard::Read(
+                PROJECT_SYSTEM_OPERATION.try_read().map_err(|e| e.to_string())?
+            );
             if hierarchy_target().as_ref() != Some(&identity) {
                 return Err("Дисплей Meitu изменился".into());
             }

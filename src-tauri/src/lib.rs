@@ -11,10 +11,14 @@ pub fn run() {
             if let Some(window) = app.get_webview_window("main") {
                 window.set_title("Apricot")?;
             }
-            tauri::async_runtime::spawn_blocking(|| {
+            let app_handle = app.handle().clone();
+            tauri::async_runtime::spawn_blocking(move || {
                 use commands::adb_connection::{adb_path, ensure_adb_connected};
 
-                let result = adb_path().and_then(|adb| ensure_adb_connected(&adb));
+                let result = adb_path().and_then(|adb| {
+                    ensure_adb_connected(&adb)?;
+                    commands::bridge::recover_android_animations_at_startup(&app_handle, &adb)
+                });
 
                 match result {
                     Ok(()) => eprintln!("[Apricot][startup] ADB ready"),
@@ -54,6 +58,8 @@ pub fn run() {
             commands::bridge::cancel_meitu_replay,
             commands::bridge::stop_meitu,
             commands::bridge::start_meitu_project_batch,
+            commands::bridge::reserve_android_animation_batch,
+            commands::bridge::finish_android_animation_batch,
             commands::bridge::prepare_meitu_project_batch,
             commands::bridge::confirm_meitu_project_export,
             commands::bridge::recover_meitu_project_open,

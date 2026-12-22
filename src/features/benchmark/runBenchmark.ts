@@ -10,6 +10,7 @@ import {
   cleanupMeituProjectStorage,
   confirmMeituProjectExport,
   type DeferredCleanupReport,
+  finishAndroidAnimationBatch,
   finishMeituProjectBatch,
   inspectMeituTemplate,
   MAX_MEITU_WORKERS,
@@ -20,6 +21,7 @@ import {
   openMeituBenchmarkPhoto,
   prepareMeituProjectBatch,
   releaseMeituBenchmarkInputs,
+  reserveAndroidAnimationBatch,
   type ReplayInputDispatch,
   replayMeituMacro,
   type ReplayStepProgress,
@@ -37,6 +39,7 @@ export interface BenchmarkRunResult {
   completed: number;
   failures: string[];
   cancelled: boolean;
+  restoreFailed?: boolean;
   resultPaths: string[];
   templateProbe?: MeituTemplateProbe;
 }
@@ -197,6 +200,8 @@ export async function runBenchmark(
     timings.set(worker, values);
   };
   const startedWorkers: number[] = [];
+  let animationReserved = false;
+  let restoreFailed = false;
   // Hoisted for the global run boundary in the finally block.
   let preparedWorkers: number[] = [];
   const globalWorkerIds = Array.from({ length: workerLimit }, (_, worker) => worker);
@@ -305,9 +310,11 @@ export async function runBenchmark(
       setWorkerState(worker, { stage: "preparing", startedAt: Date.now() })
     );
     const preparationStarted = performance.now();
-    startedWorkers.push(...workerIds);
     try {
-      const preparation = await prepareMeituProjectBatch(workerIds);
+      await reserveAndroidAnimationBatch(runId);
+      animationReserved = true;
+      startedWorkers.push(...workerIds);
+      const preparation = await prepareMeituProjectBatch(workerIds, runId);
       runtimeRecoveryLog.push(...preparation.filter((line) => line.startsWith("[WSA recovery]")));
       preparation.forEach(addLog);
       preparedWorkers = workerIds;
@@ -717,7 +724,7 @@ export async function runBenchmark(
       if (!signal.aborted) {
         try {
           for (const worker of preparedWorkers) finishedWorkers.delete(worker);
-          const preparation = await prepareMeituProjectBatch(preparedWorkers);
+          const preparation = await prepareMeituProjectBatch(preparedWorkers, runId);
           runtimeRecoveryLog.push(...preparation);
           warmWorkers.clear();
           runtimeFailed = false;
@@ -749,30 +756,45 @@ export async function runBenchmark(
         warnings.push(`Не удалось освободить временные копии: ${errorMessage(error)}`)
       );
     }
-    for (const worker of startedWorkers.reverse()) {
-      await finishWorker(worker);
-    }
-    // Global processing-run boundary: every worker promise has settled (all
-    // above finish calls are sequential). Only now may Android storage be
-    // cleaned — workers that finished early must not delete anything while
-    // others were still processing. Runs on success, cancellation and
-    // partial failure; unconfirmed exports and unresolved journal entries
-    // are preserved by the backend.
     const deferredCleanupStarted = performance.now();
     try {
-      const participants = preparedWorkers.length ? preparedWorkers : globalWorkerIds;
-      deferredCleanups = await cleanupMeituProjectStorage(participants);
-      for (const report of deferredCleanups) {
-        addLog(
-          `Отложенная очистка Android (профиль worker ${deferredCleanups.indexOf(report) + 1}): ` +
-            `запланировано ${report.scheduled}, удалено ${report.deleted}, ` +
-            `не удалено ${report.failed}, MediaStore ожидает ${report.mediaPending} ` +
-            `(${Math.round(report.elapsedMs)} мс)`
-        );
+      if (animationReserved) {
+        for (const worker of startedWorkers.reverse()) {
+          await finishWorker(worker);
+        }
+        // Global processing-run boundary: every worker promise has settled (all
+        // above finish calls are sequential). Only now may Android storage be
+        // cleaned — workers that finished early must not delete anything while
+        // others were still processing. Runs on success, cancellation and
+        // partial failure; unconfirmed exports and unresolved journal entries
+        // are preserved by the backend.
+        try {
+          const participants = preparedWorkers.length ? preparedWorkers : globalWorkerIds;
+          deferredCleanups = await cleanupMeituProjectStorage(participants);
+          for (const report of deferredCleanups) {
+            addLog(
+              `Отложенная очистка Android (профиль worker ${deferredCleanups.indexOf(report) + 1}): ` +
+                `запланировано ${report.scheduled}, удалено ${report.deleted}, ` +
+                `не удалено ${report.failed}, MediaStore ожидает ${report.mediaPending} ` +
+                `(${Math.round(report.elapsedMs)} мс)`
+            );
+          }
+        } catch (error) {
+          warnings.push(`Отложенная очистка Android не выполнена: ${errorMessage(error)}`);
+          addLog(`Отложенная очистка Android не выполнена: ${errorMessage(error)}`);
+        }
       }
-    } catch (error) {
-      warnings.push(`Отложенная очистка Android не выполнена: ${errorMessage(error)}`);
-      addLog(`Отложенная очистка Android не выполнена: ${errorMessage(error)}`);
+    } finally {
+      if (animationReserved) {
+        try {
+          await finishAndroidAnimationBatch(runId);
+        } catch (error) {
+          restoreFailed = true;
+          const message = errorMessage(error);
+          failures.push(message);
+          addLog(message);
+        }
+      }
     }
     const deferredCleanupElapsedMs = performance.now() - deferredCleanupStarted;
     setProcessing(false);
@@ -926,6 +948,7 @@ export async function runBenchmark(
     photos: totalPhotos,
     completed,
     failures,
+    restoreFailed,
     cancelled: signal.aborted,
     resultPaths,
     templateProbe: templateProbes[0],
