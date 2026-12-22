@@ -1163,6 +1163,8 @@ enum ProjectEditorPhase {
 struct ProjectBatch {
     benchmark_photo: Option<meitu_benchmark_inputs::BenchmarkPhotoBinding>,
     project_template_photo: Option<ProjectTemplateBinding>,
+    // Prior Project native export was durably confirmed for this display lease.
+    project_confirmed_display: Option<(u32, u32, String)>,
     prefetch_editor: Option<PrefetchPhotoRequest>,
     // One-use evidence for an experimentally retained Album task, never durable.
     benchmark_confirmed: Option<meitu_benchmark_inputs::BenchmarkPhotoKey>,
@@ -1253,6 +1255,7 @@ impl ProjectBatch {
         self.benchmark_initial_display = None;
         self.prefetch_editor = None;
         self.project_template_photo = None;
+        self.project_confirmed_display = None;
         self.runtime_save_proof = None;
         self.phase = ProjectEditorPhase::NewEditorOpening;
         Ok(())
@@ -1292,6 +1295,7 @@ impl ProjectBatch {
         }
         self.benchmark_confirmed = None;
         self.benchmark_initial_display = None;
+        self.project_confirmed_display = None;
         self.recovery_used = true;
         Ok(())
     }
@@ -1306,6 +1310,7 @@ impl ProjectBatch {
         }
         self.benchmark_confirmed = None;
         self.benchmark_initial_display = None;
+        self.project_confirmed_display = None;
         self.recovery_used = true;
         Ok(())
     }
@@ -1315,6 +1320,7 @@ const fn empty_batch() -> std::sync::Mutex<ProjectBatch> {
     std::sync::Mutex::new(ProjectBatch {
         benchmark_photo: None,
         project_template_photo: None,
+        project_confirmed_display: None,
         prefetch_editor: None,
         benchmark_confirmed: None,
         benchmark_initial_display: None,
@@ -1389,6 +1395,10 @@ fn confirm_pending_export_with(
     persist(&path)?;
     // Persisted first: the journal now carries the verified-host +
     // deletion-deferred duty, so advancing the batch cannot lose it.
+    batch.project_confirmed_display = batch.project_template_photo.as_ref().and_then(|binding| {
+        hierarchy_target()
+            .filter(|owner| binding.can_export(owner, batch.inputs.last().map(String::as_str)))
+    });
     batch.confirm_export();
     Ok(started.elapsed().as_millis())
 }
@@ -5613,7 +5623,8 @@ pub async fn open_photo_in_meitu(
             .then(|| benchmark_job_id.or_else(|| selected_benchmark.as_ref().map(|(req, _, _)| req.job + 1)))
             .flatten();
         let template_benchmark = benchmark_job.is_some() && selected_benchmark.is_none();
-        let retain_template_task = template_benchmark && benchmark_warm_observation == Some(true);
+        let native_template = template_benchmark || project_native.is_some();
+        let retain_benchmark_task = template_benchmark && benchmark_warm_observation == Some(true);
         diag(&format!(
             "▶ open_photo_in_meitu: path={path:?} calibration={small} adb={adb:?}"
         ));
@@ -5662,6 +5673,7 @@ pub async fn open_photo_in_meitu(
 
         emit_open_stage("Отправка фото в Android...", 25, 10);
         let source = Path::new(&path);
+        let project_owner_before_staging = project_native.as_ref().and_then(|_| hierarchy_target());
         let (prepared, prefetch) = if project_scenario {
             photo_prefetch::take(prefetch_job.as_ref(), source, &adb)
         } else {
@@ -5693,13 +5705,24 @@ pub async fn open_photo_in_meitu(
         let mut empty_initial_window = false;
         let mut transition_trace = OpenTransitionTrace::default();
         let transition_started = Instant::now();
+        let project_task_owner = if project_native.is_some() {
+            let batch = project_batch().lock().map_err(|e| e.to_string())?;
+            batch.project_confirmed_display.as_ref().filter(|owner| {
+                batch.phase == ProjectEditorPhase::PreviousEditor
+                    && !batch.recovery_used
+                    && !batch.export_blocked()
+                    && project_owner_before_staging.as_ref() == Some(*owner)
+                    && hierarchy_target().as_ref() == Some(*owner)
+            }).cloned()
+        } else { None };
+        let retain_template_task = retain_benchmark_task || project_task_owner.is_some();
         let (previous_editor, proven_warm_home) = if project_scenario {
             // Complete proves a visible launch screen on this worker/display.
             // A batch already in Home has no such proof and still queries WMS.
             let transition_owner = album_experiment.then(hierarchy_target).flatten();
             let transition = transition_previous_editor_to_launch_screen(
                 &adb,
-                benchmark_job.map(|_| &mut transition_trace),
+                (benchmark_job.is_some() || project_task_owner.is_some()).then_some(&mut transition_trace),
                 retain_template_task,
             );
             if let Some(job) = benchmark_job {
@@ -5814,9 +5837,13 @@ pub async fn open_photo_in_meitu(
         if project_scenario {
             let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
             let predecessor = batch.benchmark_confirmed.take();
-            if template_benchmark {
+            if native_template {
+                let same_project_owner = project_task_owner.as_ref().is_some_and(|owner| {
+                    batch.project_confirmed_display.as_ref() == Some(owner)
+                        && hierarchy_target().as_ref() == Some(owner)
+                });
                 (edit_flags, edit_reason) = template_benchmark_edit_plan(
-                    retain_template_task,
+                    retain_benchmark_task || same_project_owner,
                     &batch,
                     transition_trace.launch_task_id,
                 );
@@ -5862,6 +5889,9 @@ pub async fn open_photo_in_meitu(
                 ));
             }
         }
+        if project_native.is_some() {
+            eprintln!("[project.open] {} edit_flags={edit_flags} edit_reason={edit_reason}", worker_context());
+        }
         if let Some(job) = benchmark_job {
             let setup_ms = phase.elapsed().as_millis();
             eprintln!("[benchmark.open] job_id={job} edit_flags={edit_flags} edit_reason={edit_reason} readiness_path={observation_path} push_ms={push_ms} media_index_ms={index_ms} setup_ms={setup_ms} fallback={fallback:?}");
@@ -5874,6 +5904,11 @@ pub async fn open_photo_in_meitu(
         }
         if prepared_generation.as_ref().is_some_and(|generation| hierarchy_target().as_ref() != Some(generation)) {
             return Err("Meitu: prepared Android session changed before EDIT".into());
+        }
+        if edit_flags == ALBUM_EDIT_FLAGS
+            && project_task_owner.as_ref().is_some_and(|owner| hierarchy_target().as_ref() != Some(owner))
+        {
+            return Err("Meitu: Project task owner changed before EDIT".into());
         }
         let start = adb_cmd(&adb)
             .args([
@@ -5913,7 +5948,7 @@ pub async fn open_photo_in_meitu(
                 String::from_utf8_lossy(&start.stderr)
             ));
         }
-        let retained_template_task = template_benchmark && edit_flags == ALBUM_EDIT_FLAGS;
+        let retained_template_task = native_template && edit_flags == ALBUM_EDIT_FLAGS;
         if retained_template_task
             && (edit_start_reported_warning_or_error(&String::from_utf8_lossy(&start.stdout))
                 || edit_start_reported_warning_or_error(&String::from_utf8_lossy(&start.stderr)))

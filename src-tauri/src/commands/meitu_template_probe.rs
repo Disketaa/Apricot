@@ -6,6 +6,7 @@ use std::{
 };
 
 use serde::Serialize;
+use tauri::Manager;
 
 use super::{
     ActiveReplay, MEITU_OPERATION, PROJECT_SYSTEM_OPERATION, ProjectEditorPhase, adb_path,
@@ -417,7 +418,11 @@ impl Probe<'_> {
         }
     }
 
-    fn wait_for_applied_marker(&self, title: &str, bounds: [i32; 4]) -> Result<u64, String> {
+    fn wait_for_applied_marker(
+        &self,
+        title: &str,
+        bounds: [i32; 4],
+    ) -> Result<(u64, Option<String>), String> {
         let started = Instant::now();
         let mut evidence = MarkerEvidence::default();
         let failed = |detail: &str| {
@@ -445,7 +450,10 @@ impl Probe<'_> {
                             self.target.0,
                             evidence.detail(elapsed)
                         );
-                        return Ok(elapsed.as_millis() as u64);
+                        return Ok((
+                            elapsed.as_millis() as u64,
+                            self.diagnostic.is_some().then_some(xml),
+                        ));
                     }
                 }
                 // A short remaining read may time out. Do not invent a
@@ -727,7 +735,7 @@ impl ObservationFrame {
 struct DiagnosticJob {
     directory: PathBuf,
     run_id: String,
-    job_id: usize,
+    job_id: Option<usize>,
 }
 
 #[derive(Serialize)]
@@ -745,6 +753,7 @@ struct EffectEvidence {
     samples: Vec<DiagnosticSample>,
     command_sent_us: u128,
     marker_confirmed_us: u128,
+    marker_xml: Option<String>,
 }
 
 impl EffectEvidence {
@@ -948,8 +957,21 @@ impl Probe<'_> {
                 None => frame_errors.push(format!("{name}: no eligible frame observed")),
             }
         }
-        let export = self.check().and_then(|()| {
-            super::export_template_diagnostic(self.adb, &directory.join("04_diagnostic_export.jpg"))
+        if let Some(xml) = &evidence.marker_xml {
+            let path = directory.join("card-marker.xml");
+            if xml.len() > 1024 * 1024 {
+                frame_errors.push("card-marker.xml: exceeded diagnostic limit".into());
+            } else if let Err(error) = std::fs::write(path, xml) {
+                frame_errors.push(format!("card-marker.xml: {error}"));
+            }
+        }
+        let export = job.job_id.map(|_| {
+            self.check().and_then(|()| {
+                super::export_template_diagnostic(
+                    self.adb,
+                    &directory.join("04_diagnostic_export.jpg"),
+                )
+            })
         });
         let metadata = serde_json::json!({
             "run_id": job.run_id,
@@ -971,8 +993,9 @@ impl Probe<'_> {
             "checked_frames": evidence.samples,
             "frame_errors": frame_errors,
             "diagnostic_export": match export {
-                Ok(()) => serde_json::json!({"status": "saved", "file": "04_diagnostic_export.jpg"}),
-                Err(error) => serde_json::json!({"status": "failed", "error": error}),
+                Some(Ok(())) => serde_json::json!({"status": "saved", "file": "04_diagnostic_export.jpg"}),
+                Some(Err(error)) => serde_json::json!({"status": "failed", "error": error}),
+                None => serde_json::json!({"status": "not_attempted"}),
             },
             "original_error": error,
         });
@@ -1193,7 +1216,7 @@ impl Probe<'_> {
         let _prefetch = prefetch_started();
         // Fresh, display-scoped hierarchy: require the actual overlay inside
         // the exact re-resolved card, never selected text or an adjacent card.
-        let marker_ms = self.wait_for_applied_marker(title, latest.bounds)?;
+        let (marker_ms, marker_xml) = self.wait_for_applied_marker(title, latest.bounds)?;
         let post_started = Instant::now();
         let mut evidence = diagnostic_baseline.map(|baseline| EffectEvidence {
             baseline,
@@ -1202,6 +1225,7 @@ impl Probe<'_> {
             samples: Vec::new(),
             command_sent_us: command_sent.duration_since(baseline_started).as_micros(),
             marker_confirmed_us: post_started.duration_since(baseline_started).as_micros(),
+            marker_xml,
         });
         // Check the marker first, then verify the latest post-tap image.
         let mut post_frames = FrameEvidence::default();
@@ -1469,8 +1493,21 @@ pub async fn inspect_meitu_template(
                 let directory = crate::commands::benchmark::run_directory(&app, &run_id)?
                     .join("diagnostics")
                     .join(format!("job_{job_id}_worker_{}", worker::index()));
-                Some(DiagnosticJob { directory, run_id: run_id.clone(), job_id })
+                Some(DiagnosticJob { directory, run_id: run_id.clone(), job_id: Some(job_id) })
             }
+            None if project_step.is_some() => app.path().app_local_data_dir().ok().map(|directory| {
+                let unique = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .unwrap_or_default()
+                    .as_nanos();
+                DiagnosticJob {
+                    directory: directory.join("project-template-failures").join(format!(
+                        "attempt_{}_{}_{unique}", std::process::id(), target.0,
+                    )),
+                    run_id: run_id.clone(),
+                    job_id: None,
+                }
+            }),
             None => None,
         };
         let replay = ActiveReplay::start(Some(run_id.clone()))?;
