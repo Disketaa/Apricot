@@ -1,12 +1,13 @@
 import { type GalleryFolder, galleryPhotos } from "@features/photo-favorites/photoFavoritesModel";
 import { StudioTab } from "@shared/ui";
-import { Folder, FolderHeart, Wand2 } from "lucide-react";
+import { Folder, FolderHeart, Image, Wand2 } from "lucide-react";
 import React, { useEffect, useMemo } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
 
 const TABS: Array<{ id: GalleryFolder; label: string; icon: typeof Folder }> = [
   { id: "all", label: "Фото", icon: Folder },
+  { id: "unprocessed", label: "Необработано", icon: Image },
   { id: "processed", label: "Обработано", icon: Wand2 },
   { id: "favorites", label: "Лучшие", icon: FolderHeart },
 ];

@@ -27,6 +27,10 @@ assert.deepEqual(
   galleryPhotos(photos, "processed").map((p) => p.id),
   ["a", "c"]
 );
+assert.deepEqual(
+  galleryPhotos(photos, "unprocessed").map((p) => p.id),
+  ["b", "d"]
+);
 
 // existing folders keep their behavior
 assert.deepEqual(
@@ -44,12 +48,17 @@ assert.deepEqual(
   galleryPhotos(afterProcess, "processed").map((p) => p.id),
   ["a", "b", "c"]
 );
+assert.deepEqual(galleryPhotos(afterProcess, "unprocessed").map((p) => p.id), ["d"]);
 
 // reactive: restoring originals clears processedPath and removes the photo from the tab
 const afterRestore = photos.map((p) => (p.id === "a" ? { ...p, processedPath: undefined } : p));
 assert.deepEqual(
   galleryPhotos(afterRestore, "processed").map((p) => p.id),
   ["c"]
+);
+assert.deepEqual(
+  galleryPhotos(afterRestore, "unprocessed").map((p) => p.id),
+  ["a", "b", "d"]
 );
 
 // selection validity: switching to a folder keeps only visible selection

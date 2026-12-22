@@ -1,6 +1,6 @@
 import type { AdjustmentRecipe, PhotoItem, ToolModule } from "@shared/types";
 
-export type GalleryFolder = "all" | "favorites" | "processed";
+export type GalleryFolder = "all" | "favorites" | "processed" | "unprocessed";
 
 export interface GallerySelection {
   activePhotoId: string | null;
@@ -19,6 +19,7 @@ export const photoFavoritesModule = {
 export function galleryPhotos(photos: PhotoItem[], folder: GalleryFolder) {
   if (folder === "favorites") return photos.filter((photo) => photo.liked);
   if (folder === "processed") return photos.filter((photo) => Boolean(photo.processedPath));
+  if (folder === "unprocessed") return photos.filter((photo) => !photo.processedPath);
   return photos;
 }
 
