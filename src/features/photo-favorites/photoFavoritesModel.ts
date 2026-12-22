@@ -71,7 +71,11 @@ export function indexFavoriteRecipes(
     } else if (recipe) {
       const modules = { ...recipe.modules };
       delete modules[moduleId];
-      if (recipe.macroChain?.length || Object.keys(modules).length) {
+      if (
+        recipe.macroChain?.length ||
+        recipe.templateChain?.length ||
+        Object.keys(modules).length
+      ) {
         recipes[id] = { ...recipe, modules };
       }
     }

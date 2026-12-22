@@ -87,3 +87,5 @@ assert.deepEqual(updateMeituTemplateAppearance(milk.id, appearance, storage), [
 ]);
 
 console.log("Meitu template bindings: OK");
+
+await import("./test-project-native-templates.mjs");

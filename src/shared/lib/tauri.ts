@@ -209,13 +209,24 @@ export const cleanupMeituProjectStorage = (projectWorkers: number[]) =>
     projectWorkers,
   });
 
+export interface ProjectTemplatePhotoIdentity {
+  projectId: string;
+  photoId: string;
+}
+
+export interface ProjectTemplatePhotoRequest extends ProjectTemplatePhotoIdentity {
+  runId: string;
+  templateNames: string[];
+}
+
 export const openProjectPhotoInMeitu = (
   path: string,
   projectWorker: number,
   benchmarkWarmObservation?: boolean,
   benchmarkColdObservation?: boolean,
   benchmarkJobId?: number,
-  prefetchJob?: PrefetchPhotoRequest
+  prefetchJob?: PrefetchPhotoRequest,
+  projectTemplate?: ProjectTemplatePhotoRequest
 ) =>
   loggedInvoke<MeituProcessResult>("open_photo_in_meitu", {
     path,
@@ -225,6 +236,7 @@ export const openProjectPhotoInMeitu = (
     ...(benchmarkColdObservation ? { benchmarkColdObservation } : {}),
     ...(benchmarkJobId === undefined ? {} : { benchmarkJobId }),
     prefetchJob,
+    projectTemplate,
   });
 
 export async function applyMeituAuto(params: MeituAutoParams): Promise<MeituProcessResult> {
@@ -270,6 +282,21 @@ export const applyMeituTemplate = (
     prefetchNext,
   });
 };
+
+export const applyProjectMeituTemplate = (
+  templateName: string,
+  runId: string,
+  projectTemplatePhoto: ProjectTemplatePhotoIdentity,
+  onProgress?: (progress: MeituTemplateNavigationProgress) => void
+) =>
+  loggedInvoke<MeituTemplateProbe>("inspect_meitu_template", {
+    templateName,
+    runId,
+    projectTemplatePhoto,
+    apply: true,
+    workerId: 0,
+    navigationProgress: new Channel<MeituTemplateNavigationProgress>(onProgress),
+  });
 
 export async function saveMeituPhoto(
   projectScenario = false,

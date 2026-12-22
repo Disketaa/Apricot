@@ -146,6 +146,48 @@ fn read(id: &str) -> Result<Project, String> {
     let data = fs::read(dir(id)?.join("project.json")).map_err(|e| e.to_string())?;
     serde_json::from_slice(&data).map_err(|e| e.to_string())
 }
+/// Resolve the original from authoritative project metadata, never from a template IPC path.
+pub(super) fn pin_project_original(
+    project_id: &str,
+    photo_id: &str,
+) -> Result<(PathBuf, fs::File), String> {
+    let _guard = PROJECT_IO_LOCK.lock().map_err(|error| error.to_string())?;
+    checked_project_dir(project_id)?;
+    let project = read(project_id)?;
+    if project.id != project_id {
+        return Err("Meitu: project metadata identity mismatch".into());
+    }
+    let mut matching = project.photos.iter().filter(|photo| photo.id == photo_id);
+    let original = &matching
+        .next()
+        .ok_or("Meitu: project photo not found")?
+        .original;
+    if matching.next().is_some() {
+        return Err("Meitu: ambiguous project photo identity".into());
+    }
+    let path = fs::canonicalize(dir(project_id)?.join(original))
+        .map_err(|error| format!("Meitu: project original unavailable: {error}"))?;
+    let mut options = fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Read-only pin prevents replacement or writes between decoding the
+        // reference and ADB reading the same original.
+        options.share_mode(1);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|error| format!("Meitu: project original unavailable: {error}"))?;
+    if !file
+        .metadata()
+        .is_ok_and(|metadata| metadata.is_file() && metadata.len() > 0)
+    {
+        return Err("Meitu: project original is not a nonempty file".into());
+    }
+    Ok((path, file))
+}
+
 fn write(p: &Project) -> Result<(), String> {
     write_project(&dir(&p.id)?, p)
 }

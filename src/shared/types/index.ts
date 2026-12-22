@@ -1,3 +1,4 @@
+import type { MeituTemplateBinding } from "@features/meitu-templates/templateBindings";
 import type { ProjectMacroChain } from "@features/project-macros/projectMacroModel";
 
 export type ViewMode = "after" | "before" | "split";
@@ -19,6 +20,7 @@ export interface AdjustmentRecipe {
   version: number;
   modules: Record<string, Record<string, number | boolean | string>>;
   macroChain?: ProjectMacroChain;
+  templateChain?: MeituTemplateBinding[];
 }
 
 export type ToolControlSchema =

@@ -178,7 +178,7 @@ impl MarkerEvidence {
     }
 }
 
-const MAX_TITLE_BYTES: usize = 1024;
+pub(super) const MAX_TITLE_BYTES: usize = 1024;
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -1028,7 +1028,7 @@ impl Probe<'_> {
         competitors: &[SampledReference],
         frame_cursor: u64,
         prefetch_started: impl FnOnce() -> Option<super::photo_prefetch::ApplyOverlap>,
-    ) -> Result<TemplateApplication, String> {
+    ) -> Result<(TemplateApplication, SampledReference, u64), String> {
         let matching = |card: &TemplateCard, candidate: &TemplateCard| {
             card.bounds == candidate.bounds && !candidate.applied && !candidate.processing
         };
@@ -1206,7 +1206,7 @@ impl Probe<'_> {
         // Check the marker first, then verify the latest post-tap image.
         let mut post_frames = FrameEvidence::default();
         let mut changed_sample: Option<(FrameObservation, PhotoSample)> = None;
-        let mean_delta = loop {
+        let (mean_delta, verified_reference, verified_cursor) = loop {
             if post_started.elapsed() >= STAGE_TIMEOUT {
                 let error = format!(
                     "Маркер подтверждён ({marker_ms} мс), но стабильное изменение эталона не подтверждено (cursor={before_tap}; {post_frames:?}). Экспорт не запущен"
@@ -1237,7 +1237,12 @@ impl Probe<'_> {
                         observed.stable_with(*prior)
                             && delta(pixels, &sample) <= MAX_STABILITY_DELTA
                     }) {
-                        break change;
+                        let [l, t, r, b] = baseline_roi;
+                        break (
+                            change,
+                            SampledReference(r - l, b - t, sample),
+                            observed.acquired,
+                        );
                     }
                     changed_sample = Some((observed, sample));
                 } else {
@@ -1251,13 +1256,17 @@ impl Probe<'_> {
             "[template.frames] display_id={} stage=post elapsed_ms={settled_ms} cursor={before_tap} {post_frames:?}",
             self.target.0
         );
-        Ok(TemplateApplication {
-            baseline_ms,
-            settled_ms,
-            marker_ms,
-            roi: baseline_roi,
-            mean_delta,
-        })
+        Ok((
+            TemplateApplication {
+                baseline_ms,
+                settled_ms,
+                marker_ms,
+                roi: baseline_roi,
+                mean_delta,
+            },
+            verified_reference,
+            verified_cursor,
+        ))
     }
 }
 
@@ -1394,8 +1403,7 @@ fn valid_template_target(
         }
 }
 
-/// Benchmark only. Optional application is gated by fresh visual evidence.
-/// Save and export use the separate benchmark pipeline.
+/// Shared native template verifier. Save remains a separate, owner-gated command.
 #[tauri::command]
 #[allow(clippy::too_many_arguments)] // Preserve the existing IPC argument shape.
 pub async fn inspect_meitu_template(
@@ -1407,6 +1415,7 @@ pub async fn inspect_meitu_template(
     job_id: Option<usize>,
     navigation_progress: tauri::ipc::Channel<MeituTemplateNavigationProgress>,
     prefetch_next: Option<super::PrefetchPhotoRequest>,
+    project_template_photo: Option<super::project_templates::ProjectTemplatePhotoIdentity>,
 ) -> Result<MeituTemplateProbe, String> {
     if template_name.trim().is_empty() || template_name.len() > MAX_TITLE_BYTES {
         return Err("Meitu: недопустимое имя шаблона".into());
@@ -1427,8 +1436,24 @@ pub async fn inspect_meitu_template(
         if !valid_template_target(worker::index(), worker::user(), target.0, target.1, apply) {
             return Err("Meitu: недопустимый профиль или виртуальный дисплей для шаблона".into());
         }
-        let binding = {
-            let batch = project_batch().lock().map_err(|e| e.to_string())?;
+        if project_template_photo.is_some() && (!apply || worker::index() != 0 || job_id.is_some() || prefetch_next.is_some()) {
+            return Err("Meitu: Project native template must use its single opened project photo".into());
+        }
+        if project_template_photo.is_some() {
+            super::android_animations::ensure_owner(&run_id)?;
+        }
+        let (binding, project_step) = {
+            let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
+            let project_step = match (&project_template_photo, &batch.project_template_photo) {
+                (None, None) => None,
+                (Some(identity), Some(_)) => {
+                    let super::ProjectBatch { inputs, project_template_photo, .. } = &mut *batch;
+                    let owner = project_template_photo.as_mut().ok_or("Meitu: project original binding disappeared")?;
+                    Some(owner.begin(identity, &run_id, &template_name, &target, inputs.last().map(String::as_str))?)
+                }
+                _ => return Err("Meitu: Project template is not bound to this editor".into()),
+            };
+            let benchmark =
             if let Some(binding) = &batch.benchmark_photo {
                 if !apply || !binding.for_apply(&run_id, worker::index(), &target) {
                     return Err("Meitu: distinct benchmark input is not bound to this run".into());
@@ -1436,7 +1461,8 @@ pub async fn inspect_meitu_template(
                 Some((binding.key.clone(), binding.reference.clone()))
             } else {
                 None
-            }
+            };
+            (benchmark, project_step)
         };
         let diagnostic = match job_id.filter(|_| apply) {
             Some(job_id) => {
@@ -1449,7 +1475,7 @@ pub async fn inspect_meitu_template(
         };
         let replay = ActiveReplay::start(Some(run_id.clone()))?;
         // Decode in parallel with navigation. The first baseline joins via LazyLock.
-        if apply && binding.is_none() && std::sync::LazyLock::get(&REFERENCE).is_none() {
+        if apply && binding.is_none() && project_step.is_none() && std::sync::LazyLock::get(&REFERENCE).is_none() {
             drop(tauri::async_runtime::spawn_blocking(|| {
                 std::sync::LazyLock::force(&REFERENCE);
             }));
@@ -1472,7 +1498,18 @@ pub async fn inspect_meitu_template(
                 resolved: |()| ("retouch-panel", None),
             },
             &navigation_progress,
-            retouch_navigation,
+            |xml| {
+                if project_step.as_ref().is_some_and(|step| step.is_continuation()) {
+                    match navigation_window(xml, EDITOR_FRAME)? {
+                        // Do not toggle a still-open carousel. The next phase
+                        // still proves the exact card in fresh scoped XML.
+                        NavigationWindow::CarouselCandidate => return Ok(RapidNavigation::Reached(())),
+                        NavigationWindow::EmptyTemplatePanel => return Err(MatchError::TemplatePanelEmpty),
+                        _ => {}
+                    }
+                }
+                retouch_navigation(xml)
+            },
         )?;
         let _ = navigation_progress.send(MeituTemplateNavigationProgress::Stage {
             stage: MeituTemplateNavigationStage::OpeningTemplates,
@@ -1498,14 +1535,15 @@ pub async fn inspect_meitu_template(
             return Err("Meitu: карточка находится вне виртуального дисплея".into());
         }
         let application = if apply {
-            let (source, competitors, cursor) = match &binding {
-                Some((key, references)) => (&references.expected, references.competitors.as_slice(), key.frame_cursor),
-                None => (REFERENCE.as_ref().map_err(Clone::clone)?, &[][..], 0),
+            let (source, competitors, cursor) = match (&binding, &project_step) {
+                (_, Some(step)) => (&step.source, &[][..], step.cursor),
+                (Some((key, references)), None) => (&references.expected, references.competitors.as_slice(), key.frame_cursor),
+                (None, None) => (REFERENCE.as_ref().map_err(Clone::clone)?, &[][..], 0),
             };
             let _ = navigation_progress.send(MeituTemplateNavigationProgress::Stage {
                 stage: MeituTemplateNavigationStage::Applying,
             });
-            let verified = probe.verify_application(&template_name, &card, source, competitors, cursor, || {
+            let (verified, next_reference, next_cursor) = probe.verify_application(&template_name, &card, source, competitors, cursor, || {
                 if replay.cancelled() {
                     return None;
                 }
@@ -1515,6 +1553,13 @@ pub async fn inspect_meitu_template(
                 probe.check()?;
                 let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
                 batch.benchmark_photo.as_mut().ok_or("Meitu: benchmark input was replaced")?.verify(&key)?;
+            }
+            if let Some(step) = project_step {
+                probe.check()?;
+                let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
+                let super::ProjectBatch { inputs, project_template_photo, .. } = &mut *batch;
+                project_template_photo.as_mut().ok_or("Meitu: project original was replaced")?
+                    .complete(step, &probe.target, inputs.last().map(String::as_str), next_reference, next_cursor)?;
             }
             Some(verified)
         } else {

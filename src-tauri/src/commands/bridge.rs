@@ -5,6 +5,9 @@ pub(crate) mod meitu_template_probe;
 #[path = "meitu_photo_prefetch.rs"]
 mod photo_prefetch;
 use photo_prefetch::{PrefetchPhotoRequest, PrefetchReport};
+#[path = "meitu_project_templates.rs"]
+mod project_templates;
+use project_templates::{ProjectTemplateBinding, ProjectTemplatePhotoRequest};
 
 use super::android_animations;
 use super::meitu_display::{ObservationRequest, ObservationResponse};
@@ -1155,6 +1158,7 @@ enum ProjectEditorPhase {
 #[derive(Default)]
 struct ProjectBatch {
     benchmark_photo: Option<meitu_benchmark_inputs::BenchmarkPhotoBinding>,
+    project_template_photo: Option<ProjectTemplateBinding>,
     prefetch_editor: Option<PrefetchPhotoRequest>,
     // One-use evidence for an experimentally retained Album task, never durable.
     benchmark_confirmed: Option<meitu_benchmark_inputs::BenchmarkPhotoKey>,
@@ -1244,6 +1248,7 @@ impl ProjectBatch {
         self.benchmark_confirmed = None;
         self.benchmark_initial_display = None;
         self.prefetch_editor = None;
+        self.project_template_photo = None;
         self.runtime_save_proof = None;
         self.phase = ProjectEditorPhase::NewEditorOpening;
         Ok(())
@@ -1263,6 +1268,7 @@ impl ProjectBatch {
         // warm open must navigate back to the home screen first.
         self.phase = ProjectEditorPhase::PreviousEditor;
         self.benchmark_photo = None;
+        self.project_template_photo = None;
         self.benchmark_confirmed = None;
         self.benchmark_initial_display = None;
         self.confirmed_exports += 1;
@@ -1304,6 +1310,7 @@ impl ProjectBatch {
 const fn empty_batch() -> std::sync::Mutex<ProjectBatch> {
     std::sync::Mutex::new(ProjectBatch {
         benchmark_photo: None,
+        project_template_photo: None,
         prefetch_editor: None,
         benchmark_confirmed: None,
         benchmark_initial_display: None,
@@ -1510,6 +1517,7 @@ fn prepare_project_session_with_cleanup(
         batch.phase = ProjectEditorPhase::Home;
         batch.confirmed_exports = 0;
         batch.benchmark_photo = None;
+        batch.project_template_photo = None;
         batch.benchmark_confirmed = None;
         batch.benchmark_initial_display = None;
         batch.recovery_used = false;
@@ -2226,6 +2234,12 @@ pub async fn recover_meitu_project_open(
                 batch.begin_cold_recovery()?;
             }
         }
+        {
+            let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
+            if let Some(binding) = batch.project_template_photo.as_mut() {
+                binding.cancel(None);
+            }
+        }
         let started = Instant::now();
         force_stop_meitu().map_err(project_command_error)?;
         // Cold recovery is the only path that clears session working data:
@@ -2237,6 +2251,7 @@ pub async fn recover_meitu_project_open(
         {
             let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
             batch.phase = ProjectEditorPhase::Home;
+            batch.project_template_photo = None;
             if photo_retry {
                 // The post-retry recovery prepares the next photo; the
                 // initial photo recovery keeps its one-restart guard set.
@@ -4895,6 +4910,14 @@ fn export_scenario_photo(
         if batch.phase != ProjectEditorPhase::EditorActive {
             return Err("Meitu: editor opening has not completed".into());
         }
+        if let Some(binding) = &batch.project_template_photo
+            && (diagnostic.is_some()
+                || !hierarchy_target().as_ref().is_some_and(|target| {
+                    binding.can_export(target, batch.inputs.last().map(String::as_str))
+                }))
+        {
+            return Err("Meitu: project output has no verified complete template chain".into());
+        }
         // The probe has already checked the run, worker and active input.
         // Only its diagnostic destination can bypass the template proof.
         if diagnostic.is_none()
@@ -5472,6 +5495,7 @@ pub async fn open_photo_in_meitu(
     benchmark_cold_observation: Option<bool>,
     benchmark_job_id: Option<usize>,
     prefetch_job: Option<PrefetchPhotoRequest>,
+    project_template: Option<ProjectTemplatePhotoRequest>,
 ) -> Result<MeituProcessResult, String> {
     let project_scenario = project_scenario.unwrap_or(false);
     let small = calibration.unwrap_or(false) || project_scenario;
@@ -5520,6 +5544,21 @@ pub async fn open_photo_in_meitu(
             android_animations::ensure_owner(&request.queue_id)?;
             photo_prefetch::ensure_not_cancelled(request)?;
         }
+        let (project_native, source_pin) = if let Some(request) = project_template {
+            if !project_scenario || worker::index() != 0 || worker::user() != 0
+                || benchmark_input.is_some() || prefetch_job.is_some() || benchmark_job_id.is_some()
+                || benchmark_warm_observation == Some(true) || benchmark_cold_observation == Some(true)
+            {
+                return Err("Meitu: native project templates require the single project worker".into());
+            }
+            request.validate()?;
+            android_animations::ensure_owner(&request.run_id)?;
+            let (path, file) = crate::commands::projects::pin_project_original(
+                &request.project_id, &request.photo_id,
+            )?;
+            let reference = project_templates::decode_original(&file)?;
+            (Some((request, path, reference)), Some(file))
+        } else { (None, None) };
         let selected_benchmark = if let Some(request) = benchmark_input {
             if !project_scenario || worker::index() != 0 || worker::user() != 0 || !path.is_empty() {
                 return Err("Meitu: distinct benchmark inputs require worker 0 and no supplied path".into());
@@ -5532,10 +5571,14 @@ pub async fn open_photo_in_meitu(
             }
             None
         };
-        let path = selected_benchmark.as_ref().map_or_else(
-            || path,
-            |(_, stage, _)| stage.path.to_string_lossy().into_owned(),
-        );
+        let path = if let Some((_, original, _)) = &project_native {
+            original.to_string_lossy().into_owned()
+        } else {
+            selected_benchmark.as_ref().map_or_else(
+                || path,
+                |(_, stage, _)| stage.path.to_string_lossy().into_owned(),
+            )
+        };
         let open_started = Instant::now();
         let cold_owner = prepared_initial_display.filter(|owner| {
             benchmark_cold_observation == Some(true)
@@ -5616,9 +5659,10 @@ pub async fn open_photo_in_meitu(
         let prepared = match prepared {
             Some(prepared) => prepared,
             None => photo_prefetch::prepare_foreground(
-                &adb, source, project_scenario, selected_benchmark.is_some() || prefetch_job.is_some(),
+                &adb, source, project_scenario, selected_benchmark.is_some() || prefetch_job.is_some() || project_native.is_some(),
             )?,
         };
+        drop(source_pin);
         let remote_path = prepared.path;
         let content_uri = prepared.uri;
         let prepared_generation = prepared.generation;
@@ -5735,6 +5779,7 @@ pub async fn open_photo_in_meitu(
             }
             eprintln!("[readiness.observation] started acquired={}", observation.cursor);
         }
+        let mut project_binding_display = None;
         let mut warm_evidence = WarmReadyEvidence::default();
         let frame_baseline = if project_scenario {
             Some(match warm_observation.as_ref() {
@@ -5761,6 +5806,12 @@ pub async fn open_photo_in_meitu(
                 );
             }
             batch.begin_open()?;
+            if project_native.is_some() {
+                project_binding_display = hierarchy_target().filter(|target| target.0 != 0 && target.1 == 0);
+                if project_binding_display.is_none() {
+                    return Err("Meitu: no owner display generation for the project original".into());
+                }
+            }
             if let Some((request, _, reference)) = &selected_benchmark {
                 let display = hierarchy_target().ok_or("Meitu: no benchmark display lease")?;
                 if display.0 == 0 || display.1 != 0 {
@@ -6427,6 +6478,18 @@ pub async fn open_photo_in_meitu(
                 {
                     return Err("Meitu: benchmark display changed or did not publish a fresh frame".into());
                 }
+                if let Some((request, _, reference)) = project_native {
+                    let display = project_binding_display.ok_or("Meitu: project display lease was lost")?;
+                    let cursor = frame_baseline.ok_or("Meitu: no original project frame cursor")?;
+                    if hierarchy_target().as_ref() != Some(&display) || sequence <= cursor
+                        || batch.inputs.last() != Some(&remote_path)
+                    {
+                        return Err("Meitu: project editor did not publish a fresh frame for the staged original".into());
+                    }
+                    batch.project_template_photo = Some(ProjectTemplateBinding::new(
+                        request, display, remote_path.clone(), reference, cursor,
+                    ));
+                }
                 batch.phase = ProjectEditorPhase::EditorActive;
                 batch.prefetch_editor = prefetch_job;
                 // Previous photo inputs stay tracked but are NOT deleted on
@@ -7009,6 +7072,9 @@ fn cancel_meitu_replay_slots(
             if let Some(binding) = batch.benchmark_photo.as_mut() {
                 binding.cancel(run_id.as_deref());
             }
+            if let Some(binding) = batch.project_template_photo.as_mut() {
+                binding.cancel(run_id.as_deref());
+            }
             if batch
                 .benchmark_confirmed
                 .as_ref()
@@ -7062,10 +7128,11 @@ pub async fn replay_meitu_macro(
         };
         worker::require_profile()?;
         let _operation = worker::operation(&MEITU_OPERATION).try_lock().map_err(|_| "Meitu operation already in progress")?;
-        if project_worker.is_some()
-            && project_batch().lock().map_err(|e| e.to_string())?.benchmark_photo.is_some()
-        {
-            return Err("Meitu: scenario replay is disabled for a distinct benchmark editor".into());
+        if project_worker.is_some() {
+            let batch = project_batch().lock().map_err(|e| e.to_string())?;
+            if batch.benchmark_photo.is_some() || batch.project_template_photo.is_some() {
+                return Err("Meitu: scenario replay is disabled for a template-bound editor".into());
+            }
         }
         let _system = lock_system_operation(project_worker.is_none())?;
         if steps.is_empty() || steps.len() > 200 {

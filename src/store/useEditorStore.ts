@@ -1,3 +1,4 @@
+import type { MeituTemplateBinding } from "@features/meitu-templates/templateBindings";
 import {
   type GalleryFolder,
   galleryPhotos,
@@ -14,6 +15,12 @@ import {
   saveMacroRecipes,
   withMacroChain,
 } from "@features/project-macros/projectMacroModel";
+import {
+  EMPTY_TEMPLATE_CHAIN,
+  loadTemplateRecipes,
+  saveTemplateRecipes,
+  withTemplateChain,
+} from "@features/project-macros/projectTemplateModel";
 import type { MeituProgress } from "@shared/lib/tauri";
 import type { AdjustmentRecipe, PhotoItem, Project, ViewMode } from "@shared/types";
 import { create } from "zustand";
@@ -59,6 +66,11 @@ interface EditorState {
     update: (chain: ProjectMacroChain) => ProjectMacroChain
   ) => void;
   assignMacroChain: (sourcePhotoId: string, snapshot: ProjectMacroChain) => boolean;
+  updateTemplateChain: (
+    photoId: string,
+    update: (chain: MeituTemplateBinding[]) => MeituTemplateBinding[]
+  ) => void;
+  assignTemplateChain: (sourcePhotoId: string, snapshot: MeituTemplateBinding[]) => boolean;
   selectNextPhoto: () => void;
   selectPrevPhoto: () => void;
   setViewMode: (mode: ViewMode) => void;
@@ -98,6 +110,17 @@ export const useEditorStore = create<EditorState>((set, get) => {
     }
   };
 
+  const persistTemplateRecipes = (projectId: string, recipes: EditorState["recipes"]) => {
+    try {
+      saveTemplateRecipes(projectId, recipes);
+      set({ recipes });
+      return true;
+    } catch (error) {
+      get().addLog(`Не удалось сохранить шаблоны проекта: ${String(error)}`);
+      return false;
+    }
+  };
+
   return {
     project: null,
     setProject: (project) => {
@@ -112,6 +135,17 @@ export const useEditorStore = create<EditorState>((set, get) => {
           );
         } catch (error) {
           get().addLog(`Не удалось загрузить сценарии проекта: ${String(error)}`);
+        }
+      }
+      if (project) {
+        try {
+          recipes = loadTemplateRecipes(
+            project.id,
+            photos.map((photo) => photo.id),
+            recipes
+          );
+        } catch (error) {
+          get().addLog(`Не удалось загрузить шаблоны проекта: ${String(error)}`);
         }
       }
       set({
@@ -255,6 +289,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
       });
       if (Object.keys(state.recipes).some((id) => !ids.has(id))) {
         saveRecipes(project.id, recipes);
+        persistTemplateRecipes(project.id, recipes);
       }
       return imported.length;
     },
@@ -279,6 +314,32 @@ export const useEditorStore = create<EditorState>((set, get) => {
       }
       if (!saveRecipes(project.id, next)) return false;
       get().addLog(`Сценарии сохранены для фото: ${selectedPhotoIds.length}`);
+      return true;
+    },
+    updateTemplateChain: (photoId, update) => {
+      const { project, photos, recipes, isProcessing } = get();
+      if (!project || isProcessing || !photos.some((photo) => photo.id === photoId)) return;
+      const existing = recipes[photoId];
+      const chain = update(existing?.templateChain ?? EMPTY_TEMPLATE_CHAIN);
+      persistTemplateRecipes(project.id, {
+        ...recipes,
+        [photoId]: withTemplateChain(photoId, existing, chain),
+      });
+    },
+    assignTemplateChain: (sourcePhotoId, chain) => {
+      const { project, photos, recipes, selectedPhotoIds } = get();
+      if (!project || !photos.some((photo) => photo.id === sourcePhotoId)) return false;
+      if (!selectedPhotoIds.length || !chain.length) return false;
+      const next = {
+        ...recipes,
+        [sourcePhotoId]: withTemplateChain(sourcePhotoId, recipes[sourcePhotoId], chain),
+      };
+      for (const id of selectedPhotoIds) {
+        if (id === sourcePhotoId) continue;
+        next[id] = withTemplateChain(id, recipes[id], chain);
+      }
+      if (!persistTemplateRecipes(project.id, next)) return false;
+      get().addLog(`Шаблоны сохранены для фото: ${selectedPhotoIds.length}`);
       return true;
     },
     selectNextPhoto: () =>

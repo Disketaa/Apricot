@@ -4,11 +4,12 @@ import { useRef, useState } from "react";
 import { useEditorStore } from "@/store/useEditorStore";
 
 import {
-  appliedChainSignature,
-  canApplyProjectMacroChain,
-  EMPTY_MACRO_CHAIN,
-} from "./projectMacroModel";
-import { runProjectScenarios } from "./runProjectScenarios";
+  appliedTemplateChainSignature,
+  canApplyProjectTemplateChain,
+  EMPTY_TEMPLATE_CHAIN,
+  resolveProjectTemplateChain,
+} from "./projectTemplateModel";
+import { runProjectTemplates } from "./runProjectScenarios";
 
 export function ProjectApplyAction() {
   const batchAbort = useRef<AbortController | null>(null);
@@ -20,15 +21,25 @@ export function ProjectApplyAction() {
   const isProcessing = useEditorStore((state) => state.isProcessing);
   const isUpdatingPhotos = useEditorStore((state) => state.isUpdatingPhotos);
   const chain = useEditorStore(
-    (state) => (activePhotoId && state.recipes[activePhotoId]?.macroChain) || EMPTY_MACRO_CHAIN
+    (state) =>
+      (activePhotoId && state.recipes[activePhotoId]?.templateChain) || EMPTY_TEMPLATE_CHAIN
   );
-  const signature = chain.length ? appliedChainSignature(chain) : "";
+  let chainAvailable = false;
+  if (chain.length) {
+    try {
+      resolveProjectTemplateChain(chain);
+      chainAvailable = true;
+    } catch {
+      // A stale native binding must be removed or selected again.
+    }
+  }
+  const signature = chainAvailable ? appliedTemplateChainSignature(chain) : "";
   const hasEligiblePhoto = photos.some(
-    (photo) => selectedIds.includes(photo.id) && canApplyProjectMacroChain(photo, signature)
+    (photo) => selectedIds.includes(photo.id) && canApplyProjectTemplateChain(photo, signature)
   );
   const canApply =
     activePhotoId !== null &&
-    chain.length > 0 &&
+    chainAvailable &&
     hasEligiblePhoto &&
     !isProcessing &&
     !isUpdatingPhotos;
@@ -40,9 +51,11 @@ export function ProjectApplyAction() {
         <StudioButton
           label={stopping ? "Остановить" : "Применить"}
           description={
-            hasEligiblePhoto
-              ? "Запустить выбранные сценарии и сохранить результаты"
-              : "Сценарии уже применены к выбранным фото"
+            !chainAvailable
+              ? "Выберите доступные шаблоны"
+              : hasEligiblePhoto
+                ? "Применить выбранные шаблоны и сохранить результаты"
+                : "Шаблоны уже применены к выбранным фото"
           }
           variant={stopping ? "destructive" : "secondary"}
           accent="apricot"
@@ -58,9 +71,9 @@ export function ProjectApplyAction() {
             batchAbort.current = controller;
             setStarting(true);
             try {
-              await runProjectScenarios(activePhotoId, 1, controller.signal, () => undefined);
+              await runProjectTemplates(activePhotoId, controller.signal);
             } catch {
-              // Ошибка обработки не выводится в хотбар.
+              // Processing errors are reported through the existing diagnostics.
             } finally {
               batchAbort.current = null;
               setStarting(false);

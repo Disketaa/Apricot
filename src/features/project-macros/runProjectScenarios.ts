@@ -1,5 +1,6 @@
 import { enabledSteps, loadMacros } from "@features/meitu/macroModel";
 import {
+  applyProjectMeituTemplate,
   cancelMeituReplay,
   cleanupMeituProjectStorage,
   confirmMeituProjectExport,
@@ -9,6 +10,7 @@ import {
   notifyProcessingTerminal,
   prepareMeituProjectBatch,
   type ProcessingNotificationReason,
+  type ProjectTemplatePhotoRequest,
   recoverMeituProjectRuntime,
   replayMeituMacro,
   reserveAndroidAnimationBatch,
@@ -44,6 +46,11 @@ import {
   instantiateMacro,
 } from "./projectMacroModel";
 import {
+  appliedTemplateChainSignature,
+  canApplyProjectTemplateChain,
+  resolveProjectTemplateChain,
+} from "./projectTemplateModel";
+import {
   createWorkerQueue,
   preparedProjectWorkers,
   runQueuedWorker,
@@ -68,11 +75,28 @@ function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);
 }
 
-export async function runProjectScenarios(
+export function runProjectScenarios(
   sourcePhotoId: string,
   workerCount: number,
   signal: AbortSignal,
   reportActiveWorkers: (count: number) => void
+): Promise<ProjectRunResult> {
+  return runProjectChain(sourcePhotoId, workerCount, signal, reportActiveWorkers, "scenario");
+}
+
+export function runProjectTemplates(
+  sourcePhotoId: string,
+  signal: AbortSignal
+): Promise<ProjectRunResult> {
+  return runProjectChain(sourcePhotoId, 1, signal, () => undefined, "template");
+}
+
+async function runProjectChain(
+  sourcePhotoId: string,
+  workerCount: number,
+  signal: AbortSignal,
+  reportActiveWorkers: (count: number) => void,
+  kind: "scenario" | "template"
 ): Promise<ProjectRunResult> {
   const {
     project,
@@ -82,6 +106,7 @@ export async function runProjectScenarios(
     isProcessing,
     isUpdatingPhotos,
     assignMacroChain,
+    assignTemplateChain,
     setProcessing,
     setProgress,
     setViewMode,
@@ -93,13 +118,29 @@ export async function runProjectScenarios(
     throw new Error("Сейчас нельзя запустить обработку проекта.");
   }
   const selectedPhotos = photos.filter((photo) => selectedPhotoIds.includes(photo.id));
-  const savedScenarios = new Map(loadMacros().map((scenario) => [scenario.id, scenario]));
-  const snapshot = (recipes[sourcePhotoId]?.macroChain ?? []).map((entry) => {
+  const recipe = recipes[sourcePhotoId];
+  const templateChain = recipe?.templateChain ?? [];
+  const templates =
+    kind === "template"
+      ? templateChain.length
+        ? resolveProjectTemplateChain(templateChain)
+        : []
+      : undefined;
+  const savedScenarios = new Map(
+    kind === "scenario" ? loadMacros().map((scenario) => [scenario.id, scenario]) : []
+  );
+  const snapshot = (kind === "scenario" ? (recipe?.macroChain ?? []) : []).map((entry) => {
     const saved = savedScenarios.get(entry.sourceMacroId);
     return saved ? instantiateMacro(saved, entry.sourceMacroId, entry.id) : entry;
   });
-  const signature = appliedChainSignature(snapshot);
-  const targets = selectedPhotos.filter((photo) => canApplyProjectMacroChain(photo, signature));
+  const signature = templates
+    ? appliedTemplateChainSignature(templates)
+    : appliedChainSignature(snapshot);
+  const targets = selectedPhotos.filter((photo) =>
+    templates
+      ? canApplyProjectTemplateChain(photo, signature)
+      : canApplyProjectMacroChain(photo, signature)
+  );
   const scenarios = snapshot.map((scenario) => {
     const steps = enabledSteps(scenario);
     // Include input and ADB overhead in addition to the recorded delay.
@@ -111,11 +152,17 @@ export async function runProjectScenarios(
     }, 0);
     return { ...scenario, steps, plannedMs };
   });
-  if (!selectedPhotos.length || !scenarios.length) {
-    throw new Error("Выберите фотографии и сценарии.");
+  if (!selectedPhotos.length || !(templates?.length ?? scenarios.length)) {
+    throw new Error(
+      templates ? "Выберите фотографии и шаблоны." : "Выберите фотографии и сценарии."
+    );
   }
   if (!targets.length) {
-    throw new Error("Эти сценарии уже применены к выбранным фото.");
+    throw new Error(
+      templates
+        ? "Все шаблоны уже применены к выбранным фото."
+        : "Эти сценарии уже применены к выбранным фото."
+    );
   }
   for (const scenario of scenarios) {
     if (!scenario.steps.length || scenario.steps.length > 200) {
@@ -125,8 +172,15 @@ export async function runProjectScenarios(
       throw new Error(`«${scenario.name}»: запишите сценарий в редакторе.`);
     }
   }
-  if (!assignMacroChain(sourcePhotoId, snapshot)) {
-    throw new Error("Не удалось сохранить сценарии для выбранных фото.");
+  const assigned = templates
+    ? assignTemplateChain(sourcePhotoId, templates)
+    : assignMacroChain(sourcePhotoId, snapshot);
+  if (!assigned) {
+    throw new Error(
+      templates
+        ? "Не удалось сохранить шаблоны для выбранных фото."
+        : "Не удалось сохранить сценарии для выбранных фото."
+    );
   }
 
   const total = targets.length;
@@ -134,7 +188,9 @@ export async function runProjectScenarios(
   // Opening Meitu and exporting each result also take time outside the macro.
   const requestedWorkers = Number.isFinite(workerCount) ? Math.floor(workerCount) : 1;
   const workerLimit = Math.min(Math.max(1, requestedWorkers), MAX_MEITU_WORKERS, 3, total);
-  const estimatedEndAt = Date.now() + Math.ceil(total / workerLimit) * (plannedMs + 23_000);
+  const estimatedEndAt = templates
+    ? undefined
+    : Date.now() + Math.ceil(total / workerLimit) * (plannedMs + 23_000);
   const targetIds = targets.map((photo) => photo.id);
   const pendingIds = new Set(targetIds);
   const activePhotos = new Map<number, string>();
@@ -150,7 +206,7 @@ export async function runProjectScenarios(
   const startedWorkers: number[] = [];
   const animationRunId = `project-${crypto.randomUUID()}`;
   const prefetchTap =
-    workerLimit === 1 && total > 1 ? uniquePrefetchResultStep(scenarios) : undefined;
+    !templates && workerLimit === 1 && total > 1 ? uniquePrefetchResultStep(scenarios) : undefined;
   const plannedPrefetchJobs = prefetchTap
     ? prefetchJobs(
         animationRunId,
@@ -174,7 +230,8 @@ export async function runProjectScenarios(
   const startedAt = performance.now();
   const diagnostics = import.meta.env.DEV
     ? startDiagnostics(
-        scenarios.map((scenario) => scenario.name),
+        templates?.map((template) => template.meituName) ??
+          scenarios.map((scenario) => scenario.name),
         workerLimit,
         total
       )
@@ -225,6 +282,14 @@ export async function runProjectScenarios(
     context.stage = "open";
     const previousOpens = workerOpenCounts.get(worker) ?? 0;
     const openingStarted = performance.now();
+    const projectTemplate: ProjectTemplatePhotoRequest | undefined = templates
+      ? {
+          runId: animationRunId,
+          projectId: project.id,
+          photoId: photo.id,
+          templateNames: templates.map((template) => template.meituName),
+        }
+      : undefined;
     const opened = await openProjectPhotoWithRecovery(
       photo.path,
       worker,
@@ -232,7 +297,7 @@ export async function runProjectScenarios(
       signal,
       (reason, detail) =>
         addLog(`[worker] worker_id=${worker} recovery_reason=${reason} ${detail}`),
-      { recover: false, prefetchJob: plannedPrefetchJobs[job] }
+      { recover: false, prefetchJob: plannedPrefetchJobs[job], projectTemplate }
     );
     workerOpenCounts.set(worker, previousOpens + 1);
     addLog(
@@ -242,7 +307,30 @@ export async function runProjectScenarios(
     if (opened.prefetch) addLog(prefetchLog(opened.prefetch));
     if (signal.aborted || runtimeFailed) return false;
 
-    context.stage = "replay";
+    context.stage = templates ? "template application" : "replay";
+    if (templates) {
+      for (const [index, template] of templates.entries()) {
+        if (signal.aborted || runtimeFailed) return false;
+        setProgress({
+          stage: template.meituName,
+          percent: 48 + Math.floor((44 * index) / templates.length),
+          etaSeconds: 0,
+          determinate: true,
+        });
+        if (diagnostics) diagnostics.workers[worker].scenario = template.meituName;
+        const proof = await applyProjectMeituTemplate(template.meituName, animationRunId, {
+          projectId: project.id,
+          photoId: photo.id,
+        });
+        if (signal.aborted) return false;
+        if (!proof.application)
+          throw new Error(`Meitu не подтвердил применение шаблона «${template.meituName}».`);
+        addLog(
+          `[template] photo=${photo.name} index=${index + 1}/${templates.length} display_id=${proof.displayId} marker_ms=${proof.application.markerMs}`
+        );
+      }
+    }
+
     let completedMs = 0;
     for (const [scenarioIndex, scenario] of scenarios.entries()) {
       if (signal.aborted || runtimeFailed) return false;
@@ -332,7 +420,9 @@ export async function runProjectScenarios(
           } catch (error) {
             lastAttemptError = error;
             const scenario =
-              context.stage === "replay" ? diagnostics?.workers[worker].scenario : "";
+              context.stage === "replay" || context.stage === "template application"
+                ? diagnostics?.workers[worker].scenario
+                : "";
             diagnostics?.note(
               `worker_id=${worker} photo=${photo.name} attempt=${attemptNumber} stage=${context.stage} ${scenario || ""} error=${errorMessage(error)}`
             );
@@ -393,7 +483,10 @@ export async function runProjectScenarios(
       const lostRuntime =
         isProjectRuntimeLoss(result.photoError) || isProjectRuntimeLoss(result.error);
       const beforeExport =
-        !context.hostStored && (context.stage === "open" || context.stage === "replay");
+        !context.hostStored &&
+        (context.stage === "open" ||
+          context.stage === "replay" ||
+          context.stage === "template application");
       if (
         lostRuntime &&
         workerLimit === 1 &&
@@ -507,6 +600,12 @@ export async function runProjectScenarios(
     }
   };
 
+  const cancelScopedRun = () => {
+    void cancelMeituReplay({ runId: animationRunId }).catch((error: unknown) =>
+      addLog(`[project] cancel: ${errorMessage(error)}`)
+    );
+  };
+  if (templates) signal.addEventListener("abort", cancelScopedRun, { once: true });
   try {
     const workerIds = globalWorkerIds;
     setProcessing(
@@ -572,12 +671,7 @@ export async function runProjectScenarios(
         etaSeconds: 0,
         determinate: false,
       });
-      const cancelRecovery = () => {
-        void cancelMeituReplay({ runId: animationRunId }).catch((error: unknown) =>
-          addLog(`[WSA recovery] cancel: ${errorMessage(error)}`)
-        );
-      };
-      signal.addEventListener("abort", cancelRecovery, { once: true });
+      if (!templates) signal.addEventListener("abort", cancelScopedRun, { once: true });
       addLog(`[WSA recovery] attempt=${attempt}/${MAX_RUNTIME_RECOVERY_ATTEMPTS}`);
       try {
         const recovery = await recoverMeituProjectRuntime(
@@ -613,7 +707,7 @@ export async function runProjectScenarios(
         );
         break;
       } finally {
-        signal.removeEventListener("abort", cancelRecovery);
+        if (!templates) signal.removeEventListener("abort", cancelScopedRun);
       }
       await runPendingPhotos();
     }
@@ -627,6 +721,7 @@ export async function runProjectScenarios(
     queueCrashed = true;
     throw error;
   } finally {
+    signal.removeEventListener("abort", cancelScopedRun);
     try {
       if (animationReserved) {
         for (const worker of startedWorkers.reverse()) {

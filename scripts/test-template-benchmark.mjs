@@ -16,6 +16,7 @@ const exports = {
   finishAndroidAnimationBatch: () => ops.finishAnimation(),
   finishMeituProjectBatch: (worker) => ops.finish(worker),
   applyMeituTemplate: (...args) => ops.inspect(...args),
+  applyProjectMeituTemplate: (...args) => ops.applyProject(...args),
   MAX_MEITU_WORKERS: 8,
   notifyProcessingTerminal: (outcome) => ops.notify(outcome),
   openMeituBenchmarkPhoto: (...args) => ops.openDistinct(...args),
@@ -40,7 +41,7 @@ globalThis[mockKey] = {
     openProjectPhotoWithRecovery: (...args) => ops.open(...args),
     recoverProjectPhotoSession: () => assert.fail("Unexpected ordinary worker recovery"),
   },
-  appearance: { resolveMacroAppearance: () => undefined },
+  appearance: { resolveMacroAppearance: () => undefined, MACRO_ICONS: {} },
 };
 const mocks = new Map([
   ["@shared/lib/tauri", "tauri"],
@@ -56,6 +57,12 @@ const hooks = registerHooks({
       const bindings = Object.keys(globalThis[mockKey][moduleName]).join(", ");
       const source = `export const { ${bindings} } = globalThis[Symbol.for("apricot.test.templateBenchmark")].${moduleName};`;
       return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
+    }
+    if (specifier === "@shared/tokens/studioAccent") {
+      return nextResolve(
+        new URL("../src/shared/tokens/studioAccent.ts", import.meta.url).href,
+        context
+      );
     }
     if (specifier.startsWith("@features/")) {
       const url = new URL(
@@ -83,7 +90,7 @@ const hooks = registerHooks({
   },
 });
 const { runBenchmark } = await import("../src/features/benchmark/runBenchmark.ts");
-const { runProjectScenarios } =
+const { runProjectScenarios, runProjectTemplates } =
   await import("../src/features/project-macros/runProjectScenarios.ts");
 hooks.deregister();
 delete globalThis[mockKey];
@@ -145,6 +152,7 @@ function reset() {
     finishAnimation: async () => {},
     releaseDistinct: async () => {},
     inspect: async () => assert.fail("Unexpected hierarchy probe"),
+    applyProject: async () => assert.fail("Unexpected native Projects template"),
     replay: async () => assert.fail("Unexpected macro replay"),
     prepare: async () => [],
     save: async (_project, worker) => ({ processedPath: `device-${worker}.jpg`, logs: [] }),
@@ -737,4 +745,137 @@ function setupProject() {
   }
 }
 
-console.log("Native template, scenario, prefetch and Projects runtime recovery tests passed");
+function setupNativeProject() {
+  const { sources, opened, saved, notifications } = setupProject();
+  const original = sources[0];
+  const chain = [
+    { id: "milk", meituName: "Молочный тон" },
+    { id: "test", meituName: "тест" },
+  ];
+  const names = chain.map((template) => template.meituName);
+  globalThis.localStorage = {
+    getItem: (key) =>
+      key === "apricot:meitu-template-bindings" ? JSON.stringify([...chain].reverse()) : null,
+  };
+  const editor = ops.getStore();
+  editor.selectedPhotoIds = [original];
+  editor.recipes[original].templateChain = chain;
+  editor.assignMacroChain = () => assert.fail("Do not write legacy macros in native mode");
+  editor.assignTemplateChain = (id, entries) => {
+    assert.equal(id, original);
+    assert.deepEqual(entries, chain);
+    return true;
+  };
+  const editorScopes = [];
+  let androidSaves = 0;
+  ops.open = async (path, worker, _warm, _signal, _recovered, options) => {
+    opened.push(path);
+    assert.equal(worker, 0);
+    assert.equal(options.prefetchJob, undefined);
+    const scope = options.projectTemplate;
+    assert.equal(scope.projectId, "project");
+    assert.equal(scope.photoId, original);
+    assert.deepEqual(scope.templateNames, names);
+    editorScopes.push(scope.runId);
+    return { readinessMs: null, logs: [] };
+  };
+  ops.save = async (_project, worker) => {
+    assert.equal(worker, 0);
+    androidSaves++;
+    return { processedPath: "android.jpg", logs: [] };
+  };
+  return {
+    original,
+    names,
+    opened,
+    saved,
+    notifications,
+    editorScopes,
+    androidSaves: () => androidSaves,
+    runNative: (signal = new AbortController().signal) => runProjectTemplates(original, signal),
+  };
+}
+
+{
+  const { original, names, opened, saved, notifications, editorScopes, androidSaves, runNative } =
+    setupNativeProject();
+  const applied = [];
+  ops.applyProject = async (name, runId, identity) => {
+    assert.deepEqual(identity, { projectId: "project", photoId: original });
+    assert.equal(runId, editorScopes[0]);
+    assert.equal(androidSaves(), 0, "Never export between cards in a photo chain");
+    applied.push(name);
+    return verifiedTemplate;
+  };
+  const result = await runNative();
+  assert.deepEqual(result.failures, []);
+  assert.deepEqual(opened, [original]);
+  assert.deepEqual(applied, names);
+  assert.deepEqual(saved, [original]);
+  assert.equal(androidSaves(), 1);
+  assert.equal(notifications[0].successful, 1);
+}
+
+{
+  const { original, names, opened, saved, notifications, editorScopes, androidSaves, runNative } =
+    setupNativeProject();
+  const applied = [];
+  const recoveryPaths = [];
+  ops.applyProject = async (name) => {
+    applied.push(name);
+    if (applied.length === 2) throw new Error("Meitu Android runtime lost: second native template");
+    return verifiedTemplate;
+  };
+  ops.confirm = async () => {
+    throw new Error("Meitu Android runtime lost: native project confirmation");
+  };
+  ops.recoverRuntime = async (runId, hostPath) => {
+    assert.equal(runId, editorScopes[0]);
+    recoveryPaths.push(hostPath);
+    return { ...restoredWorker, reconciledHostPath: hostPath ?? null };
+  };
+  const result = await runNative();
+  assert.deepEqual(result.failures, []);
+  assert.deepEqual(opened, [original, original]);
+  assert.equal(editorScopes[0], editorScopes[1]);
+  assert.deepEqual(applied, [...names, ...names]);
+  assert.deepEqual(saved, [original]);
+  assert.equal(androidSaves(), 1);
+  assert.deepEqual(recoveryPaths, [undefined, "host-" + original]);
+  assert.equal(notifications[0].successful, 1);
+}
+
+{
+  const { androidSaves, editorScopes, notifications, runNative } = setupNativeProject();
+  const controller = new AbortController();
+  let resolveApply;
+  let cancelCalls = 0;
+  ops.applyProject = async () =>
+    new Promise((resolve) => {
+      resolveApply = resolve;
+    });
+  ops.cancel = async ({ runId }) => {
+    assert.equal(runId, editorScopes[0]);
+    cancelCalls++;
+    resolveApply({ ...verifiedTemplate, application: null });
+  };
+  const pending = runNative(controller.signal);
+  await tick();
+  assert.ok(resolveApply);
+  controller.abort();
+  const result = await pending;
+  assert.equal(cancelCalls, 1);
+  assert.equal(result.cancelled, true);
+  assert.equal(androidSaves(), 0);
+  assert.equal(notifications[0].outcome, "cancelled");
+}
+
+{
+  const { opened, androidSaves, runNative } = setupNativeProject();
+  globalThis.localStorage = { getItem: () => null };
+  await assert.rejects(runNative());
+  assert.deepEqual(opened, []);
+  assert.equal(androidSaves(), 0);
+}
+
+console.log("Benchmark, Projects scenario and native template chain recovery tests passed");
