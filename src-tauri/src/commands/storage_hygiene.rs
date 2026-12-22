@@ -132,7 +132,7 @@ pub fn plan_orphan_sweep(
     (candidates, skipped)
 }
 
-fn media_inventory_row(line: &str) -> Option<(usize, &str, &str)> {
+pub(super) fn media_inventory_row(line: &str) -> Option<(usize, &str, &str)> {
     let (index, fields) = line.strip_prefix("Row: ")?.split_once(" _id=")?;
     let (id, path) = fields.split_once(", _data=")?;
     if !valid_media_row_id(id)

@@ -17,7 +17,7 @@ const MAX_BYTES: u64 = 16 * 1024 * 1024;
 const INPUTS: usize = 4;
 static SELECTION: Mutex<Option<Selection>> = Mutex::new(None);
 
-#[derive(Clone, Debug, Deserialize)]
+#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub(crate) struct BenchmarkInputRequest {
     pub selection_id: String,
@@ -280,6 +280,23 @@ pub fn release_meitu_benchmark_inputs(selection_id: String, run_id: String) -> R
         selected.take();
     }
     Ok(())
+}
+
+// Read-only lookahead retains the immutable host fixture while preserving
+// claim order; the actual open still consumes the original one-use claim.
+pub(super) fn peek(request: &BenchmarkInputRequest) -> Result<Arc<StagedJpeg>, String> {
+    let selected = SELECTION.lock().map_err(|error| error.to_string())?;
+    selected
+        .as_ref()
+        .filter(|s| {
+            s.id == request.selection_id
+                && s.run.as_deref() == Some(request.run_id.as_str())
+                && s.next == request.job
+        })
+        .and_then(|s| s.inputs.get(request.job))
+        .filter(|fixture| fixture.item.id == request.input_id)
+        .map(|fixture| Arc::clone(&fixture.stage))
+        .ok_or_else(|| "Stale benchmark prefetch selection, run or job".into())
 }
 
 pub(super) fn claim(

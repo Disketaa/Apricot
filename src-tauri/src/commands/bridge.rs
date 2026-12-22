@@ -2,6 +2,9 @@
 pub(crate) mod meitu_benchmark_inputs;
 #[path = "meitu_template_probe.rs"]
 pub(crate) mod meitu_template_probe;
+#[path = "meitu_photo_prefetch.rs"]
+mod photo_prefetch;
+use photo_prefetch::{PrefetchPhotoRequest, PrefetchReport};
 
 use super::android_animations;
 use super::meitu_display::{ObservationRequest, ObservationResponse};
@@ -34,6 +37,8 @@ pub struct MeituProcessResult {
     pub processed_path: Option<String>,
     pub logs: Vec<String>,
     pub readiness_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefetch: Option<PrefetchReport>,
 }
 
 fn emit_progress(app: &tauri::AppHandle, stage: &str, percent: u8, eta_seconds: u8) {
@@ -151,6 +156,7 @@ fn android_runtime_lost(error: &str) -> bool {
 }
 
 fn fail_project_runtime(error: String) -> String {
+    photo_prefetch::invalidate_runtime();
     let mut failure = PROJECT_RUNTIME_ERROR
         .lock()
         .unwrap_or_else(|e| e.into_inner());
@@ -308,6 +314,8 @@ pub struct DeferredCleanupReport {
     /// retry ledger. This includes staged paths after uncertain teardown.
     pub media_pending: usize,
     pub elapsed_ms: u128,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub prefetch: Option<PrefetchReport>,
 }
 
 #[derive(Default)]
@@ -1096,6 +1104,7 @@ enum ProjectEditorPhase {
 #[derive(Default)]
 struct ProjectBatch {
     benchmark_photo: Option<meitu_benchmark_inputs::BenchmarkPhotoBinding>,
+    prefetch_editor: Option<PrefetchPhotoRequest>,
     // One-use evidence for an experimentally retained Album task, never durable.
     benchmark_confirmed: Option<meitu_benchmark_inputs::BenchmarkPhotoKey>,
     // One-use lease for the first cold bundled Benchmark open on a freshly created display.
@@ -1175,6 +1184,7 @@ impl ProjectBatch {
         self.ensure_open_allowed()?;
         self.benchmark_confirmed = None;
         self.benchmark_initial_display = None;
+        self.prefetch_editor = None;
         self.phase = ProjectEditorPhase::NewEditorOpening;
         Ok(())
     }
@@ -1234,6 +1244,7 @@ impl ProjectBatch {
 const fn empty_batch() -> std::sync::Mutex<ProjectBatch> {
     std::sync::Mutex::new(ProjectBatch {
         benchmark_photo: None,
+        prefetch_editor: None,
         benchmark_confirmed: None,
         benchmark_initial_display: None,
         inputs: Vec::new(),
@@ -1868,6 +1879,7 @@ pub async fn recover_meitu_project_open(
         let _operation = worker::operation(&MEITU_OPERATION)
             .try_lock()
             .map_err(|_| "Meitu operation already in progress")?;
+        photo_prefetch::drain(worker::index());
         let _system = lock_system_operation(false)?;
         let adb = adb_path()?;
         worker::require_profile()?;
@@ -1921,6 +1933,7 @@ pub async fn finish_meitu_project_batch(project_worker: Option<usize>) -> Result
         let _operation = worker::operation(&MEITU_OPERATION)
             .try_lock()
             .map_err(|_| "Meitu operation already in progress")?;
+        photo_prefetch::drain(worker::index());
         ensure_other_workers_idle()?;
         let _system = PROJECT_SYSTEM_OPERATION.try_write().map_err(|_| {
             "Cannot finish Meitu batch while another operation is active".to_string()
@@ -1985,18 +1998,21 @@ pub async fn cleanup_meitu_project_storage(
                 return Err("Meitu: invalid worker id in cleanup request".into());
             }
             let _scope = worker::enter_project(Some(worker_id))?;
-            if worker::index() != 0 && worker::user() == 0 {
-                reports.push(DeferredCleanupReport::default());
-                continue;
-            }
             let _operation = worker::operation(&MEITU_OPERATION)
                 .try_lock()
                 .map_err(|_| "Meitu operation already in progress".to_string())?;
+            photo_prefetch::drain(worker_id);
+            if worker_id != 0 && worker::user() == 0 {
+                reports.push(DeferredCleanupReport { prefetch: photo_prefetch::terminal(worker_id), ..Default::default() });
+                continue;
+            }
             let _system = PROJECT_SYSTEM_OPERATION
                 .try_write()
                 .map_err(|_| "Cannot clean up while another operation is active".to_string())?;
             let adb = adb_path()?;
-            reports.push(run_batch_storage_cleanup(&adb)?);
+            let mut report = run_batch_storage_cleanup(&adb)?;
+            report.prefetch = photo_prefetch::terminal(worker_id);
+            reports.push(report);
         }
         Ok(reports)
     })
@@ -2142,6 +2158,10 @@ fn cleanup_worker_on_exit(worker_id: usize, deadline: Instant, wait: bool) -> bo
     let Ok(_operation) = worker::operation(&MEITU_OPERATION).try_lock() else {
         return false;
     };
+    if !photo_prefetch::finished(worker_id) {
+        return false;
+    }
+    photo_prefetch::drain(worker_id);
     let Ok(_system) = PROJECT_SYSTEM_OPERATION.try_write() else {
         return false;
     };
@@ -4471,6 +4491,11 @@ fn new_export_candidate(
         if !export_path_in_storage(path, storage) {
             return Err("Meitu export is outside the worker storage".into());
         }
+        // Both filesystem inventory and the candidate gate independently
+        // exclude Apricot input staging, including concurrent prefetch.
+        if path.strip_prefix(storage).is_some_and(|relative| relative.starts_with("/Pictures/Apricot/")) {
+            continue;
+        }
         if !before
             .iter()
             .any(|old| old.splitn(3, '|').nth(2) == Some(path))
@@ -5066,6 +5091,7 @@ fn apply_auto_values(
     Ok(())
 }
 
+#[cfg(test)]
 fn exact_benchmark_media_row(
     result: &AdbCommandResult,
     path: &str,
@@ -5111,6 +5137,7 @@ pub async fn open_photo_in_meitu(
     benchmark_input: Option<meitu_benchmark_inputs::BenchmarkInputRequest>,
     benchmark_cold_observation: Option<bool>,
     benchmark_job_id: Option<usize>,
+    prefetch_job: Option<PrefetchPhotoRequest>,
 ) -> Result<MeituProcessResult, String> {
     let project_scenario = project_scenario.unwrap_or(false);
     let small = calibration.unwrap_or(false) || project_scenario;
@@ -5151,6 +5178,13 @@ pub async fn open_photo_in_meitu(
             meitu_live_capture::reset_preview(capture_session_id.as_deref().ok_or(
                 "Для сценария требуется активная сессия захвата Meitu",
             )?)?;
+        }
+        if let Some(request) = prefetch_job.as_ref() {
+            if !project_scenario || !request.matches_open(&path, benchmark_input.as_ref()) {
+                return Err("Meitu: invalid input ownership for prefetch job".into());
+            }
+            android_animations::ensure_owner(&request.queue_id)?;
+            photo_prefetch::ensure_not_cancelled(request)?;
         }
         let selected_benchmark = if let Some(request) = benchmark_input {
             if !project_scenario || worker::index() != 0 || worker::user() != 0 || !path.is_empty() {
@@ -5233,148 +5267,30 @@ pub async fn open_photo_in_meitu(
             diag("этап: Meitu уже запущен");
         }
 
-        let phase = Instant::now();
         emit_open_stage("Отправка фото в Android...", 25, 10);
-        let src_path = Path::new(&path);
-        let ext = src_path.extension().and_then(|e| e.to_str()).unwrap_or("jpg");
-        let file_name = format!(
-            "apricot_{}_{}.{}",
-            worker::index(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0),
-            ext
-        );
-        let logical_dir = format!("/storage/emulated/{}/Pictures/Apricot", worker::user());
-        let remote_dir = if worker::index() == 0 { logical_dir.clone() } else { format!("{}/Pictures/Apricot", worker::storage()) };
-        let remote_path = format!("{remote_dir}/{file_name}");
-        if !ext.chars().all(|c| c.is_ascii_alphanumeric()) {
-            return Err("Недопустимое расширение входного файла".into());
-        }
-        let directory_started = Instant::now();
-        diag(&format!("{} directory start path={remote_dir:?}", worker_context()));
-        let directory_result = if worker::index() != 0 {
-            worker::root(&adb, &format!("mkdir -p {remote_dir} && chown 1023:1023 {remote_dir} && chmod 775 {remote_dir}"))
+        let source = Path::new(&path);
+        let (prepared, prefetch) = if project_scenario {
+            photo_prefetch::take(prefetch_job.as_ref(), source, &adb)
         } else {
-            worker::command(&adb, &["shell", "mkdir", "-p", &remote_dir])
+            (None, None)
         };
-        diag(&format!(
-            "{} directory duration_ms={} result={directory_result:?}",
-            worker_context(), directory_started.elapsed().as_millis()
-        ));
-        directory_result?;
-        let staged = if worker::index() != 0 {
-            Some(format!("/data/local/tmp/{file_name}"))
-        } else {
-            None
+        if let Some(request) = prefetch_job.as_ref() {
+            photo_prefetch::ensure_not_cancelled(request)?;
+            check_project_runtime()?;
+        }
+        let reused_prepared = prepared.is_some();
+        let prepared = match prepared {
+            Some(prepared) => prepared,
+            None => photo_prefetch::prepare_foreground(
+                &adb, source, project_scenario, selected_benchmark.is_some() || prefetch_job.is_some(),
+            )?,
         };
-        project_batch().lock().map_err(|e| e.to_string())?.inputs.push(remote_path.clone());
-        let mut push = adb_cmd(&adb);
-        push.args(["push", &path, staged.as_deref().unwrap_or(&remote_path)]);
-        diag(&format!("{} adb push start", worker_context()));
-        let result = run_command(&mut push, Duration::from_secs(30));
-        diag(&format!(
-            "{} adb push exit={:?} timed_out={} duration_ms={} stdout={:?} stderr={:?}",
-            worker_context(), result.exit_code, result.timed_out, result.duration_ms,
-            result.stdout, result.stderr
-        ));
-        if let Some(stage) = staged {
-            let copied = if result.success {
-                worker::root(&adb, &format!("cp -- {stage} {remote_path} && chown 1023:1023 {remote_path} && chmod 664 {remote_path}")).map(|_| ())
-            } else { Ok(()) };
-            let removed = remove_android_file(&adb, &stage);
-            copied?;
-            removed?;
-        }
-        if !result.success {
-            return Err(format!("ADB push: {}", describe_result(&result)));
-        }        logs.push(format!("Файл отправлен: {remote_path}"));
-        diag(&format!("этап: файл отправлен {remote_path}"));
-        let push_ms = phase.elapsed().as_millis();
-        eprintln!("[audit] photo.push_ms={push_ms} bytes={}", std::fs::metadata(src_path).map(|m| m.len()).unwrap_or(0));
-        let phase = Instant::now();
-
-        let user = worker::user();
-        let scan = format!("content call --user {user} --uri content://media/external --method scan_file --arg {logical_dir}/{file_name}");
-        let projection = if selected_benchmark.is_some() { "_id:_data" } else { "_id:_display_name" };
-        let query = format!("content query --user {user} --uri content://media/external/images/media --projection {projection}");
-        let run_content = |script: &str| {
-            if user == 0 { worker::command(&adb, &["shell", script]) } else { worker::root(&adb, script) }
-        };
-        // The profile provider can report a volume error while its asynchronous scan succeeds.
-        // Require an exact MediaStore row before opening the editor.
-        let scan_started = Instant::now();
-        diag(&format!("{} MediaStore scan start", worker_context()));
-        let scan_result = run_content(&scan);
-        if project_scenario && let Err(error) = &scan_result && android_runtime_lost(error) {
-            return Err(project_command_error(error.clone()));
-        }
-        diag(&format!(
-            "{} MediaStore scan duration_ms={} result={scan_result:?}",
-            worker_context(), scan_started.elapsed().as_millis()
-        ));
-
-        let mut media_id: Option<String> = None;
-        for attempt in 0..8 {
-            let query_started = Instant::now();
-            if selected_benchmark.is_some() {
-                let result = run_cleanup_media(&adb, user, &query)?;
-                if !result.success && android_runtime_lost(&describe_result(&result)) {
-                    return Err(project_command_error(describe_result(&result)));
-                }
-                check_project_runtime()?;
-                media_id = exact_benchmark_media_row(&result, &remote_path)?;
-                diag(&format!(
-                    "{} strict benchmark MediaStore query attempt={} duration_ms={} matched={}",
-                    worker_context(), attempt + 1, query_started.elapsed().as_millis(), media_id.is_some()
-                ));
-                if media_id.is_some() {
-                    break;
-                }
-                std::thread::sleep(std::time::Duration::from_millis(250));
-                continue;
-            }
-            let query_result = run_content(&query);
-            if project_scenario {
-                if let Err(error) = &query_result && android_runtime_lost(error) {
-                    return Err(project_command_error(error.clone()));
-                }
-                check_project_runtime()?;
-            }
-            diag(&format!(
-                "{} MediaStore query attempt={} duration_ms={} error={:?}",
-                worker_context(), attempt + 1, query_started.elapsed().as_millis(),
-                query_result.as_ref().err()
-            ));
-            if let Ok(text) = query_result {
-                for line in text.lines() {
-                    if line.trim_end().ends_with(&format!("_display_name={file_name}"))
-                        && let Some(id_part) = line.split("_id=").nth(1)
-                    {
-                        let id: String = id_part.chars().take_while(|c| c.is_ascii_digit()).collect();
-                        if !id.is_empty() {
-                            media_id = Some(id);
-                            break;
-                        }
-                    }
-                }
-            }
-            if media_id.is_some() {
-                break;
-            }
-            std::thread::sleep(std::time::Duration::from_millis(250));
-        }
-
-        let id = media_id.ok_or_else(|| {
-            diag("ОШИБКА: MediaStore не проиндексировал фото вовремя");
-            "Photo was pushed, but MediaStore did not index it in time".to_string()
-        })?;
-        let content_uri = format!("content://media/external/images/media/{id}");
-        diag(&format!("{} MediaStore uri={content_uri}", worker_context()));
-        diag(&format!("этап: MediaStore id={id}, uri={content_uri}"));
-        let index_ms = phase.elapsed().as_millis();
-        eprintln!("[audit] photo.media_index_ms={index_ms}");
+        let remote_path = prepared.path;
+        let content_uri = prepared.uri;
+        let prepared_generation = prepared.generation;
+        let push_ms = if reused_prepared { 0 } else { prepared.push_ms };
+        let index_ms = if reused_prepared { 0 } else { prepared.index_ms };
+        logs.push(format!("Файл отправлен: {remote_path}"));
         let phase = Instant::now();
 
         emit_open_stage("Открытие редактора Meitu...", 40, 8);
@@ -5552,6 +5468,12 @@ pub async fn open_photo_in_meitu(
         diag(&format!(
             "{} Activity start uri={content_uri}", worker_context()
         ));
+        if let Some(request) = prefetch_job.as_ref() {
+            photo_prefetch::ensure_not_cancelled(request)?;
+        }
+        if prepared_generation.as_ref().is_some_and(|generation| hierarchy_target().as_ref() != Some(generation)) {
+            return Err("Meitu: prepared Android session changed before EDIT".into());
+        }
         let start = adb_cmd(&adb)
             .args([
                 "shell",
@@ -6172,6 +6094,7 @@ pub async fn open_photo_in_meitu(
                     return Err("Meitu: benchmark display changed or did not publish a fresh frame".into());
                 }
                 batch.phase = ProjectEditorPhase::EditorActive;
+                batch.prefetch_editor = prefetch_job;
                 // Previous photo inputs stay tracked but are NOT deleted on
                 // the per-photo critical path: their Android deletion is
                 // deferred to the coordinated batch teardown.
@@ -6190,7 +6113,7 @@ pub async fn open_photo_in_meitu(
                 let OpenTransitionTrace { previous_task_id, launch_task_id, .. } = transition_trace;
                 eprintln!("[benchmark.open] job_id={job} ready pid_after={pid} previous_task_id={previous_task_id:?} launch_task_id={launch_task_id:?} new_task_id={new_task_id:?} intent_ms={intent_ms} readiness_ms={readiness_ms} resize_count={resize_count} fallback={fallback:?} total_before_final_pid_ms={total_before_final_pid_ms} pid_query_ms={pid_query_ms}");
             }
-            return Ok(MeituProcessResult { processed_path: None, logs, readiness_ms: Some(readiness_ms) });
+            return Ok(MeituProcessResult { processed_path: None, logs, readiness_ms: Some(readiness_ms), prefetch });
         }
 
         let mut frame = None;
@@ -6298,6 +6221,7 @@ pub async fn open_photo_in_meitu(
             processed_path,
             logs,
             readiness_ms: None,
+            prefetch: None,
         })
     })
     .await
@@ -6369,6 +6293,7 @@ pub async fn apply_meitu_auto(
             processed_path,
             logs,
             readiness_ms: None,
+            prefetch: None,
         })
     })
     .await
@@ -6439,6 +6364,7 @@ pub async fn save_meitu_photo(
                 processed_path,
                 logs,
                 readiness_ms: None,
+                prefetch: None,
             })
         })();
         result.map_err(|error| {
@@ -6721,6 +6647,7 @@ pub fn cancel_meitu_replay(
     project_worker: Option<usize>,
     run_id: Option<String>,
 ) -> Result<(), String> {
+    photo_prefetch::cancel(project_worker, run_id.as_deref());
     cancel_meitu_replay_slots(&ACTIVE_REPLAYS, &PROJECT_BATCHES, project_worker, run_id)
 }
 
@@ -6790,6 +6717,8 @@ pub async fn replay_meitu_macro(
     project_worker: Option<usize>,
     run_id: Option<String>,
     template_result_step: Option<usize>,
+    prefetch_result_step: Option<usize>,
+    mut prefetch_next: Option<PrefetchPhotoRequest>,
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _scope = if project_worker.is_some() {
@@ -6852,6 +6781,13 @@ pub async fn replay_meitu_macro(
             guards = Some((operation, system));
             Ok(())
         };
+        // A prefetch checkpoint does not change the replay/effect contract.
+        let prefetch_result_step = prefetch_result_step.filter(|index| {
+            project_worker.is_some() && steps.get(*index).is_some_and(|step| {
+                matches!(step.step_type.as_deref(), None | Some("tap"))
+                    && step.wait.is_some_and(|wait| wait.mode == Mode::Result && wait.region.is_some())
+            })
+        });
         let replay_started = Instant::now();
         eprintln!("[macro] replay.start display={} actions={}", display_id()?, steps.len());
         let count = steps.len();
@@ -6970,6 +6906,7 @@ pub async fn replay_meitu_macro(
                     }));
                 }
             };
+            let mut overlapping_prefetch = None;
             let result = run_step(
                 adaptive,
                 |region| meitu_live_capture::observe_region(frame, region, &mut sequence),
@@ -7022,6 +6959,11 @@ pub async fn replay_meitu_macro(
                         Some(_) => return Err("Некорректный тип шага макроса".into()),
                     };
                     let input_ms = input_started.elapsed().as_millis();
+                    if input_result.is_ok() && !replay.cancelled() && prefetch_result_step == Some(index)
+                        && let Some(next) = prefetch_next.take()
+                    {
+                        overlapping_prefetch = photo_prefetch::start(Some(next), run_id.as_deref(), &identity, &adb);
+                    }
                     if project_worker.is_some() {
                         meitu_visual_trace::capture(
                             "scenario",
@@ -7059,6 +7001,7 @@ pub async fn replay_meitu_macro(
                 || clock.elapsed().as_millis() as u64,
                 &mut pause,
             );
+            drop(overlapping_prefetch);
             let Some((input_ms, adaptive_ms)) = result.map_err(|error| {
                 if let Some(wait) = adaptive {
                     let name = if wait.mode == Mode::Change { "До изменения" } else { "До результата" };
@@ -7106,6 +7049,20 @@ mod meitu_window_tests {
     const ACTIVITY: &str = "com.mt.mtxx.mtxx/com.meitu.mtxx.img.IMGMainActivity";
 
     use super::*;
+
+    #[test]
+    fn concurrent_prefetched_input_is_never_an_export_candidate() {
+        let input = "10|100|/sdcard/Pictures/Apricot/apricot_0_999.jpg".to_owned();
+        let exported = "11|200|/sdcard/DCIM/Camera/after.jpg".to_owned();
+        assert_eq!(
+            new_export_candidate(&[], vec![input.clone()], "/sdcard").unwrap(),
+            None
+        );
+        assert_eq!(
+            new_export_candidate(&[], vec![input, exported], "/sdcard").unwrap().as_deref(),
+            Some("11|200|/sdcard/DCIM/Camera/after.jpg")
+        );
+    }
 
     #[test]
     fn exact_benchmark_media_row_requires_complete_clean_response_and_exact_u0_path() {

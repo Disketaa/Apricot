@@ -22,6 +22,12 @@ import {
   openProjectPhotoWithRecovery,
   recoverProjectPhotoSession,
 } from "./openProjectPhotoWithRecovery";
+import {
+  nextPrefetchJob,
+  prefetchJobs,
+  prefetchLog,
+  uniquePrefetchResultStep,
+} from "./prefetchPipeline";
 import { startDiagnostics } from "./projectDiagnostics";
 import {
   findPersistedProjectExportPath,
@@ -135,6 +141,14 @@ export async function runProjectScenarios(
   let commit = Promise.resolve();
   const startedWorkers: number[] = [];
   const animationRunId = `project-${crypto.randomUUID()}`;
+  const prefetchTap =
+    workerLimit === 1 && total > 1 ? uniquePrefetchResultStep(scenarios) : undefined;
+  const plannedPrefetchJobs = prefetchTap
+    ? prefetchJobs(
+        animationRunId,
+        targets.map((photo) => ({ photoId: photo.id, path: photo.path }))
+      )
+    : [];
   let animationReserved = false;
   let restoreFailed = false;
   let confirmedExports = 0;
@@ -184,6 +198,7 @@ export async function runProjectScenarios(
 
   const processPhotoAttempt = async (
     worker: number,
+    job: number,
     photo: PhotoItem,
     context: PhotoAttemptContext
   ): Promise<boolean> => {
@@ -198,18 +213,19 @@ export async function runProjectScenarios(
       signal,
       (reason, detail) =>
         addLog(`[worker] worker_id=${worker} recovery_reason=${reason} ${detail}`),
-      { recover: false }
+      { recover: false, prefetchJob: plannedPrefetchJobs[job] }
     );
     workerOpenCounts.set(worker, previousOpens + 1);
     addLog(
       `[worker] worker_id=${worker} photo=${photo.name} opening_attempt=${previousOpens === 0 ? "cold" : "warm"} opening_ms=${Math.round(performance.now() - openingStarted)} readiness_ms=${opened.readinessMs ?? "unavailable"} reuse_count=${previousOpens}`
     );
     opened.logs.forEach(addLog);
+    if (opened.prefetch) addLog(prefetchLog(opened.prefetch));
     if (signal.aborted || runtimeFailed) return false;
 
     context.stage = "replay";
     let completedMs = 0;
-    for (const scenario of scenarios) {
+    for (const [scenarioIndex, scenario] of scenarios.entries()) {
       if (signal.aborted || runtimeFailed) return false;
       const startPercent = 48 + Math.floor((44 * completedMs) / plannedMs);
       completedMs += scenario.plannedMs;
@@ -221,8 +237,14 @@ export async function runProjectScenarios(
         determinate: true,
       });
       if (diagnostics) diagnostics.workers[worker].scenario = scenario.name;
+      const prefetchNext =
+        prefetchTap?.scenario === scenarioIndex
+          ? nextPrefetchJob(plannedPrefetchJobs, job, signal.aborted)
+          : undefined;
       await replayMeituMacro(scenario.steps, scenario.width, scenario.height, {
         projectWorker: worker,
+        prefetchResultStep: prefetchNext ? prefetchTap?.step : undefined,
+        prefetchNext,
         projectProgress: {
           stage: scenario.name,
           startPercent,
@@ -270,11 +292,7 @@ export async function runProjectScenarios(
     return true;
   };
 
-  const processPhoto = async (
-    worker: number,
-    _index: number,
-    photo: PhotoItem
-  ): Promise<boolean> => {
+  const processPhoto = async (worker: number, job: number, photo: PhotoItem): Promise<boolean> => {
     let context: PhotoAttemptContext = { stage: "open", hostStored: false };
     let attemptNumber = 0;
     let lastAttemptError: unknown;
@@ -287,7 +305,7 @@ export async function runProjectScenarios(
           const attemptStarted = performance.now();
           context = { stage: "open", hostStored: false };
           try {
-            const value = await processPhotoAttempt(worker, photo, context);
+            const value = await processPhotoAttempt(worker, job, photo, context);
             addLog(
               `[worker] worker_id=${worker} photo=${photo.name} attempt=${attemptNumber} outcome=${value ? "success" : "stopped"} duration_ms=${Math.round(performance.now() - attemptStarted)}`
             );
@@ -497,6 +515,9 @@ export async function runProjectScenarios(
         try {
           const participants = preparedWorkers.length ? preparedWorkers : globalWorkerIds;
           const reports = await cleanupMeituProjectStorage(participants);
+          for (const { prefetch } of reports) {
+            if (prefetch) addLog(prefetchLog(prefetch));
+          }
           diagnostics?.outcomes.push(
             ...reports.map((report) => `cleanup ${JSON.stringify(report)}`)
           );

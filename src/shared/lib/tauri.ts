@@ -31,10 +31,37 @@ export interface MeituProgress {
   determinate?: boolean;
 }
 
+export interface PrefetchPhotoRequest {
+  queueId: string;
+  jobId: number;
+  photoId: string;
+  path: string;
+  benchmarkInput?: {
+    selectionId: string;
+    runId: string;
+    inputId: string;
+    job: number;
+  };
+}
+
+export interface MeituPhotoPrefetch {
+  jobId: number;
+  preparationStarted: boolean;
+  preparationCompleted: boolean;
+  preparationFailed: boolean;
+  preparationMs: number;
+  overlapMs: number;
+  waitForPreparedMs: number;
+  reusedPrepared: boolean;
+  fallbackReason: string | null;
+  invalidated: boolean;
+}
+
 export interface MeituProcessResult {
   processedPath: string | null;
   logs: string[];
   readinessMs: number | null;
+  prefetch?: MeituPhotoPrefetch;
 }
 
 export interface MeituAutoParams {
@@ -106,13 +133,15 @@ export const openMeituBenchmarkPhoto = (
   selectionId: string,
   runId: string,
   inputId: string,
-  job: number
+  job: number,
+  prefetchJob?: PrefetchPhotoRequest
 ) =>
   loggedInvoke<MeituProcessResult>("open_photo_in_meitu", {
     path: "",
     projectScenario: true,
     projectWorker: 0,
     benchmarkInput: { selectionId, runId, inputId, job },
+    prefetchJob,
   });
 
 export const startMeituProjectBatch = (projectWorker: number) =>
@@ -153,6 +182,7 @@ export const finishMeituProjectBatch = (projectWorker: number) =>
   loggedInvoke<string>("finish_meitu_project_batch", { projectWorker });
 
 export interface DeferredCleanupReport {
+  prefetch?: MeituPhotoPrefetch;
   scheduled: number;
   deleted: number;
   failed: number;
@@ -170,7 +200,8 @@ export const openProjectPhotoInMeitu = (
   projectWorker: number,
   benchmarkWarmObservation?: boolean,
   benchmarkColdObservation?: boolean,
-  benchmarkJobId?: number
+  benchmarkJobId?: number,
+  prefetchJob?: PrefetchPhotoRequest
 ) =>
   loggedInvoke<MeituProcessResult>("open_photo_in_meitu", {
     path,
@@ -179,6 +210,7 @@ export const openProjectPhotoInMeitu = (
     benchmarkWarmObservation,
     ...(benchmarkColdObservation ? { benchmarkColdObservation } : {}),
     ...(benchmarkJobId === undefined ? {} : { benchmarkJobId }),
+    prefetchJob,
   });
 
 export async function applyMeituAuto(params: MeituAutoParams): Promise<MeituProcessResult> {
@@ -211,7 +243,8 @@ export const inspectMeituTemplate = (
   apply = false,
   workerId = 0,
   jobId?: number,
-  onProgress?: (progress: MeituTemplateNavigationProgress) => void
+  onProgress?: (progress: MeituTemplateNavigationProgress) => void,
+  prefetchNext?: PrefetchPhotoRequest
 ) => {
   const navigationProgress = new Channel<MeituTemplateNavigationProgress>(onProgress);
   return loggedInvoke<MeituTemplateProbe>("inspect_meitu_template", {
@@ -221,6 +254,7 @@ export const inspectMeituTemplate = (
     workerId,
     jobId,
     navigationProgress,
+    prefetchNext,
   });
 };
 
@@ -362,6 +396,8 @@ export const replayMeituMacro = (
     projectWorker?: number;
     runId?: string;
     templateResultStep?: number;
+    prefetchResultStep?: number;
+    prefetchNext?: PrefetchPhotoRequest;
     onStep?: (progress: ReplayStepProgress) => void;
   } = {}
 ) => {
@@ -375,6 +411,8 @@ export const replayMeituMacro = (
     projectWorker: options.projectWorker,
     runId: options.runId,
     templateResultStep: options.templateResultStep,
+    prefetchResultStep: options.prefetchResultStep,
+    prefetchNext: options.prefetchNext,
     stepProgress,
   });
 };

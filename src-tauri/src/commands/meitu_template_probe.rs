@@ -1026,6 +1026,7 @@ impl Probe<'_> {
         source: &SampledReference,
         competitors: &[SampledReference],
         frame_cursor: u64,
+        prefetch_started: impl FnOnce() -> Option<super::photo_prefetch::ApplyOverlap>,
     ) -> Result<TemplateApplication, String> {
         let matching = |card: &TemplateCard, candidate: &TemplateCard| {
             card.bounds == candidate.bounds && !candidate.applied && !candidate.processing
@@ -1188,6 +1189,7 @@ impl Probe<'_> {
                 Some(deadline),
             )
             .map_err(|error| self.pre_tap_failure(last_xml.as_ref(), error))?;
+        let _prefetch = prefetch_started();
         // Fresh, display-scoped hierarchy: require the actual overlay inside
         // the exact re-resolved card, never selected text or an adjacent card.
         let marker_ms = self.wait_for_applied_marker(title, latest.bounds)?;
@@ -1390,6 +1392,7 @@ fn valid_template_target(
 /// Benchmark only. Optional application is gated by fresh visual evidence.
 /// Save and export use the separate benchmark pipeline.
 #[tauri::command]
+#[allow(clippy::too_many_arguments)] // Preserve the existing IPC argument shape.
 pub async fn inspect_meitu_template(
     app: tauri::AppHandle,
     template_name: String,
@@ -1398,6 +1401,7 @@ pub async fn inspect_meitu_template(
     worker_id: Option<usize>,
     job_id: Option<usize>,
     navigation_progress: tauri::ipc::Channel<MeituTemplateNavigationProgress>,
+    prefetch_next: Option<super::PrefetchPhotoRequest>,
 ) -> Result<MeituTemplateProbe, String> {
     if template_name.trim().is_empty() || template_name.len() > MAX_TITLE_BYTES {
         return Err("Meitu: недопустимое имя шаблона".into());
@@ -1438,7 +1442,7 @@ pub async fn inspect_meitu_template(
             }
             None => None,
         };
-        let replay = ActiveReplay::start(Some(run_id))?;
+        let replay = ActiveReplay::start(Some(run_id.clone()))?;
         // Decode in parallel with navigation. The first baseline joins via LazyLock.
         if apply && binding.is_none() && std::sync::LazyLock::get(&REFERENCE).is_none() {
             drop(tauri::async_runtime::spawn_blocking(|| {
@@ -1496,7 +1500,12 @@ pub async fn inspect_meitu_template(
             let _ = navigation_progress.send(MeituTemplateNavigationProgress::Stage {
                 stage: MeituTemplateNavigationStage::Applying,
             });
-            let verified = probe.verify_application(&template_name, &card, source, competitors, cursor)?;
+            let verified = probe.verify_application(&template_name, &card, source, competitors, cursor, || {
+                if replay.cancelled() {
+                    return None;
+                }
+                super::photo_prefetch::start(prefetch_next, Some(&run_id), &probe.target, &adb)
+            })?;
             if let Some((key, _)) = binding {
                 probe.check()?;
                 let mut batch = project_batch().lock().map_err(|e| e.to_string())?;

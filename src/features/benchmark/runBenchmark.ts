@@ -3,6 +3,12 @@ import { timingSummary } from "@features/benchmark/benchmarkStats";
 import { enabledSteps, type NamedMacro } from "@features/meitu/macroModel";
 import { classifyExportJobFailure } from "@features/project-macros/exportOutcome";
 import { openProjectPhotoWithRecovery } from "@features/project-macros/openProjectPhotoWithRecovery";
+import {
+  nextPrefetchJob,
+  prefetchJobs,
+  prefetchLog,
+  prefetchSummary,
+} from "@features/project-macros/prefetchPipeline";
 import { createWorkerQueue, runQueuedWorker } from "@features/project-macros/workerQueue";
 import {
   type BenchmarkTelemetry,
@@ -16,6 +22,7 @@ import {
   MAX_MEITU_WORKERS,
   type MeituBenchmarkInputs,
   type MeituMacroStep,
+  type MeituPhotoPrefetch,
   type MeituTemplateNavigationStage,
   type MeituTemplateProbe,
   notifyProcessingTerminal,
@@ -184,6 +191,35 @@ export async function runBenchmark(
     totalPhotos
   );
   const runId = `run-${Date.now().toString(36)}`;
+  const prefetchEnabled = applyTemplate && workerLimit === 1 && totalPhotos > 1;
+  const plannedPrefetchJobs = prefetchEnabled
+    ? prefetchJobs(
+        runId,
+        jobSources.map((path, job) => {
+          const input = distinct?.inputs[job];
+          return input && distinct
+            ? {
+                photoId: input.id,
+                path: "",
+                benchmarkInput: {
+                  selectionId: distinct.selectionId,
+                  runId,
+                  inputId: input.id,
+                  job,
+                },
+              }
+            : { photoId: `reference-${referencePaths.indexOf(path)}`, path };
+        })
+      )
+    : [];
+  const prefetchReports: MeituPhotoPrefetch[] = [];
+  const openedPrefetchReports: MeituPhotoPrefetch[] = [];
+  const recordPrefetch = (report: MeituPhotoPrefetch | undefined, atOpen: boolean) => {
+    if (!report) return;
+    if (atOpen) openedPrefetchReports.push(report);
+    prefetchReports.push(report);
+    addLog(prefetchLog(report));
+  };
   const snapshot = { steps, width: scenario?.width ?? 0, height: scenario?.height ?? 0 };
   const templateProbes: MeituTemplateProbe[] = [];
   const jobTimings: string[] = [];
@@ -400,7 +436,13 @@ export async function runBenchmark(
         distinctInputs.add(distinct?.inputs[job].id ?? sourcePath);
         jobInputNames.set(job, sourcePath);
         const opened = distinct
-          ? await openMeituBenchmarkPhoto(distinct.selectionId, runId, distinct.inputs[job].id, job)
+          ? await openMeituBenchmarkPhoto(
+              distinct.selectionId,
+              runId,
+              distinct.inputs[job].id,
+              job,
+              plannedPrefetchJobs[job]
+            )
           : await openProjectPhotoWithRecovery(
               sourcePath,
               worker,
@@ -422,6 +464,7 @@ export async function runBenchmark(
                 );
               },
               {
+                prefetchJob: plannedPrefetchJobs[job],
                 benchmarkJobId:
                   isTemplateProbe && applyTemplate && workerLimit === 1 && worker === 0
                     ? job + 1
@@ -447,11 +490,13 @@ export async function runBenchmark(
         phase(`${openingKind} opening`, performance.now() - openingStarted);
         if (opened.readinessMs !== null) phase(`${openingKind} readiness`, opened.readinessMs);
         opened.logs.forEach(addLog);
+        recordPrefetch(opened.prefetch, true);
         if (signal.aborted) {
           markCancelled(worker);
           return false;
         }
         setWorkerState(worker, { stage: "ready" });
+        const prefetchNext = nextPrefetchJob(plannedPrefetchJobs, job, signal.aborted);
         if (isTemplateProbe) {
           activeStage = applyTemplate ? "template application" : "template inspection";
           activeStageStarted = performance.now();
@@ -495,7 +540,8 @@ export async function runBenchmark(
                   ],
                 });
               }
-            }
+            },
+            prefetchNext
           );
           if (signal.aborted) {
             markCancelled(worker);
@@ -528,6 +574,8 @@ export async function runBenchmark(
             projectWorker: worker,
             runId,
             templateResultStep,
+            prefetchResultStep: prefetchNext ? templateResultStep : undefined,
+            prefetchNext,
             onStep: (progress) => {
               // Ignore stale events from a previous run or another worker.
               if (signal.aborted || progress.runId !== runId || progress.projectWorker !== worker)
@@ -763,11 +811,7 @@ export async function runBenchmark(
     throw error;
   } finally {
     signal.removeEventListener("abort", onAbort);
-    if (distinct) {
-      await releaseMeituBenchmarkInputs(distinct.selectionId, runId).catch((error: unknown) =>
-        warnings.push(`Не удалось освободить временные копии: ${errorMessage(error)}`)
-      );
-    }
+
     const deferredCleanupStarted = performance.now();
     try {
       if (animationReserved) {
@@ -784,6 +828,7 @@ export async function runBenchmark(
           const participants = preparedWorkers.length ? preparedWorkers : globalWorkerIds;
           deferredCleanups = await cleanupMeituProjectStorage(participants);
           for (const report of deferredCleanups) {
+            recordPrefetch(report.prefetch, false);
             addLog(
               `Отложенная очистка Android (профиль worker ${deferredCleanups.indexOf(report) + 1}): ` +
                 `запланировано ${report.scheduled}, удалено ${report.deleted}, ` +
@@ -798,6 +843,12 @@ export async function runBenchmark(
         }
       }
     } finally {
+      // The Rust worker/cleanup paths have cancelled and joined any preparation.
+      if (distinct) {
+        await releaseMeituBenchmarkInputs(distinct.selectionId, runId).catch((error: unknown) =>
+          warnings.push(`Не удалось освободить временные копии: ${errorMessage(error)}`)
+        );
+      }
       if (animationReserved) {
         try {
           await finishAndroidAnimationBatch(runId);
@@ -809,6 +860,7 @@ export async function runBenchmark(
         }
       }
     }
+
     const deferredCleanupElapsedMs = performance.now() - deferredCleanupStarted;
     setProcessing(false);
     // Stop sampling after final cleanup, including cancellation and failures.
@@ -922,6 +974,7 @@ export async function runBenchmark(
         maxApplicationOverlapMs = Math.max(maxApplicationOverlapMs, overlap);
       }
     }
+    const prefetch = prefetchSummary(prefetchReports, openedPrefetchReports);
     const lines = [
       `Apricot benchmark ${runId}`,
       `Build base commit: ${import.meta.env?.VITE_APRICOT_COMMIT ?? "unknown"} (working tree may contain changes)`,
@@ -939,6 +992,12 @@ export async function runBenchmark(
       ...(jobInputNames.size ? ["Input assignment (job → source):", ...inputAssignmentLines] : []),
       cleanupLine,
       deferredCleanupLine,
+      ...(prefetchEnabled
+        ? [
+            `Prefetch: prepared=${prefetch.prepared}, reused=${prefetch.reused}, average preparation=${prefetch.preparationMs} ms, average wait=${prefetch.waitMs} ms, actual overlap=${prefetch.overlapMs} ms, fallbacks=${prefetch.fallbacks}, errors=${prefetch.errors}`,
+            ...prefetchReports.map(prefetchLog),
+          ]
+        : []),
       `Elapsed: ${elapsed.toFixed(2)} s; throughput: ${(elapsed ? (completed * 60) / elapsed : 0).toFixed(2)} photos/min; photos: ${completed} successful, ${failedPhotos} failed, ${signal.aborted ? totalPhotos - completed - failedPhotos : 0} cancelled, ${signal.aborted ? 0 : totalPhotos - completed - failedPhotos} unprocessed; export failures: ${failedExports}`,
       telemetry
         ? `CPU avg/peak: system ${telemetry.totalCpuAvg.toFixed(1)}/${telemetry.totalCpuPeak.toFixed(1)}%, WSA ${telemetry.wsaCpuAvg.toFixed(1)}/${telemetry.wsaCpuPeak.toFixed(1)}%, Apricot ${telemetry.apricotCpuAvg.toFixed(1)}/${telemetry.apricotCpuPeak.toFixed(1)}%; WSA RAM avg/peak: ${telemetry.wsaMemoryAvgMb.toFixed(1)}/${telemetry.wsaMemoryPeakMb.toFixed(1)} MB${telemetry.wsaVmDetected ? `; VM RAM avg/peak: ${telemetry.wsaVmMemoryAvgMb?.toFixed(1) ?? "?"}/${telemetry.wsaVmMemoryPeakMb?.toFixed(1) ?? "?"} MB` : " (VM unavailable)"}`

@@ -1,5 +1,6 @@
 import {
   openProjectPhotoInMeitu,
+  type PrefetchPhotoRequest,
   recoverMeituProjectOpen,
   recoverMeituProjectPhoto,
 } from "@shared/lib/tauri";
@@ -17,6 +18,7 @@ export async function openProjectPhotoWithRecovery(
     benchmarkWarmObservation?: boolean;
     benchmarkColdObservation?: boolean;
     benchmarkJobId?: number;
+    prefetchJob?: PrefetchPhotoRequest;
   } = {}
 ) {
   return openWithRecovery(
@@ -26,7 +28,8 @@ export async function openProjectPhotoWithRecovery(
         worker,
         options.benchmarkWarmObservation,
         options.benchmarkColdObservation,
-        options.benchmarkJobId
+        options.benchmarkJobId,
+        options.prefetchJob
       ),
     () => recoverMeituProjectOpen(worker),
     (reason) =>
