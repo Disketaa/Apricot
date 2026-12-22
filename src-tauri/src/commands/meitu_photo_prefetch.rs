@@ -18,6 +18,8 @@ use std::{
 
 type Target = (u32, u32, String);
 const IO_TIMEOUT: Duration = Duration::from_secs(30);
+// Temporarily disable background preparation for the effect-verification control benchmark.
+const BACKGROUND_PREFETCH_ENABLED: bool = false;
 static INPUT_SEQUENCE: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
@@ -425,6 +427,9 @@ pub(super) fn start(
     generation: &Target,
     adb: &Path,
 ) -> Option<ApplyOverlap> {
+    if !BACKGROUND_PREFETCH_ENABLED {
+        return None;
+    }
     let request = request?;
     let id = worker::index();
     let user = worker::user();
