@@ -822,6 +822,11 @@
 .processed-photo-glow {
   box-shadow: 0 0 24px 2px rgba(180, 158, 255, 0.18);
   animation: processed-photo-glow 3s ease-in-out infinite;
+  opacity: 0;
+  transition: opacity 200ms ease-out;
+}
+.processed-photo-glow[data-active="true"] {
+  opacity: 1;
 }
 @keyframes processed-photo-glow {
   50% {
@@ -831,5 +836,6 @@
 @media (prefers-reduced-motion: reduce) {
   .processed-photo-glow {
     animation: none;
+    transition: none;
   }
 }

@@ -16,6 +16,10 @@ function favoriteTargets(photos: PhotoItem[], activeId: string | null, selectedI
 export function PhotoFavoriteAction() {
   const control = useRef<HTMLDivElement>(null);
   const [error, setError] = useState("");
+  const operation = useRef(0);
+  const latestOperations = useRef(new Map<string, number>());
+  const confirmedLikes = useRef(new Map<string, boolean>());
+  const persistence = useRef<Promise<void>>(Promise.resolve());
   const {
     photos,
     activePhotoId,
@@ -43,8 +47,23 @@ export function PhotoFavoriteAction() {
     [photos, activePhotoId, selectedPhotoIds, isProcessing, processingPhotoIds, queuedPhotoIds]
   );
   const liked = targets.length > 0 && targets.every((photo) => photo.liked);
+  const applyLikes = useCallback((projectId: string, likes: ReadonlyMap<string, boolean>) => {
+    const state = useEditorStore.getState();
+    const project = state.project;
+    if (project?.id !== projectId || !likes.size) return;
+    const nextPhotos = state.photos.map((photo) => {
+      if (!likes.has(photo.id)) return photo;
+      const value = likes.get(photo.id) === true;
+      return Boolean(photo.liked) === value ? photo : { ...photo, liked: value };
+    });
+    if (nextPhotos.every((photo, index) => photo === state.photos[index])) return;
+    state.syncProjectPhotos({ ...project, photos: nextPhotos }, false, [...likes.keys()]);
+  }, []);
+
   const toggle = useCallback(async () => {
     const state = useEditorStore.getState();
+    const project = state.project;
+    if (!project || state.isUpdatingPhotos) return;
     const targetPhotos = favoriteTargets(
       state.photos,
       state.activePhotoId,
@@ -54,18 +73,72 @@ export function PhotoFavoriteAction() {
     const ids = targetPhotos
       .filter((photo) => Boolean(photo.liked) !== nextLiked)
       .map((photo) => photo.id);
-    if (!state.project || !ids.length || !state.beginPhotoUpdate(ids)) return;
-    setError("");
-    try {
-      const result = await setProjectPhotosLiked(state.project.id, ids, nextLiked);
-      state.syncProjectPhotos(result.project, false, ids);
-      if (result.failures.length) setError(result.failures.join("\n"));
-    } catch (failure) {
-      setError(String(failure));
-    } finally {
-      state.finishPhotoUpdate();
+    if (!ids.length) return;
+
+    const key = (id: string) => `${project.id}\0${id}`;
+    const previousLikes = new Map(
+      targetPhotos.map((photo) => [photo.id, Boolean(photo.liked)] as const)
+    );
+    for (const id of ids) {
+      if (!confirmedLikes.current.has(key(id))) {
+        confirmedLikes.current.set(key(id), previousLikes.get(id) ?? false);
+      }
     }
-  }, []);
+    operation.current += 1;
+    const operationId = operation.current;
+    for (const id of ids) latestOperations.current.set(key(id), operationId);
+
+    applyLikes(project.id, new Map(ids.map((id) => [id, nextLiked] as const)));
+    setError("");
+
+    const run = async () => {
+      const isLatest = (idsToCheck: string[]) =>
+        idsToCheck.some((id) => latestOperations.current.get(key(id)) === operationId);
+      const rollback = (idsToCheck: string[]) => {
+        const rollbackIds = idsToCheck.filter(
+          (id) => latestOperations.current.get(key(id)) === operationId
+        );
+        if (!rollbackIds.length) return;
+        applyLikes(
+          project.id,
+          new Map(
+            rollbackIds.map(
+              (id) =>
+                [
+                  id,
+                  confirmedLikes.current.get(key(id)) ??
+                    previousLikes.get(id) ??
+                    !nextLiked,
+                ] as const
+            )
+          )
+        );
+      };
+      try {
+        const result = await setProjectPhotosLiked(project.id, ids, nextLiked);
+        const resultPhotos = new Map(
+          result.project.photos.map((photo) => [photo.id, photo] as const)
+        );
+        for (const id of ids) {
+          const photo = resultPhotos.get(id);
+          if (photo) confirmedLikes.current.set(key(id), Boolean(photo.liked));
+        }
+        const failedIds = ids.filter((id) => {
+          const photo = resultPhotos.get(id);
+          return !photo || Boolean(photo.liked) !== nextLiked;
+        });
+        rollback(failedIds);
+        if (result.failures.length && isLatest(ids)) {
+          setError(result.failures.join("\n") || "Не удалось сохранить лайк");
+        }
+      } catch (failure) {
+        rollback(ids);
+        if (isLatest(ids)) setError(String(failure));
+      }
+    };
+    persistence.current = persistence.current.then(run, run);
+    await persistence.current;
+  }, [applyLikes]);
 
   useEffect(() => {
     function handleKeyDown(event: KeyboardEvent) {

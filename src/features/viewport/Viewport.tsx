@@ -254,8 +254,18 @@ export const Viewport: React.FC = () => {
             transform: `translate(${view.x}px, ${view.y}px) scale(${view.scale})`,
             transformOrigin: "center center",
           }}
-          className={`relative flex items-center justify-center overflow-hidden rounded-lg ${activePhoto.processedPath && viewMode !== "before" && !isActivePhotoLocked ? "processed-photo-glow" : ""}`}
+          className="relative flex items-center justify-center rounded-lg"
         >
+          <div
+            aria-hidden
+            data-active={
+              Boolean(activePhoto.processedPath) &&
+              viewMode !== "before" &&
+              !isActivePhotoLocked
+            }
+            className="processed-photo-glow pointer-events-none absolute inset-0 rounded-lg"
+          />
+          <div className="relative flex items-center justify-center overflow-hidden rounded-lg">
           <div
             className={`relative flex items-center justify-center transition-[filter] duration-300 ${
               isActivePhotoLocked ? "animate-blur-breathe" : "blur-0 brightness-100"
@@ -309,6 +319,7 @@ export const Viewport: React.FC = () => {
               </div>
             </div>
           ) : null}
+          </div>
         </div>
       )}
     </main>
