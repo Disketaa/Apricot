@@ -313,8 +313,13 @@ export const openProjectManualMeitu = (request: ProjectManualMeituRequest) =>
 export const projectManualMeituIsOpen = (request: ProjectManualMeituRequest) =>
   invoke<boolean>("project_manual_meitu_is_open", { request });
 
-export const saveProjectManualMeitu = (request: ProjectManualMeituRequest) =>
-  loggedInvoke<Project>("save_project_manual_meitu", { request });
+export async function saveProjectManualMeitu(request: ProjectManualMeituRequest) {
+  const project = await loggedInvoke<Project | null>("save_project_manual_meitu", { request });
+  if (!project) throw new Error("Meitu: результат не сохранён.");
+  return project;
+}
+export const pollProjectManualMeituResult = (request: ProjectManualMeituRequest) =>
+  invoke<Project | null>("save_project_manual_meitu", { request, importOnly: true });
 
 export const closeProjectManualMeitu = (request: ProjectManualMeituRequest) =>
   loggedInvoke<void>("close_project_manual_meitu", { request });
@@ -403,6 +408,9 @@ export const tapMeituPreview = (x: number, y: number, captureSessionId: string) 
   loggedInvoke<number | null>("meitu_preview_tap", { x, y, captureSessionId });
 export const startMeituLiveCapture = (id: string) =>
   invoke<void>("start_meitu_live_capture", { id });
+export const generateProjectThumbnail = (projectId: string, photoId: string, sourcePath: string) =>
+  invoke<ArrayBuffer>("generate_thumbnail", { projectId, photoId, sourcePath });
+
 export const getMeituLiveFrame = (id: string) => invoke<ArrayBuffer>("meitu_live_frame", { id });
 export const refreshMeituCaptureGeometry = (id: string) =>
   invoke<void>("refresh_meitu_capture_geometry", { id });

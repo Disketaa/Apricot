@@ -1805,74 +1805,6 @@ pub async fn prepare_meitu_project_batch(
     .map_err(|e| e.to_string())?
 }
 
-// Resolve only the installed Meitu package for the selected owner profile.
-fn meitu_recovery_uid(output: &str) -> Option<u32> {
-    let mut rows = output
-        .lines()
-        .filter_map(|line| line.trim().strip_prefix("package:com.mt.mtxx.mtxx uid:"));
-    let uid = rows.next()?.parse::<u32>().ok()?;
-    (rows.next().is_none() && (10_000..20_000).contains(&uid)).then_some(uid)
-}
-
-fn meitu_recovery_firewall_script(uid: u32) -> String {
-    // Probe both chains before mutating; a failure other than a missing rule
-    // must not cause an insert, and a later check must prove both rules.
-    format!(
-        r#"for tool in iptables ip6tables; do
-        "$tool" -w 2 -S OUTPUT >/dev/null || exit 86; done;
-        for tool in iptables ip6tables; do
-        if "$tool" -w 2 -C OUTPUT -m owner --uid-owner {uid} -j REJECT; then :;
-        else result=$?; [ "$result" -eq 1 ] || exit 87;
-        "$tool" -w 2 -I OUTPUT 1 -m owner --uid-owner {uid} -j REJECT || exit 88; fi; done;
-        for tool in iptables ip6tables; do
-        "$tool" -w 2 -C OUTPUT -m owner --uid-owner {uid} -j REJECT || exit 89; done"#
-    )
-}
-
-fn restore_meitu_runtime_isolation(
-    adb: &Path,
-    deadline: Instant,
-    cancelled: &impl Fn() -> bool,
-) -> Result<(), String> {
-    let timeout = check_runtime_recovery_budget(deadline, cancelled)?
-        .min(Duration::from_secs(COMMAND_TIMEOUT_SECS));
-    let package = run_command(
-        adb_cmd(adb).args([
-            "shell",
-            "pm",
-            "list",
-            "packages",
-            "-U",
-            "--user",
-            "0",
-            "com.mt.mtxx.mtxx",
-        ]),
-        timeout,
-    );
-    if !package.success {
-        return Err(format!(
-            "reading Meitu Android UID: {}",
-            describe_result(&package)
-        ));
-    }
-    let uid = meitu_recovery_uid(&package.stdout)
-        .ok_or("cannot identify the exact Meitu UID in user 0")?;
-    let timeout = check_runtime_recovery_budget(deadline, cancelled)?
-        .min(Duration::from_secs(COMMAND_TIMEOUT_SECS));
-    let script = format!(
-        "su -c {}",
-        worker::quote(&meitu_recovery_firewall_script(uid))
-    );
-    let result = run_command(adb_cmd(adb).args(["shell", &script]), timeout);
-    if !result.success {
-        return Err(format!(
-            "Meitu IPv4/IPv6 isolation could not be verified: {}",
-            describe_result(&result)
-        ));
-    }
-    Ok(())
-}
-
 fn runtime_recovery_stage_error(stage: &str, error: String) -> String {
     if android_runtime_lost(&error) {
         return format!(
@@ -1996,9 +1928,6 @@ pub async fn recover_meitu_project_runtime(
         check_runtime_recovery_budget(ready_deadline, &cancelled)?;
         android_animations::reassert_after_runtime_loss(&adb, &animation_session)
             .map_err(|error| runtime_recovery_stage_error("animation journal", error))?;
-        restore_meitu_runtime_isolation(&adb, ready_deadline, &cancelled)
-            .map_err(|error| runtime_recovery_stage_error("isolation", error))?;
-        check_runtime_recovery_budget(ready_deadline, &cancelled)?;
         if let Some(host_path) = persisted_host_path.as_deref() {
             verify_runtime_host_export(host_path).map_err(|error| {
                 runtime_recovery_stage_error("session/export reconciliation", error)
@@ -4774,6 +4703,9 @@ fn start_project_export(
                     if let Some(verify) = verify_editor {
                         verify()?;
                     }
+                    if let Some(native) = native {
+                        native.save_dispatched.set(true);
+                    }
                     let quick_save_result = export_tap(adb, point.0, point.1, native);
                     if project {
                         meitu_visual_trace::capture("export", 5, "after", "quick-save");
@@ -4798,6 +4730,9 @@ fn start_project_export(
             );
             if let Some(verify) = verify_editor {
                 verify()?;
+            }
+            if let Some(native) = native {
+                native.save_dispatched.set(true);
             }
             let save_result = export_tap(adb, point.0, point.1, native);
             if project {
@@ -4931,11 +4866,11 @@ fn save_project_scenario_photo(
     logs: &mut Vec<String>,
     project: bool,
 ) -> Result<String, String> {
-    export_scenario_photo(adb, logs, project, None, None, None)
+    export_scenario_photo(adb, logs, project, None, None, None, None)
 }
 
 fn export_template_diagnostic(adb: &Path, target: &Path) -> Result<(), String> {
-    export_scenario_photo(adb, &mut Vec::new(), true, Some(target), None, None).map(|_| ())
+    export_scenario_photo(adb, &mut Vec::new(), true, Some(target), None, None, None).map(|_| ())
 }
 
 fn export_scenario_photo(
@@ -4945,6 +4880,7 @@ fn export_scenario_photo(
     diagnostic: Option<&Path>,
     verify_editor: Option<&dyn Fn() -> Result<(), String>>,
     native: Option<&project_manual_meitu::NativeExport>,
+    manual_import_before: Option<&[String]>,
 ) -> Result<String, String> {
     if project {
         let batch = project_batch().lock().map_err(|e| e.to_string())?;
@@ -4975,7 +4911,10 @@ fn export_scenario_photo(
     }
     let labels = ["Сохранить", "Save"];
     let export_all = Instant::now();
-    let before = recent_meitu_exports(adb)?;
+    let before = match manual_import_before {
+        Some(before) => before.to_vec(),
+        None => recent_meitu_exports(adb)?,
+    };
     eprintln!(
         "[audit] {} export.inventory_ms={}",
         worker_context(),
@@ -4989,7 +4928,11 @@ fn export_scenario_photo(
             .map_err(|e| e.to_string())?
             .save_attempt = Some((worker::user(), before.clone()));
     }
-    let (save, mut confirmed) = start_project_export(adb, logs, project, verify_editor, native)?;
+    let (save, mut confirmed) = if manual_import_before.is_some() {
+        ((-1, -1), true)
+    } else {
+        start_project_export(adb, logs, project, verify_editor, native)?
+    };
     if project {
         meitu_visual_trace::capture("export", 6, "before", "wait-for-export");
     }
@@ -5024,6 +4967,14 @@ fn export_scenario_photo(
                 .unwrap_or(0);
             let remote = fields.next().unwrap_or_default();
             if size > 0 && !remote.is_empty() {
+                if manual_import_before.is_some() {
+                    if let Some(verify) = verify_editor {
+                        verify()?;
+                    }
+                    if !project_manual_meitu::native_export_owned(adb, remote)? {
+                        return Err("Native Meitu export ownership not confirmed".into());
+                    }
+                }
                 let directory = crate::commands::projects::root()?.join(".meitu-temp");
                 std::fs::create_dir_all(&directory).map_err(|error| error.to_string())?;
                 let extension = Path::new(remote)
@@ -5046,7 +4997,10 @@ fn export_scenario_photo(
                 // export. The entry is retired only after verified host
                 // persistence and Android-side removal.
                 let journal_started = Instant::now();
-                if let Ok(root) = crate::commands::projects::root() {
+                // A manual user Save is retained in Android storage, not queued for cleanup.
+                if manual_import_before.is_none()
+                    && let Ok(root) = crate::commands::projects::root()
+                {
                     storage_hygiene::record_export_journal(
                         &root,
                         &storage_hygiene::ExportJournalEntry {
@@ -7528,34 +7482,6 @@ mod meitu_window_tests {
         assert!(!runtime_save_proof_matches(&batch, "run-2"));
         batch.begin_open().unwrap();
         assert!(!runtime_save_proof_matches(&batch, "run-1"));
-    }
-
-    #[test]
-    fn runtime_recovery_rejects_ambiguous_uid_and_scopes_both_ip_families() {
-        assert_eq!(
-            meitu_recovery_uid("package:com.mt.mtxx.mtxx uid:10084\n"),
-            Some(10084)
-        );
-        assert_eq!(
-            meitu_recovery_uid("package:com.mt.mtxx.mtxx.other uid:10084\n"),
-            None
-        );
-        assert_eq!(
-            meitu_recovery_uid(
-                "package:com.mt.mtxx.mtxx uid:10084\npackage:com.mt.mtxx.mtxx uid:10085"
-            ),
-            None
-        );
-        assert_eq!(
-            meitu_recovery_uid("package:com.mt.mtxx.mtxx uid:1010084"),
-            None
-        );
-        let script = meitu_recovery_firewall_script(10084);
-        assert!(script.contains("for tool in iptables ip6tables"));
-        assert!(script.contains("-C OUTPUT -m owner --uid-owner 10084 -j REJECT"));
-        assert!(script.contains("-I OUTPUT 1 -m owner --uid-owner 10084 -j REJECT"));
-        assert!(!script.contains(" -F "));
-        assert!(!script.contains(" -P "));
     }
 
     #[test]

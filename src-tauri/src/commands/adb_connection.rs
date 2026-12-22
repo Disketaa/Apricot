@@ -650,6 +650,7 @@ pub fn ensure_adb_connected(adb: &Path) -> Result<(), String> {
         adb,
         Instant::now() + Duration::from_secs(CONNECTION_TIMEOUT_SECS),
         false,
+        true,
         &|| false,
     )
 }
@@ -659,7 +660,12 @@ pub(crate) fn ensure_adb_connected_recovery(
     deadline: Instant,
     cancelled: &impl Fn() -> bool,
 ) -> Result<(), String> {
-    ensure_adb_connected_impl(adb, deadline, true, cancelled)
+    ensure_adb_connected_impl(adb, deadline, true, true, cancelled)
+}
+
+/// Use the ordinary ADB reconnect/readiness path without ever launching WSA.
+pub(crate) fn wait_for_adb_reconnect(adb: &Path, deadline: Instant) -> Result<(), String> {
+    ensure_adb_connected_impl(adb, deadline, true, false, &|| false)
 }
 
 pub(crate) fn sleep_recovery_poll(duration: Duration, cancelled: &impl Fn() -> bool) {
@@ -677,6 +683,7 @@ fn ensure_adb_connected_impl(
     adb: &Path,
     deadline: Instant,
     recovery: bool,
+    allow_launch: bool,
     cancelled: &impl Fn() -> bool,
 ) -> Result<(), String> {
     if cancelled() {
@@ -815,7 +822,7 @@ fn ensure_adb_connected_impl(
                 return connected(adb, attempt, start, deadline, recovery, cancelled);
             }
             ConnectionDecision::Fail => break,
-            ConnectionDecision::LaunchWsa => {
+            ConnectionDecision::LaunchWsa if allow_launch => {
                 // A failed process query is not proof WSA needs launching.
                 let needs_launch =
                     !recovery || wsa_running_with_deadline(Some(deadline)) == Some(false);
@@ -835,7 +842,7 @@ fn ensure_adb_connected_impl(
                     ),
                 );
             }
-            ConnectionDecision::Retry => {}
+            ConnectionDecision::LaunchWsa | ConnectionDecision::Retry => {}
         }
 
         // Step 8: retry within the shared budget.

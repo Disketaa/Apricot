@@ -21,7 +21,6 @@ import {
   FolderOpen,
   Layers,
   MousePointerClick,
-  Smartphone,
 } from "lucide-react";
 import React, { useEffect, useState } from "react";
 
@@ -30,12 +29,6 @@ import { useEditorStore } from "@/store/useEditorStore";
 import apricotLogo from "../../../src-tauri/icons/128x128.png";
 
 const WORKSPACE_ENTRY = "h-full motion-safe:animate-[screen-enter_180ms_ease-out_both]";
-
-const MEITU_PROFILES = [
-  { worker: 0, label: "Открыть профиль 1" },
-  { worker: 1, label: "Открыть профиль 2" },
-  { worker: 2, label: "Открыть профиль 3" },
-];
 
 export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) => {
   const [tab, setTab] = useState<"projects" | "templates" | "benchmark">("projects");
@@ -61,11 +54,11 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
   const [version, setVersion] = useState("");
   const [openingMeitu, setOpeningMeitu] = useState(false);
   const [meituError, setMeituError] = useState("");
-  const openMeitu = async (profileWorker: number) => {
+  const openMeitu = async () => {
     setOpeningMeitu(true);
     setMeituError("");
     try {
-      await openMeituConsent(profileWorker);
+      await openMeituConsent(0);
     } catch (e) {
       setMeituError(String(e));
     } finally {
@@ -182,28 +175,6 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
             }}
           />
         </div>
-        <hr className="my-4 border-white/[0.08]" />
-        <div className="flex flex-col gap-2" role="group" aria-labelledby="meitu-profiles-heading">
-          <div id="meitu-profiles-heading" className="text-xs font-medium text-white/40">
-            ПРОФИЛИ MEITU
-          </div>
-          {MEITU_PROFILES.map(({ worker, label }) => (
-            <StudioButton
-              key={worker}
-              icon={Smartphone}
-              label={label}
-              variant="secondary"
-              alignLeft
-              disabled={processing || openingMeitu}
-              onClick={() => void openMeitu(worker)}
-            />
-          ))}
-          {meituError ? (
-            <p className="text-xs text-red-400" role="alert">
-              {meituError}
-            </p>
-          ) : null}
-        </div>
         {current && showProjectActions && (
           <div className="mt-auto flex flex-col gap-2">
             <StudioButton
@@ -233,10 +204,10 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
           <div className={WORKSPACE_ENTRY}>
             <MeituTemplatesWorkspace
               bindings={templateCatalog.bindings}
-              catalogError={templateCatalog.error}
+              catalogError={templateCatalog.error || meituError}
               openingMeitu={openingMeitu}
               disabled={processing}
-              onOpenMeitu={() => void openMeitu(0)}
+              onOpenMeitu={() => void openMeitu()}
               onBindingsChange={(bindings) => setTemplateCatalog({ bindings, error: "" })}
             />
           </div>

@@ -191,10 +191,6 @@ export const Filmstrip: React.FC = () => {
 
   const requestUndo = () => {
     if (!project || !canUndo || undoCount === null) return;
-    if (undoSelection.photos.length === 1) {
-      void undoLastEdit(project.id, undoSelection.photos, false);
-      return;
-    }
     setUndoBatchError("");
     setUndoBatch({
       projectId: project.id,
@@ -236,9 +232,21 @@ export const Filmstrip: React.FC = () => {
       )}
       {undoBatch && (
         <StudioConfirmDialog
-          title="Отменить последнее изменение выбранных фото?"
-          description={`У ${undoBatch.photos.length} фото будет отменено по одному изменению. У каждого фото останется ${undoBatch.count - 1} доступных откатов.`}
-          confirmLabel={`Отменить для ${undoBatch.photos.length} фото`}
+          title={
+            undoBatch.photos.length === 1
+              ? "Отменить последнее изменение?"
+              : "Отменить последнее изменение выбранных фото?"
+          }
+          description={
+            undoBatch.photos.length === 1
+              ? `Вернётся предыдущая версия фото. Останется откатов: ${undoBatch.count - 1}.`
+              : `У ${undoBatch.photos.length} фото будет отменено по одному изменению. У каждого фото останется ${undoBatch.count - 1} доступных откатов.`
+          }
+          confirmLabel={
+            undoBatch.photos.length === 1
+              ? "Отменить изменение"
+              : `Отменить для ${undoBatch.photos.length} фото`
+          }
           busyLabel="Отмена изменений..."
           busy={undoBusy}
           error={undoBatchError}
@@ -414,10 +422,13 @@ export const Filmstrip: React.FC = () => {
                       className="group absolute top-0 left-0 h-[72px] w-[72px] cursor-pointer overflow-hidden rounded-lg bg-[#2C2C2E]"
                       style={position}
                     >
-                      {src && (
+                      {project && (src || photo.processedPath) && (
                         <FilmstripThumbnail
-                          key={src}
+                          key={photo.processedPath ?? src}
                           src={src}
+                          projectId={project.id}
+                          photoId={photo.id}
+                          processedPath={photo.processedPath}
                           alt={photo.name}
                           processing={isCurrentProcessing}
                           queued={isQueued}

@@ -2,11 +2,12 @@ import {
   closeProjectManualMeitu,
   getProjectManualMeituSession,
   openProjectManualMeitu,
+  pollProjectManualMeituResult,
   projectManualMeituIsOpen,
   type ProjectManualMeituRequest,
   saveProjectManualMeitu,
 } from "@shared/lib/tauri";
-import { StudioButton, StudioConfirmDialog } from "@shared/ui";
+import { StudioButton, StudioConfirmDialog, StudioIconButton } from "@shared/ui";
 import { ExternalLink, LoaderCircle, Save, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
@@ -79,24 +80,42 @@ export function ProjectManualMeituAction() {
     const timer = window.setInterval(async () => {
       if (pending || busy.current) return;
       pending = true;
+      busy.current = true;
       try {
+        const project = await pollProjectManualMeituResult(session);
+        if (current.current !== session) return;
+        if (project) {
+          const store = useEditorStore.getState();
+          if (store.project?.id === session.projectId) {
+            store.syncProjectPhotos(project, false, [session.photoId]);
+            store.setViewMode("after");
+          }
+          release(session);
+          if (mounted.current) setError("");
+          return;
+        }
+        if (disposed) return;
         const open = await projectManualMeituIsOpen(session);
-        if (disposed || busy.current || current.current !== session) return;
+        if (disposed || current.current !== session) return;
         consecutiveClosed = open ? 0 : consecutiveClosed + 1;
-        if (consecutiveClosed >= 2) await discard(session);
+        if (consecutiveClosed >= 2) {
+          busy.current = false;
+          await discard(session);
+        }
       } catch {
         // An unavailable WSA connection is not proof the editor closed.
         // The user can explicitly close the Apricot session at any time.
         consecutiveClosed = 0;
       } finally {
         pending = false;
+        busy.current = false;
       }
     }, CLOSED_POLL_MS);
     return () => {
       disposed = true;
       window.clearInterval(timer);
     };
-  }, [discard, session]);
+  }, [discard, release, session]);
 
   const open = async (replacement?: {
     existing: ProjectManualMeituRequest;
@@ -211,23 +230,27 @@ export function ProjectManualMeituAction() {
         </p>
       )}
       {session ? (
-        <div className="flex items-center gap-2">
-          <StudioButton
-            icon={operation === "saving" ? LoaderCircle : Save}
-            label={operation === "saving" ? "Сохраняем..." : "Сохранить"}
-            onClick={() => void save(session)}
-            disabled={operation !== null}
-            variant="primary"
-          />
-          <StudioButton
-            icon={X}
-            label="Закрыть"
-            onClick={() => void discard(session)}
-            disabled={operation !== null}
-            variant="secondary"
-          />
+        <div className="flex min-w-0 items-center gap-2">
+          <div className="min-w-0 flex-1">
+            <StudioButton
+              icon={operation === "saving" ? LoaderCircle : Save}
+              label={operation === "saving" ? "Сохраняем..." : "Сохранить"}
+              onClick={() => void save(session)}
+              disabled={operation !== null}
+              variant="secondary"
+              accent="apricot"
+            />
+          </div>
+          <div className="shrink-0">
+            <StudioIconButton
+              icon={X}
+              label="Закрыть Meitu"
+              onClick={() => void discard(session)}
+              disabled={operation !== null}
+            />
+          </div>
           <span className="sr-only" role="status">
-            Meitu открыт. Чтобы сохранить результат в проект, нажмите здесь в Apricot.
+            Meitu открыт. Быстрое сохранение в Meitu автоматически импортирует результат в проект.
           </span>
         </div>
       ) : (

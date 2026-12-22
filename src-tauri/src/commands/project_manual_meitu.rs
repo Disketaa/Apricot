@@ -25,6 +25,7 @@ struct ManualSession {
     editor: NativeEditor,
     input: String,
     save_started: bool,
+    before_exports: Vec<String>,
     staged_export: Option<String>,
     // Holding this existing OS file lease keeps the Android animation queue
     // and other Apricot manual editors out until this session is released.
@@ -145,6 +146,7 @@ pub(super) struct NativeExport {
     jar: String,
     hierarchy: Option<std::sync::Arc<crate::commands::meitu_hierarchy::HierarchySession>>,
     pub(super) screen: [i32; 4],
+    pub(super) save_dispatched: std::cell::Cell<bool>,
 }
 
 fn native_screen_size(output: &str) -> Option<[i32; 4]> {
@@ -190,6 +192,7 @@ impl NativeExport {
             jar,
             hierarchy: None,
             screen,
+            save_dispatched: std::cell::Cell::new(false),
         };
         let pushed = run_command(
             adb_cmd(adb).arg("push").arg(&local).arg(&export.jar),
@@ -253,6 +256,46 @@ impl Drop for NativeExport {
         }
     }
 }
+fn owns_task(state: &CalibrationWindowState, boot: &str, expected: &NativeEditor) -> bool {
+    boot == expected.boot
+        && state.editor_window.as_deref() == Some(expected.window.as_str())
+        && state.editor_root_task == Some(expected.task)
+        && !state.editor_exiting
+}
+
+fn still_owns_task(adb: &Path, expected: &NativeEditor) -> Result<(), String> {
+    let (state, boot) = inspect_default_editor(adb)?;
+    if owns_task(&state, &boot, expected) {
+        Ok(())
+    } else {
+        Err("Meitu: исходный редактор больше не принадлежит этой фотографии.".into())
+    }
+}
+
+// Verify the exact newly indexed path and package owner before accepting a native
+// user Save. A missing or ambiguous MediaStore response is not proof.
+pub(super) fn native_export_owned(adb: &Path, remote: &str) -> Result<bool, String> {
+    let relative = remote
+        .strip_prefix("/sdcard/")
+        .ok_or("Native export outside owner storage")?;
+    let canonical = format!("/storage/emulated/0/{relative}");
+    let predicate = worker::quote(&format!(
+        "_data = '{}' AND owner_package_name = 'com.mt.mtxx.mtxx'",
+        canonical.replace('\'', "''")
+    ));
+    let script = format!(
+        "content query --user 0 --uri content://media/external/images/media --projection _id:_data --where {predicate}"
+    );
+    let result = run_command(
+        adb_cmd(adb).args(["shell", &script]),
+        Duration::from_secs(3),
+    );
+    let output = cleanup_media_inventory(&result)?;
+    let mut rows = output
+        .lines()
+        .filter_map(storage_hygiene::media_inventory_row);
+    Ok(rows.next().is_some_and(|(_, _, path)| path == canonical) && rows.next().is_none())
+}
 fn current_editor(adb: &Path) -> Result<Option<NativeEditor>, String> {
     let (state, boot) = inspect_default_editor(adb)?;
     Ok(live_editor(&state, boot))
@@ -292,7 +335,7 @@ fn close_owned_editor(adb: &Path, active: &ManualSession) -> Result<(), String> 
     if boot != active.editor.boot {
         return Ok(());
     }
-    if live_editor(&state, boot).as_ref() == Some(&active.editor) {
+    if owns_task(&state, &boot, &active.editor) {
         force_stop_meitu_for_user(adb, 0)?;
     } else if state.editor_window.as_deref() == Some(active.editor.window.as_str())
         || meitu_visible_on_default_display(adb)?
@@ -345,6 +388,7 @@ pub async fn open_project_manual_meitu(
         let (source, pin) = projects::pin_project_current(&request.project_id, &request.photo_id)?;
         let input = photo_prefetch::prepare_foreground(&adb, &source, false, true)?;
         drop(pin);
+        let before_exports = recent_meitu_exports(&adb)?;
         let launched = run_command(
             adb_cmd(&adb).args([
                 "shell",
@@ -392,6 +436,7 @@ pub async fn open_project_manual_meitu(
                     editor,
                     input: input.path,
                     save_started: false,
+                    before_exports,
                     staged_export: None,
                     _animation_lease: lease,
                 });
@@ -470,7 +515,8 @@ pub async fn close_project_manual_meitu(request: ProjectManualMeituRequest) -> R
 #[tauri::command]
 pub async fn save_project_manual_meitu(
     request: ProjectManualMeituRequest,
-) -> Result<projects::ProjectData, String> {
+    import_only: Option<bool>,
+) -> Result<Option<projects::ProjectData>, String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _operation = MEITU_OPERATION
             .try_lock()
@@ -492,19 +538,36 @@ pub async fn save_project_manual_meitu(
         drop(pin);
 
         let adb = adb_path()?;
-        if needs_android_save(active.staged_export.as_deref(), active.save_started)? {
-            still_owns_editor(&adb, &active.editor)?;
-            let native = NativeExport::start(&adb, &active.request.session_id)?;
-            active.save_started = true;
-            let verify_editor = || still_owns_editor(&adb, &active.editor);
-            active.staged_export = Some(export_scenario_photo(
-                &adb,
-                &mut Vec::new(),
-                false,
-                None,
-                Some(&verify_editor),
-                Some(&native),
-            )?);
+        if active.staged_export.is_none() {
+            let import_only = import_only.unwrap_or(false);
+            let candidate = project_export_candidate(
+                &active.before_exports, recent_meitu_exports(&adb)?, &worker::storage(), None,
+            )?;
+            if let Some(candidate) = candidate {
+                let remote = candidate.splitn(3, '|').nth(2).ok_or("Invalid native export candidate")?;
+                if !native_export_owned(&adb, remote)? {
+                    return Err("Meitu: фото ещё не зарегистрировано в MediaStore. Подождите и повторите.".into());
+                }
+                still_owns_task(&adb, &active.editor)?;
+                let verify_task = || still_owns_task(&adb, &active.editor);
+                active.staged_export = Some(export_scenario_photo(
+                    &adb, &mut Vec::new(), false, None, Some(&verify_task), None, Some(&active.before_exports),
+                )?);
+            } else if import_only {
+                return Ok(None);
+            } else if needs_android_save(active.staged_export.as_deref(), active.save_started)? {
+                still_owns_task(&adb, &active.editor)?;
+                if current_editor(&adb)?.as_ref() != Some(&active.editor) {
+                    return Err("Meitu: редактор скрыт. Откройте его окно и нажмите быстрое сохранение; Apricot импортирует результат автоматически.".into());
+                }
+                let native = NativeExport::start(&adb, &active.request.session_id)?;
+                let verify_editor = || still_owns_editor(&adb, &active.editor);
+                let result = export_scenario_photo(
+                    &adb, &mut Vec::new(), false, None, Some(&verify_editor), Some(&native), None,
+                );
+                active.save_started |= native.save_dispatched.get();
+                active.staged_export = Some(result?);
+            }
         }
         let output = active
             .staged_export
@@ -522,7 +585,7 @@ pub async fn save_project_manual_meitu(
             ));
         }
         slot.take();
-        Ok(project)
+        Ok(Some(project))
     })
     .await
     .map_err(|error| error.to_string())?

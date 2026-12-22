@@ -11,7 +11,9 @@ use serde::{Deserialize, Serialize};
 use tauri::Manager;
 
 use super::{
-    adb_connection::{ADB_TARGET, adb_cmd, adb_path, describe_result, run_command},
+    adb_connection::{
+        ADB_TARGET, adb_cmd, adb_path, describe_result, run_command, wait_for_adb_reconnect,
+    },
     meitu_worker::quote,
 };
 
@@ -24,6 +26,7 @@ const JOURNAL: &str = "android-animations-restore.json";
 const MAX_RUNTIME_RECOVERIES: u8 = 3;
 const VERSION: u32 = 1;
 const TIMEOUT: Duration = Duration::from_secs(5);
+const RESTORE_RECONNECT_BUDGET: Duration = Duration::from_secs(25);
 type Scales = [Option<String>; 3];
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -120,7 +123,7 @@ pub(super) fn prepare(adb: &Path, session: &str) -> Result<Option<String>, Strin
     if batch.prepared {
         return Ok(None); // Existing queue re-preparing its workers after recovery.
     }
-    let result = begin(&batch.data, session, &mut Adb(adb))?;
+    let result = begin(&batch.data, session, &mut Adb(adb, None))?;
     batch.prepared = true;
     Ok(result)
 }
@@ -148,7 +151,7 @@ pub(super) fn reassert_after_runtime_loss(adb: &Path, session: &str) -> Result<(
         .as_ref()
         .filter(|batch| batch.session == session && batch.prepared)
         .ok_or("Meitu: animation session changed during runtime recovery")?;
-    reassert_journal(&batch.data, session, &mut Adb(adb)).map_err(pending)
+    reassert_journal(&batch.data, session, &mut Adb(adb, None)).map_err(pending)
 }
 
 fn reassert_journal(data: &Path, session: &str, device: &mut impl Settings) -> Result<(), String> {
@@ -180,7 +183,7 @@ pub(super) fn finish(session: &str) -> Result<(), String> {
     // Release the lease even if ADB disappeared. Unverified state remains on disk.
     if let Some(entry) = load(&batch.data).map_err(pending)? {
         let adb = adb_path().map_err(pending)?;
-        restore(&batch.data, &entry, &mut Adb(&adb)).map_err(pending)?;
+        restore_at_queue_finish(&batch.data, &entry, &mut Adb(&adb, None)).map_err(pending)?;
     }
     Ok(())
 }
@@ -199,7 +202,7 @@ pub(super) fn manual(app: &tauri::AppHandle, adb: &Path) -> Result<File, String>
     ensure_no_queue()?;
     let data = data(app)?;
     let lease = claim(&data)?;
-    recover(&data, &mut Adb(adb), true)?;
+    recover(&data, &mut Adb(adb, None), true)?;
     Ok(lease)
 }
 
@@ -258,6 +261,7 @@ fn save(data: &Path, entry: &Journal) -> Result<(), String> {
 
 trait Settings {
     fn identity(&mut self) -> Result<Environment, String>;
+    fn reconnect(&mut self, deadline: Instant) -> Result<(), String>;
     fn read(&mut self, environment: &Environment) -> Result<Scales, String>;
     fn write(
         &mut self,
@@ -267,11 +271,19 @@ trait Settings {
     ) -> Result<(), String>;
 }
 
-struct Adb<'a>(&'a Path);
+struct Adb<'a>(&'a Path, Option<Instant>);
 
 impl Adb<'_> {
     fn shell(&self, script: &str) -> Result<String, String> {
-        let result = run_command(adb_cmd(self.0).args(["shell", script]), TIMEOUT);
+        let timeout = self.1.map_or(TIMEOUT, |deadline| {
+            deadline
+                .saturating_duration_since(Instant::now())
+                .min(TIMEOUT)
+        });
+        if timeout.is_zero() {
+            return Err("animation restore reconnect budget exhausted".into());
+        }
+        let result = run_command(adb_cmd(self.0).args(["shell", script]), timeout);
         if result.success {
             Ok(result.stdout)
         } else {
@@ -291,6 +303,11 @@ impl Adb<'_> {
 }
 
 impl Settings for Adb<'_> {
+    fn reconnect(&mut self, deadline: Instant) -> Result<(), String> {
+        self.1 = Some(deadline);
+        wait_for_adb_reconnect(self.0, deadline)
+    }
+
     fn identity(&mut self) -> Result<Environment, String> {
         let output = self.shell(r#"a=$(settings --user 0 get secure android_id) && s=$(getprop ro.serialno) && printf 'id=%s\nserial=%s\n' "$a" "$s""#)?;
         let mut lines = output.lines();
@@ -366,23 +383,122 @@ fn parse_scales(output: &str) -> Result<Scales, String> {
     Ok(values)
 }
 
-fn restore(data: &Path, entry: &Journal, device: &mut impl Settings) -> Result<(), String> {
-    if device.identity()? != entry.environment {
-        return Err("connected Android is not the environment that owns the journal".into());
-    }
-    let started = Instant::now();
-    if device.read(&entry.environment)? != entry.original {
-        let applied = device.write(&entry.environment, &entry.original, true);
-        let actual = device.read(&entry.environment);
-        if !actual.is_ok_and(|values| values == entry.original) {
-            return Err(applied
-                .err()
-                .unwrap_or_else(|| "restored animation values could not be verified".into()));
+struct RestoreFailure {
+    message: String,
+    retry: bool,
+}
+
+impl RestoreFailure {
+    fn terminal(message: String) -> Self {
+        Self {
+            message,
+            retry: false,
         }
     }
-    fs::remove_file(data.join(JOURNAL)).map_err(|error| error.to_string())?;
+
+    fn readback(message: String) -> Self {
+        Self {
+            message,
+            retry: true,
+        }
+    }
+}
+
+fn identity_read_failed(error: String) -> RestoreFailure {
+    let lower = error.to_ascii_lowercase();
+    let transport = [
+        "device offline",
+        "device '127.0.0.1:58526' not found",
+        "no devices/emulators found",
+        "adb disconnected",
+        "transport is closing",
+        "connection reset",
+        "broken pipe",
+        "deadobjectexception",
+        "timed out",
+    ]
+    .iter()
+    .any(|marker| lower.contains(marker));
+    RestoreFailure {
+        message: format!("animation restore device check failed: {error}"),
+        retry: transport,
+    }
+}
+
+fn restore_attempt(
+    data: &Path,
+    entry: &Journal,
+    device: &mut impl Settings,
+) -> Result<(), RestoreFailure> {
+    if device.identity().map_err(identity_read_failed)? != entry.environment {
+        return Err(RestoreFailure::terminal(
+            "connected Android is not the environment that owns the journal".into(),
+        ));
+    }
+    let started = Instant::now();
+    if device.read(&entry.environment).map_err(|error| {
+        RestoreFailure::readback(format!(
+            "animation restore initial readback failed: {error}"
+        ))
+    })? != entry.original
+    {
+        let written = device.write(&entry.environment, &entry.original, true);
+        let verification = match device.read(&entry.environment) {
+            Ok(actual) if actual == entry.original => Ok(()),
+            Ok(actual) => {
+                let keys = KEYS
+                    .into_iter()
+                    .zip(actual.iter().zip(&entry.original))
+                    .filter_map(|(key, (observed, expected))| (observed != expected).then_some(key))
+                    .collect::<Vec<_>>()
+                    .join(", ");
+                Err(RestoreFailure::terminal(format!(
+                    "animation restore readback differs for: {keys}"
+                )))
+            }
+            Err(error) => Err(RestoreFailure::readback(format!(
+                "animation restore readback failed: {error}"
+            ))),
+        };
+        if let Err(mut failure) = verification {
+            if let Err(write) = written {
+                failure.message = format!(
+                    "animation restore write failed: {write}; {}",
+                    failure.message
+                );
+            }
+            return Err(failure);
+        }
+    }
+    fs::remove_file(data.join(JOURNAL))
+        .map_err(|error| RestoreFailure::terminal(error.to_string()))?;
     log(&entry.session, "restore", Some(started));
     Ok(())
+}
+
+fn restore(data: &Path, entry: &Journal, device: &mut impl Settings) -> Result<(), String> {
+    restore_attempt(data, entry, device).map_err(|failure| failure.message)
+}
+
+fn restore_at_queue_finish(
+    data: &Path,
+    entry: &Journal,
+    device: &mut impl Settings,
+) -> Result<(), String> {
+    let failure = match restore_attempt(data, entry, device) {
+        Ok(()) => return Ok(()),
+        Err(failure) if !failure.retry => return Err(failure.message),
+        Err(failure) => failure,
+    };
+    // Finish still owns the queue's OS lease. A new queue or manual editor
+    // cannot race this one attempt at the fixed endpoint and same owner.
+    log(&entry.session, "restore-reconnect", None);
+    let deadline = Instant::now() + RESTORE_RECONNECT_BUDGET;
+    device
+        .reconnect(deadline)
+        .map_err(|error| format!("{}; reconnect: {error}", failure.message))?;
+    restore_attempt(data, entry, device)
+        .map_err(|error| format!("{}; after reconnect: {}", failure.message, error.message))
 }
 
 fn pending(error: String) -> String {
@@ -524,7 +640,12 @@ mod tests {
         writes: RefCell<Vec<bool>>,
         fail_disable: bool,
         fail_restore: bool,
+        ignore_restore_write: bool,
+        disconnect_after_restore: bool,
         offline: bool,
+        reconnect_error: bool,
+        reconnect_owner: Option<Environment>,
+        reconnects: usize,
     }
 
     impl Fake {
@@ -540,12 +661,30 @@ mod tests {
                 writes: RefCell::default(),
                 fail_disable: false,
                 fail_restore: false,
+                ignore_restore_write: false,
+                disconnect_after_restore: false,
                 offline: false,
+                reconnect_error: false,
+                reconnect_owner: None,
+                reconnects: 0,
             }
         }
     }
 
     impl Settings for Fake {
+        fn reconnect(&mut self, deadline: Instant) -> Result<(), String> {
+            assert!(deadline > Instant::now());
+            self.reconnects += 1;
+            if self.reconnect_error {
+                return Err("ADB still offline".into());
+            }
+            if let Some(environment) = self.reconnect_owner.take() {
+                self.env = environment;
+            }
+            self.offline = false;
+            Ok(())
+        }
+
         fn identity(&mut self) -> Result<Environment, String> {
             if self.offline {
                 Err("ADB disconnected".into())
@@ -556,6 +695,9 @@ mod tests {
 
         fn read(&mut self, env: &Environment) -> Result<Scales, String> {
             assert_eq!(env, &self.env);
+            if self.offline {
+                return Err("ADB disconnected".into());
+            }
             Ok(self.values.clone())
         }
 
@@ -578,7 +720,13 @@ mod tests {
                 self.values[0] = values[0].clone();
                 return Err("partial disable".into());
             }
+            if restore && self.ignore_restore_write {
+                return Ok(());
+            }
             self.values.clone_from(values);
+            if restore && self.disconnect_after_restore {
+                self.offline = true;
+            }
             Ok(())
         }
     }
@@ -615,6 +763,82 @@ mod tests {
         assert_eq!(fake.values, original);
         assert!(!fixture.0.join(JOURNAL).exists());
         assert_eq!(&*fake.writes.borrow(), &[false, true]);
+    }
+
+    #[test]
+    fn lost_restore_readback_preserves_journal_until_same_android_confirms_without_rewrite() {
+        let fixture = Fixture::new();
+        let mut fake = Fake::new(&fixture.0);
+        let original = fake.values.clone();
+        begin(&fixture.0, "test-reconnect", &mut fake).unwrap();
+        let snapshot = fs::read(fixture.0.join(JOURNAL)).unwrap();
+        let entry = load(&fixture.0).unwrap().unwrap();
+        fake.disconnect_after_restore = true;
+        let error = restore(&fixture.0, &entry, &mut fake).unwrap_err();
+        assert!(error.contains("animation restore readback failed: ADB disconnected"));
+        assert_eq!(fs::read(fixture.0.join(JOURNAL)).unwrap(), snapshot);
+        assert_eq!(fake.values, original);
+        fake.offline = false;
+        recover(&fixture.0, &mut fake, true).unwrap();
+        assert!(!fixture.0.join(JOURNAL).exists());
+        assert_eq!(&*fake.writes.borrow(), &[false, true]);
+    }
+
+    #[test]
+    fn restore_exit_zero_with_different_values_keeps_the_journal() {
+        let fixture = Fixture::new();
+        let mut fake = Fake::new(&fixture.0);
+        begin(&fixture.0, "test-mismatch", &mut fake).unwrap();
+        let snapshot = fs::read(fixture.0.join(JOURNAL)).unwrap();
+        let entry = load(&fixture.0).unwrap().unwrap();
+        fake.ignore_restore_write = true;
+        let error = restore(&fixture.0, &entry, &mut fake).unwrap_err();
+        assert!(error.contains("animation restore readback differs for:"));
+        assert!(error.contains("transition_animation_scale"));
+        assert_eq!(fs::read(fixture.0.join(JOURNAL)).unwrap(), snapshot);
+    }
+
+    #[test]
+    fn queue_finish_reconnects_once_and_verifies_original_values_without_rewrite() {
+        let fixture = Fixture::new();
+        let mut fake = Fake::new(&fixture.0);
+        let original = fake.values.clone();
+        begin(&fixture.0, "test-finish-reconnect", &mut fake).unwrap();
+        fake.disconnect_after_restore = true;
+        let entry = load(&fixture.0).unwrap().unwrap();
+        restore_at_queue_finish(&fixture.0, &entry, &mut fake).unwrap();
+        assert_eq!(fake.reconnects, 1);
+        assert_eq!(fake.values, original);
+        assert!(!fixture.0.join(JOURNAL).exists());
+        assert_eq!(&*fake.writes.borrow(), &[false, true]);
+    }
+
+    #[test]
+    fn queue_finish_retains_journal_if_reconnect_fails_or_returns_a_different_owner() {
+        for wrong_owner in [true, false] {
+            let fixture = Fixture::new();
+            let mut fake = Fake::new(&fixture.0);
+            begin(&fixture.0, "test-finish-reconnect-fails", &mut fake).unwrap();
+            let entry = load(&fixture.0).unwrap().unwrap();
+            let snapshot = fs::read(fixture.0.join(JOURNAL)).unwrap();
+            fake.disconnect_after_restore = true;
+            if wrong_owner {
+                let mut other = fake.env.clone();
+                other.android_id = "1234abcd1234abcd".into();
+                fake.reconnect_owner = Some(other);
+            } else {
+                fake.reconnect_error = true;
+            }
+            let error = restore_at_queue_finish(&fixture.0, &entry, &mut fake).unwrap_err();
+            assert!(error.contains(if wrong_owner {
+                "not the environment that owns the journal"
+            } else {
+                "ADB still offline"
+            }));
+            assert_eq!(fake.reconnects, 1);
+            assert_eq!(fs::read(fixture.0.join(JOURNAL)).unwrap(), snapshot);
+            assert_eq!(&*fake.writes.borrow(), &[false, true]);
+        }
     }
 
     #[test]
