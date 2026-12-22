@@ -25,10 +25,39 @@ use crate::commands::{
 const STAGE_TIMEOUT: Duration = Duration::from_secs(8);
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const POLL_INTERVAL: Duration = Duration::from_millis(120);
-// A hierarchy sample starts its own Android process. Do not start a
-// final partial-budget process: an artificial timeout is not fresh UI evidence.
+// Keep the existing pre-apply budget. Navigation uses its own stage budget below.
 fn hierarchy_budget(remaining: Duration) -> Option<Duration> {
     (remaining >= IO_TIMEOUT).then_some(IO_TIMEOUT)
+}
+
+// A navigation read now uses a persistent helper. Use the existing stage's
+// remainder rather than reserving three seconds for a fresh Android process.
+fn navigation_hierarchy_budget(remaining: Duration) -> Option<Duration> {
+    (remaining > POLL_INTERVAL).then_some(remaining.min(IO_TIMEOUT))
+}
+
+struct NavigationStage<T> {
+    id: &'static str,
+    expected: &'static str,
+    previous_tap: Option<[i32; 4]>,
+    resolved: fn(&T) -> (&'static str, Option<[i32; 4]>),
+}
+
+fn navigation_failure_state(error: Option<&MatchError>, xml: Option<&str>) -> &'static str {
+    match error {
+        None => "no-confirmed-hierarchy",
+        Some(MatchError::RetouchToolbarUnconfirmed) => "retouch-panel-unconfirmed",
+        Some(MatchError::TemplatesControlMissing) => "retouch-panel-without-templates-control",
+        Some(MatchError::UnsupportedLayout) => match xml.map(|xml| is_retouch_toolbar(xml, EDITOR_FRAME)) {
+            Some(Ok(true)) => "retouch-panel-without-confirmed-carousel",
+            Some(Ok(false)) => "carousel-unconfirmed-and-retouch-panel-absent",
+            _ => "carousel-unconfirmed",
+        },
+        Some(MatchError::Missing) => "control-missing",
+        Some(MatchError::Ambiguous) => "ambiguous",
+        Some(MatchError::UnsafeControl(detail)) => detail.reason,
+        Some(_) => "rejected",
+    }
 }
 
 fn hierarchy_read_failure(last: Option<&MatchError>, error: &str) -> String {
@@ -172,52 +201,78 @@ impl Probe<'_> {
     fn wait_for<T>(
         &self,
         stage: &str,
+        navigation: Option<NavigationStage<T>>,
         mut inspect: impl FnMut(&str) -> Result<T, MatchError>,
     ) -> Result<T, String> {
         let start = Instant::now();
         let mut last_match = None;
-        loop {
+        let mut last_xml = None;
+        let mut attempts = 0;
+        let failed = |detail: &str| format!("Meitu, {stage}, display {}: {detail}", self.target.0);
+        let outcome = loop {
             let remaining = STAGE_TIMEOUT.saturating_sub(start.elapsed());
-            let Some(timeout) = hierarchy_budget(remaining) else {
-                let result = last_match.as_ref().map_or_else(
-                    || "подтверждённый элемент не появился".into(),
+            let timeout = if navigation.is_some() {
+                navigation_hierarchy_budget(remaining)
+            } else {
+                hierarchy_budget(remaining)
+            };
+            let Some(timeout) = timeout else {
+                let detail = last_match.as_ref().map_or_else(
+                    || "Подтверждённый элемент не появился".into(),
                     error_description,
                 );
-                return Err(format!(
-                    "Meitu, {stage}, display {}: {result}",
-                    self.target.0
-                ));
+                break Err(failed(&detail));
             };
-            let xml = self.hierarchy(timeout).map_err(|error| {
-                let detail = hierarchy_read_failure(last_match.as_ref(), &error);
-                format!("Meitu, {stage}, display {}: {detail}", self.target.0)
-            })?;
+            attempts += 1;
+            let xml = match self.hierarchy(timeout) {
+                Ok(xml) => xml,
+                Err(error) => break Err(failed(&hierarchy_read_failure(last_match.as_ref(), &error))),
+            };
+            let inspected_at = Instant::now();
             match inspect(&xml) {
-                Ok(result) => return Ok(result),
-                Err(
-                    error @ (MatchError::Missing
-                    | MatchError::UnsupportedLayout
-                    | MatchError::RetouchToolbarUnconfirmed
-                    | MatchError::TemplatesControlMissing),
-                ) => {
-                    last_match = Some(error);
-                }
-                Err(error) if error.waits_for_activation() => {
-                    // Re-read until actually enabled. Never tap a disabled sample.
-                    last_match = Some(error);
-                }
+                Ok(result) => break Ok(result),
                 Err(error) => {
-                    return Err(format!(
-                        "Meitu, {stage}, display {}: {}",
-                        self.target.0,
-                        error_description(&error)
-                    ));
+                    let retry = matches!(error,
+                        MatchError::Missing | MatchError::UnsupportedLayout
+                        | MatchError::RetouchToolbarUnconfirmed | MatchError::TemplatesControlMissing
+                    ) || error.waits_for_activation();
+                    if navigation.is_some() {
+                        last_xml = Some((xml, inspected_at));
+                    }
+                    if !retry {
+                        let detail = error_description(&error);
+                        last_match = Some(error);
+                        break Err(failed(&detail));
+                    }
+                    last_match = Some(error);
                 }
             }
-            thread::sleep(
-                Duration::from_millis(120).min(STAGE_TIMEOUT.saturating_sub(start.elapsed())),
+            thread::sleep(POLL_INTERVAL.min(STAGE_TIMEOUT.saturating_sub(start.elapsed())));
+        };
+        if let Some(navigation) = navigation {
+            let elapsed_ms = start.elapsed().as_millis();
+            let (observed_state, resolved_bounds) = match &outcome {
+                Ok(result) => (navigation.resolved)(result),
+                Err(_) => (
+                    navigation_failure_state(last_match.as_ref(), last_xml.as_ref().map(|(xml, _)| xml.as_str())),
+                    match last_match.as_ref() {
+                        Some(MatchError::UnsafeControl(detail)) => detail.control,
+                        _ => None,
+                    },
+                ),
+            };
+            let control_bounds = resolved_bounds.or(navigation.previous_tap);
+            eprintln!(
+                "[template.navigation] display_id={} stage={} elapsed_ms={elapsed_ms} attempts={attempts} expected_state={} observed_state={observed_state} control_bounds={control_bounds:?} previous_tap_bounds={:?}",
+                self.target.0, navigation.id, navigation.expected, navigation.previous_tap,
             );
+            if let (Err(error), Some(job)) = (&outcome, &self.diagnostic)
+                && let Err(diagnostic) = self.save_navigation_failure(job, navigation.id, last_xml.as_ref(), error)
+            {
+                eprintln!("[template.navigation] display_id={} stage={} diagnostic={diagnostic}", self.target.0, navigation.id);
+            }
         }
+        outcome
     }
 
     fn wait_for_applied_marker(&self, title: &str, bounds: [i32; 4]) -> Result<u64, String> {
@@ -639,6 +694,56 @@ fn reference_pose(
 }
 
 impl Probe<'_> {
+    fn save_navigation_failure(
+        &self,
+        job: &DiagnosticJob,
+        stage: &str,
+        last_xml: Option<&(String, Instant)>,
+        error: &str,
+    ) -> Result<(), String> {
+        // Sample only on failure, before teardown, and verify scope on both
+        // sides of the snapshot. Record skew rather than imply simultaneity.
+        let snapshot = self.check().and_then(|()| {
+            let result = project_observe(&self.target, ObservationRequest::Snapshot(0));
+            self.check()?;
+            result
+        });
+        let sampled_at = Instant::now();
+        let directory = job.directory.with_extension(format!("{stage}.navigation"));
+        std::fs::create_dir_all(directory.parent().expect("diagnostic directory has a parent"))
+            .map_err(|error| error.to_string())?;
+        std::fs::create_dir(&directory).map_err(|error| error.to_string())?;
+        if let Some((xml, _)) = last_xml {
+            std::fs::write(directory.join("last.xml"), xml).map_err(|error| error.to_string())?;
+        }
+        let frame = match snapshot {
+            Ok(ObservationResponse::Snapshot { published, acquired, rgba }) => {
+                let status = match rgba {
+                    Some(rgba) => match save_diagnostic_png(&directory.join("frame.png"), &rgba) {
+                        Ok(()) => "saved".into(),
+                        Err(error) => error.to_string(),
+                    },
+                    None => "no frame available".into(),
+                };
+                serde_json::json!({"published": published, "acquired": acquired, "status": status})
+            }
+            Ok(_) => serde_json::json!({"status": "unexpected observation response"}),
+            Err(error) => serde_json::json!({"status": error}),
+        };
+        let metadata = serde_json::json!({
+            "run_id": job.run_id,
+            "job_id": job.job_id,
+            "worker_id": worker::index(),
+            "user_id": self.target.1,
+            "display_id": self.target.0,
+            "stage": stage,
+            "original_error": error,
+            "xml_to_snapshot_read_ms": last_xml.map(|(_, at)| sampled_at.duration_since(*at).as_millis()),
+            "frame": frame,
+        });
+        let bytes = serde_json::to_vec_pretty(&metadata).map_err(|error| error.to_string())?;
+        std::fs::write(directory.join("metadata.json"), bytes).map_err(|error| error.to_string())
+    }
     fn save_effect_failure(
         &self,
         job: &DiagnosticJob,
@@ -810,7 +915,7 @@ impl Probe<'_> {
             }
             thread::sleep(Duration::from_millis(120));
         };
-        let latest = self.wait_for("Повторная проверка перед тапом", find)?;
+        let latest = self.wait_for("Повторная проверка перед тапом", None, find)?;
         if !matching(card, &latest) {
             return Err("Карточка изменилась во время измерения. Экспорт не запущен".into());
         }
@@ -1058,26 +1163,68 @@ pub async fn inspect_meitu_template(
             eprintln!("[template.frames] display_id={} observation_started acquired={}", probe.target.0, guard.cursor);
             Some(guard)
         } else { None };
-        let navigation = probe.wait_for("Вход в ретушь", |xml| discover(xml, &template_name))?;
+        let navigation = probe.wait_for(
+            "Вход в ретушь",
+            Some(NavigationStage {
+                id: "editor",
+                expected: "retouch-entry-or-retouch-panel",
+                previous_tap: None,
+                resolved: |state| match state {
+                    Navigation::Ready(RetouchNavigation::Carousel) => ("carousel", None),
+                    Navigation::Ready(RetouchNavigation::Templates(control)) => ("retouch-panel", Some(control.bounds)),
+                    Navigation::Retouch(control) => ("retouch-entry", Some(control.bounds)),
+                },
+            }),
+            |xml| discover(xml, &template_name),
+        )?;
         let retouch = match navigation {
             Navigation::Ready(retouch) => retouch,
             Navigation::Retouch(control) => {
+                let bounds = control.bounds;
                 probe.tap_navigation("Ретушь", control)?;
-                probe.wait_for("Панель ретуши → Шаблоны", |xml| discover_retouch(xml, &template_name))?
+                probe.wait_for(
+                    "Панель ретуши → Шаблоны",
+                    Some(NavigationStage {
+                        id: "retouch",
+                        expected: "confirmed-retouch-panel",
+                        previous_tap: Some(bounds),
+                        resolved: |state| match state {
+                            RetouchNavigation::Carousel => ("carousel", None),
+                            RetouchNavigation::Templates(control) => ("retouch-panel", Some(control.bounds)),
+                        },
+                    }),
+                    |xml| discover_retouch(xml, &template_name),
+                )?
             }
         };
-        if let RetouchNavigation::Templates(control) = retouch {
+        let previous_tap = if let RetouchNavigation::Templates(control) = retouch {
+            let bounds = control.bounds;
             probe.tap_navigation("Шаблоны", control)?;
-        }
+            Some(bounds)
+        } else {
+            None
+        };
         // Once the supported carousel exists, a missing card is a final
         // visible-viewport result, not a reason to guess a scrolling gesture.
-        let card = probe.wait_for("Лента шаблонов", |xml| {
-            let select = if apply { find_template_card_for_apply } else { find_template_card };
-            match select(xml, &template_name) {
-                Err(MatchError::Missing) => Ok(None),
-                other => other.map(Some),
-            }
-        })?.ok_or("Meitu, лента шаблонов: полное имя не найдено в видимой области; прокрутка не запускалась")?;
+        let card = probe.wait_for(
+            "Лента шаблонов",
+            Some(NavigationStage {
+                id: "carousel",
+                expected: "confirmed-template-carousel",
+                previous_tap,
+                resolved: |card: &Option<TemplateCard>| match card {
+                    Some(card) => ("carousel-with-exact-card", Some(card.bounds)),
+                    None => ("carousel-without-exact-card", None),
+                },
+            }),
+            |xml| {
+                let select = if apply { find_template_card_for_apply } else { find_template_card };
+                match select(xml, &template_name) {
+                    Err(MatchError::Missing) => Ok(None),
+                    other => other.map(Some),
+                }
+            },
+        )?.ok_or("Meitu, лента шаблонов: полное имя не найдено в видимой области; прокрутка не запускалась")?;
         let [l, t, r, b] = card.bounds;
         let [fl, ft, fr, fb] = EDITOR_FRAME;
         if l < fl || t < ft || r > fr || b > fb {
@@ -1462,6 +1609,22 @@ mod tests {
         );
         assert_eq!(marker_budget(STAGE_TIMEOUT), Some(IO_TIMEOUT));
         assert_eq!(marker_budget(Duration::ZERO), None);
+    }
+
+    #[test]
+    fn navigation_polls_into_last_three_seconds_without_extending_deadline() {
+        assert_eq!(navigation_hierarchy_budget(STAGE_TIMEOUT), Some(IO_TIMEOUT));
+        assert_eq!(navigation_hierarchy_budget(Duration::from_millis(643)), Some(Duration::from_millis(643)));
+        assert_eq!(navigation_hierarchy_budget(POLL_INTERVAL), None);
+        assert_eq!(navigation_hierarchy_budget(Duration::ZERO), None);
+    }
+
+    #[test]
+    fn navigation_diagnostic_distinguishes_retained_retouch_panel() {
+        let panel = r#"<hierarchy><node text="Editor" package="com.mt.mtxx.mtxx" enabled="true" clickable="true" bounds="[12,700][68,748]"/><node text="Teeth" package="com.mt.mtxx.mtxx" enabled="true" clickable="true" bounds="[74,700][130,748]"/></hierarchy>"#;
+        let error = Some(&MatchError::UnsupportedLayout);
+        assert_eq!(navigation_failure_state(error, Some(panel)), "retouch-panel-without-confirmed-carousel");
+        assert_eq!(navigation_failure_state(error, Some("<hierarchy></hierarchy>")), "carousel-unconfirmed-and-retouch-panel-absent");
     }
 
     #[test]
