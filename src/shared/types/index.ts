@@ -8,6 +8,7 @@ export interface PhotoItem {
   name: string;
   path: string;
   processedPath?: string;
+  undoCount?: number;
   appliedSignature?: string | null;
   thumbnailPath?: string;
   liked?: boolean;

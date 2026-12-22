@@ -4,6 +4,8 @@ pub(crate) mod meitu_benchmark_inputs;
 pub(crate) mod meitu_template_probe;
 #[path = "meitu_photo_prefetch.rs"]
 mod photo_prefetch;
+#[path = "project_manual_meitu.rs"]
+pub(crate) mod project_manual_meitu;
 use photo_prefetch::{PrefetchPhotoRequest, PrefetchReport};
 #[path = "meitu_project_templates.rs"]
 mod project_templates;
@@ -295,6 +297,7 @@ fn ensure_other_workers_idle() -> Result<(), String> {
 #[tauri::command]
 pub async fn stop_meitu() -> Result<(), String> {
     android_animations::ensure_no_queue()?;
+    project_manual_meitu::ensure_idle()?;
     let _ = cancel_meitu_replay(None, None);
     tauri::async_runtime::spawn_blocking(|| {
         let _operation = MEITU_OPERATION.lock().map_err(|error| error.to_string())?;
@@ -302,6 +305,7 @@ pub async fn stop_meitu() -> Result<(), String> {
             .write()
             .map_err(|error| error.to_string())?;
         android_animations::ensure_no_queue()?;
+        project_manual_meitu::ensure_idle()?;
         ensure_other_workers_idle()?;
         force_stop_meitu()?;
         cleanup_batch_inputs()
@@ -1656,6 +1660,7 @@ pub async fn reserve_android_animation_batch(
 ) -> Result<(), String> {
     tauri::async_runtime::spawn_blocking(move || {
         let _system = lock_system_operation(true)?;
+        project_manual_meitu::ensure_idle()?;
         if meitu_live_capture::manual_session_active()? {
             return Err("Meitu: завершите ручной сеанс Meitu перед пакетной обработкой".into());
         }
@@ -4693,6 +4698,7 @@ fn start_project_export(
     adb: &Path,
     logs: &mut Vec<String>,
     project: bool,
+    verify_editor: Option<&dyn Fn() -> Result<(), String>>,
 ) -> Result<((i32, i32), bool), String> {
     if project {
         meitu_visual_trace::capture("export", 0, "before", "save-menu");
@@ -4708,6 +4714,9 @@ fn start_project_export(
             ));
             if project {
                 meitu_visual_trace::capture("export", 2, "before", "quick-menu");
+            }
+            if let Some(verify) = verify_editor {
+                verify()?;
             }
             let menu_result = adb_tap_xy(adb, x, y);
             if project {
@@ -4735,6 +4744,9 @@ fn start_project_export(
                         worker_context(),
                         export_timestamp_ms()
                     );
+                    if let Some(verify) = verify_editor {
+                        verify()?;
+                    }
                     let quick_save_result = adb_tap_xy(adb, point.0, point.1);
                     if project {
                         meitu_visual_trace::capture("export", 5, "after", "quick-save");
@@ -4757,6 +4769,9 @@ fn start_project_export(
                 worker_context(),
                 export_timestamp_ms()
             );
+            if let Some(verify) = verify_editor {
+                verify()?;
+            }
             let save_result = adb_tap_xy(adb, point.0, point.1);
             if project {
                 meitu_visual_trace::capture("export", 3, "after", "save");
@@ -4889,11 +4904,11 @@ fn save_project_scenario_photo(
     logs: &mut Vec<String>,
     project: bool,
 ) -> Result<String, String> {
-    export_scenario_photo(adb, logs, project, None)
+    export_scenario_photo(adb, logs, project, None, None)
 }
 
 fn export_template_diagnostic(adb: &Path, target: &Path) -> Result<(), String> {
-    export_scenario_photo(adb, &mut Vec::new(), true, Some(target)).map(|_| ())
+    export_scenario_photo(adb, &mut Vec::new(), true, Some(target), None).map(|_| ())
 }
 
 fn export_scenario_photo(
@@ -4901,6 +4916,7 @@ fn export_scenario_photo(
     logs: &mut Vec<String>,
     project: bool,
     diagnostic: Option<&Path>,
+    verify_editor: Option<&dyn Fn() -> Result<(), String>>,
 ) -> Result<String, String> {
     if project {
         let batch = project_batch().lock().map_err(|e| e.to_string())?;
@@ -4945,7 +4961,7 @@ fn export_scenario_photo(
             .map_err(|e| e.to_string())?
             .save_attempt = Some((worker::user(), before.clone()));
     }
-    let (save, mut confirmed) = start_project_export(adb, logs, project)?;
+    let (save, mut confirmed) = start_project_export(adb, logs, project, verify_editor)?;
     if project {
         meitu_visual_trace::capture("export", 6, "before", "wait-for-export");
     }
@@ -4964,7 +4980,7 @@ fn export_scenario_photo(
             batch.save_attempt = None;
             batch.export_pending = true;
         }
-        let current = if project {
+        let current = if project || verify_editor.is_some() {
             project_export_candidate(&before, inventory?, &worker::storage(), previous.as_deref())?
         } else {
             new_export_candidate(&before, inventory?, &worker::storage())?
@@ -5110,8 +5126,10 @@ fn export_scenario_photo(
                     let local = local.to_string_lossy().into_owned();
                     diag(&format!("Экспорт сценария получен из Android: {local}"));
                     logs.push(format!("Сохранено: {local}"));
-                    project_batch().lock().map_err(|e| e.to_string())?.export =
-                        Some(remote.to_owned());
+                    if verify_editor.is_none() {
+                        project_batch().lock().map_err(|e| e.to_string())?.export =
+                            Some(remote.to_owned());
+                    }
                     eprintln!(
                         "[export] {} complete elapsed_ms={} finished_ms={}",
                         worker_context(),
@@ -5154,6 +5172,9 @@ fn export_scenario_photo(
                 if let Some((x, y)) = confirm
                     && (x, y) != save
                 {
+                    if let Some(verify) = verify_editor {
+                        verify()?;
+                    }
                     adb_tap_xy(adb, x, y)?;
                     confirmed = true;
                 }

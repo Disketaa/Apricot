@@ -1,4 +1,5 @@
 import assert from "node:assert/strict";
+import { projectUndoSelection } from "../src/features/filmstrip/projectUndoSelection.ts";
 import {
   galleryPhotos,
   nextGalleryIndex,
@@ -93,3 +94,21 @@ assert.equal(nextGalleryIndex(0, 1), 0);
 assert.equal(prevGalleryIndex(0, 1), 0);
 
 console.log("gallery navigation tests passed");
+
+const undoPhotos = [
+  photo("one", { processedPath: "one.out.jpg", undoCount: 2 }),
+  photo("two", { processedPath: "two.out.jpg", undoCount: 2 }),
+  photo("legacy", { processedPath: "legacy.out.jpg" }),
+  photo("original"),
+];
+assert.equal(projectUndoSelection(undoPhotos, ["one", "two"]).count, 2);
+assert.equal(projectUndoSelection(undoPhotos, ["one", "legacy"]).count, null);
+assert.equal(projectUndoSelection(undoPhotos, ["one", "missing"]).count, null);
+assert.equal(projectUndoSelection(undoPhotos, ["legacy"]).count, 1);
+assert.equal(projectUndoSelection(undoPhotos, ["original"]).count, 0);
+assert.deepEqual(
+  projectUndoSelection(undoPhotos, ["one", "two"]).photos.map(({ id }) => id),
+  ["one", "two"]
+);
+
+await import("./test-manual-meitu-ipc.mjs");

@@ -298,6 +298,23 @@ export const applyProjectMeituTemplate = (
     navigationProgress: new Channel<MeituTemplateNavigationProgress>(onProgress),
   });
 
+export interface ProjectManualMeituRequest {
+  sessionId: string;
+  projectId: string;
+  photoId: string;
+}
+
+export const openProjectManualMeitu = (request: ProjectManualMeituRequest) =>
+  loggedInvoke<void>("open_project_manual_meitu", { request });
+
+export const projectManualMeituIsOpen = (request: ProjectManualMeituRequest) =>
+  invoke<boolean>("project_manual_meitu_is_open", { request });
+
+export const saveProjectManualMeitu = (request: ProjectManualMeituRequest) =>
+  loggedInvoke<Project>("save_project_manual_meitu", { request });
+
+export const closeProjectManualMeitu = (request: ProjectManualMeituRequest) =>
+  loggedInvoke<void>("close_project_manual_meitu", { request });
 export async function saveMeituPhoto(
   projectScenario = false,
   projectWorker?: number

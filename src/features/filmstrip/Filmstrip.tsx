@@ -4,6 +4,7 @@ import {
 } from "@features/photo-favorites/PhotoFavorites";
 import { galleryPhotos } from "@features/photo-favorites/photoFavoritesModel";
 import { ProjectApplyAction } from "@features/project-macros/ProjectApplyAction";
+import { ProjectManualMeituAction } from "@features/project-macros/ProjectManualMeituAction";
 import { deleteProjectPhoto, restoreProjectPhoto } from "@shared/lib/tauri";
 import type { PhotoItem } from "@shared/types";
 import { StudioConfirmDialog, StudioIconButton, StudioLoadingGradient } from "@shared/ui";
@@ -22,10 +23,19 @@ import {
   usePhotoSelectionGallery,
 } from "./PhotoSelectionSurface";
 import { ProcessedIndicator } from "./ProcessedIndicator";
+import { getProjectUndoCount, projectUndoSelection } from "./projectUndoSelection";
 
 export const Filmstrip: React.FC = () => {
   const [deleting, setDeleting] = useState<PhotoItem[] | null>(null);
-  const [restoring, setRestoring] = useState<PhotoItem[] | null>(null);
+  const [undoBusy, setUndoBusy] = useState(false);
+  const [undoError, setUndoError] = useState<{ selection: string; message: string } | null>(null);
+  const [undoBatch, setUndoBatch] = useState<{
+    projectId: string;
+    photos: PhotoItem[];
+    count: number;
+    total: number;
+  } | null>(null);
+  const [undoBatchError, setUndoBatchError] = useState("");
   const [showFocusOutline, setShowFocusOutline] = useState(true);
   const [selectionFlash, setSelectionFlash] = useState(0);
   const previousSelection = useRef<string | null>(null);
@@ -55,7 +65,17 @@ export const Filmstrip: React.FC = () => {
   const deletablePhotos = photos.filter(
     (photo) => selectedIds.includes(photo.id) && canEdit(photo)
   );
-  const restorablePhotos = deletablePhotos.filter((photo) => photo.processedPath);
+  const undoSelection = projectUndoSelection(photos, selectedIds);
+  const undoCount = undoSelection.count;
+  const canUndo =
+    undoCount !== null &&
+    undoCount > 0 &&
+    !undoBusy &&
+    undoSelection.photos.length > 0 &&
+    undoSelection.photos.every(canEdit);
+  const undoSelectionKey = undoSelection.photos.map((photo) => photo.id).join("|");
+  const currentUndoError =
+    undoError?.selection === undoSelectionKey ? undoError.message : undefined;
   const activeIndex = photos.findIndex((photo) => photo.id === activePhotoId);
   const itemCount = photos.length + pendingImportCount;
 
@@ -113,30 +133,76 @@ export const Filmstrip: React.FC = () => {
     }
   };
 
-  const requestRestore = () => {
-    if (!restorablePhotos.length) return;
-    setDeleteError("");
-    setRestoring(restorablePhotos);
-  };
-
-  const confirmRestore = async () => {
-    const { beginPhotoUpdate, finishPhotoUpdate, syncProjectPhotos } = useEditorStore.getState();
-    if (!project || !restoring || deleteBusy || !beginPhotoUpdate(restoring.map(({ id }) => id)))
+  const undoLastEdit = async (targetProjectId: string, targets: PhotoItem[], group: boolean) => {
+    const state = useEditorStore.getState();
+    const { beginPhotoUpdate, finishPhotoUpdate, syncProjectPhotos, setViewMode, addLog } = state;
+    const targetKey = targets.map((photo) => photo.id).join("|");
+    const fail = (message: string) => {
+      if (group) setUndoBatchError(message);
+      else setUndoError({ selection: targetKey, message });
+      addLog(`Не удалось отменить изменение: ${message}`);
+    };
+    if (
+      undoBusy ||
+      state.project?.id !== targetProjectId ||
+      targets.some((target) => {
+        const current = state.photos.find((photo) => photo.id === target.id);
+        return (
+          !current ||
+          current.processedPath !== target.processedPath ||
+          getProjectUndoCount(current) !== getProjectUndoCount(target)
+        );
+      })
+    ) {
+      fail("Состояние фотографий изменилось. Выберите их заново.");
       return;
-    setDeleteBusy(true);
-    setDeleteError("");
+    }
+    if (!beginPhotoUpdate(targets.map(({ id }) => id))) {
+      fail("Фотографии сейчас недоступны для отката.");
+      return;
+    }
+    setUndoBusy(true);
+    setUndoError(null);
+    setUndoBatchError("");
+    let completed = 0;
     try {
-      for (const photo of restoring) {
-        syncProjectPhotos(await restoreProjectPhoto(project.id, photo.id), false, [photo.id]);
-        setRestoring((remaining) => remaining?.filter((item) => item.id !== photo.id) ?? null);
+      for (const photo of targets) {
+        const updated = await restoreProjectPhoto(targetProjectId, photo.id);
+        syncProjectPhotos(updated, false, [photo.id]);
+        completed++;
+        if (group) {
+          setUndoBatch((batch) =>
+            batch ? { ...batch, photos: batch.photos.filter((item) => item.id !== photo.id) } : null
+          );
+        }
       }
-      setRestoring(null);
+      if (useEditorStore.getState().project?.id === targetProjectId) setViewMode("after");
+      if (group) setUndoBatch(null);
     } catch (error) {
-      setDeleteError(String(error));
+      const alreadyCompleted =
+        group && undoBatch ? undoBatch.total - undoBatch.photos.length + completed : completed;
+      const prefix =
+        group && alreadyCompleted ? `Откат выполнен для ${alreadyCompleted} фото. ` : "";
+      fail(prefix + String(error));
     } finally {
       finishPhotoUpdate();
-      setDeleteBusy(false);
+      setUndoBusy(false);
     }
+  };
+
+  const requestUndo = () => {
+    if (!project || !canUndo || undoCount === null) return;
+    if (undoSelection.photos.length === 1) {
+      void undoLastEdit(project.id, undoSelection.photos, false);
+      return;
+    }
+    setUndoBatchError("");
+    setUndoBatch({
+      projectId: project.id,
+      photos: undoSelection.photos,
+      count: undoCount,
+      total: undoSelection.photos.length,
+    });
   };
 
   return (
@@ -169,21 +235,22 @@ export const Filmstrip: React.FC = () => {
           onConfirm={() => void confirmDelete()}
         />
       )}
-      {restoring && (
+      {undoBatch && (
         <StudioConfirmDialog
-          title={restoring.length === 1 ? "Вернуть исходное фото?" : "Вернуть исходные фото?"}
-          confirmLabel="Вернуть"
-          busyLabel="Возвращение..."
-          description={
-            restoring.length === 1
-              ? `Фото «${restoring[0].name}» вернётся к исходному виду. Его обработанные файлы будут удалены с диска.`
-              : `Фото вернутся к исходному виду: ${restoring.length}. Их обработанные файлы будут удалены с диска.`
-          }
-          busy={deleteBusy}
-          error={deleteError}
-          onCancel={() => setRestoring(null)}
-          onConfirm={() => void confirmRestore()}
+          title="Отменить последнее изменение выбранных фото?"
+          description={`У ${undoBatch.photos.length} фото будет отменено по одному изменению. У каждого фото останется ${undoBatch.count - 1} доступных откатов.`}
+          confirmLabel={`Отменить для ${undoBatch.photos.length} фото`}
+          busyLabel="Отмена изменений..."
+          busy={undoBusy}
+          error={undoBatchError}
+          onCancel={() => setUndoBatch(null)}
+          onConfirm={() => void undoLastEdit(undoBatch.projectId, undoBatch.photos, true)}
         />
+      )}
+      {currentUndoError && (
+        <span role="alert" className="sr-only">
+          {currentUndoError}
+        </span>
       )}
       <div className="relative mt-auto flex w-full shrink-0 flex-col">
         <div
@@ -217,14 +284,34 @@ export const Filmstrip: React.FC = () => {
           </div>
           <div className="flex min-w-0 items-center gap-2">
             <ProjectApplyAction />
+            <ProjectManualMeituAction />
             <PhotoFavoriteAction />
-            <StudioIconButton
-              icon={RotateCcw}
-              label="Вернуть исходное фото"
-              variant="ghost"
-              disabled={!restorablePhotos.length}
-              onClick={requestRestore}
-            />
+            <div className="flex items-center gap-1">
+              <StudioIconButton
+                icon={RotateCcw}
+                label={
+                  currentUndoError ||
+                  (undoCount === null
+                    ? "Для группового Undo выберите фото с одинаковым количеством откатов"
+                    : undoSelection.photos.length > 1
+                      ? `Отменить последнее изменение у ${undoSelection.photos.length} фото (${undoCount})`
+                      : `Отменить последнее изменение (${undoCount})`)
+                }
+                variant="ghost"
+                disabled={!canUndo}
+                onClick={requestUndo}
+              />
+              <span
+                className="text-xs text-white/60 tabular-nums"
+                aria-label={
+                  undoCount === null
+                    ? "Разное количество откатов"
+                    : `Доступно откатов: ${undoCount}`
+                }
+              >
+                {undoCount ?? "—"}
+              </span>
+            </div>
             <StudioIconButton
               icon={Trash2}
               label="Удалить выделенные фото"
