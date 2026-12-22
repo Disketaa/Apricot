@@ -42,13 +42,13 @@ npm run tauri build
 ## Release portability limits
 
 - Windows x64 only; there is no macOS or Linux build.
-- The app is not a self-contained portable binary: `adb.exe` is resolved relative to the project root, so the repository layout (including `platform-tools/` and the bundled `src-tauri/android-tools/` scrcpy server) must be present.
+- The app is not a fully self-contained binary: the scrcpy server is embedded in the binary, but `adb.exe` is resolved relative to the project root, so `platform-tools/` must be present there.
 - Meitu scenarios additionally require WSA with the Meitu package installed; without them only the local photo-editing features work.
 - The target GPU has 4 GB of VRAM; memory rules in `AGENTS.md` assume this budget.
 
 ## Multi-worker architecture and scenarios
 
-The Meitu multi-worker architecture (several parallel Android users/workers driven over ADB) and the project scenarios built on it are kept in the codebase and working, but they are not the current priority; development focus is the local photo-editing experience. Known issues and findings about worker preparation, locks, and runtime-loss recovery are documented in `docs/runtime-stability-audit.md`, which is preserved as a historical audit report together with its measurements and technical limitations.
+The Meitu multi-worker architecture (several parallel Android users/workers driven over ADB) and the project scenarios built on it are kept in the codebase, but their stable operation is not confirmed; they are not the current priority. The current priority is batch processing through native Meitu templates. Known issues and findings about worker preparation, locks, and runtime-loss recovery are documented in `docs/runtime-stability-audit.md`, which is preserved as a historical audit report together with its measurements and technical limitations.
 
 ## Documentation
 
