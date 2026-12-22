@@ -1,3 +1,4 @@
+import { StudioIconButton } from "@shared/ui";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import { Copy, Minus, Square, X } from "lucide-react";
 import React, { useEffect, useState } from "react";
@@ -8,13 +9,7 @@ const appWindow = getCurrentWindow();
 
 const dragRegionProps = {
   "data-tauri-drag-region": "",
-  onDoubleClick: () => {
-    void appWindow.toggleMaximize();
-  },
 } as const;
-
-const windowButtonClasses =
-  "flex h-8 w-11 shrink-0 items-center justify-center rounded-lg text-white/60 transition-colors duration-150 hover:bg-white/10 hover:text-white focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-white/40 active:bg-white/10 active:text-white";
 
 export const Titlebar: React.FC = () => {
   const [isMaximized, setIsMaximized] = useState(false);
@@ -48,6 +43,10 @@ export const Titlebar: React.FC = () => {
       <header
         className="grid h-10 select-none grid-cols-[minmax(max-content,1fr)_auto_minmax(max-content,1fr)] items-center rounded-xl border border-white/[0.08] bg-[#1C1C1E]/45 backdrop-blur-2xl backdrop-saturate-180"
         {...dragRegionProps}
+        onDoubleClick={(event) => {
+          if ((event.target as HTMLElement).closest("button")) return;
+          void appWindow.toggleMaximize();
+        }}
       >
         {dragSide(
           <div className="flex shrink-0 items-center gap-2 px-2">
@@ -58,40 +57,33 @@ export const Titlebar: React.FC = () => {
         )}
 
         <div className="flex items-center gap-1 px-1">
-          <button
-            type="button"
-            aria-label="Свернуть"
-            className={windowButtonClasses}
+          <StudioIconButton
+            icon={Minus}
+            label="Свернуть"
+            variant="ghost"
+            className="w-11 hover:bg-white/10 active:bg-white/10"
             onClick={() => {
               void appWindow.minimize();
             }}
-          >
-            <Minus size={16} strokeWidth={1.5} />
-          </button>
-          <button
-            type="button"
-            aria-label={isMaximized ? "Восстановить" : "Развернуть"}
-            className={windowButtonClasses}
+          />
+          <StudioIconButton
+            icon={isMaximized ? Copy : Square}
+            label={isMaximized ? "Восстановить" : "Развернуть"}
+            variant="ghost"
+            className="w-11 hover:bg-white/10 active:bg-white/10"
             onClick={() => {
               void appWindow.toggleMaximize();
             }}
-          >
-            {isMaximized ? (
-              <Copy size={16} strokeWidth={1.5} />
-            ) : (
-              <Square size={16} strokeWidth={1.5} />
-            )}
-          </button>
-          <button
-            type="button"
-            aria-label="Закрыть"
-            className={`${windowButtonClasses} hover:bg-[#B91C1C] hover:text-white active:bg-[#DC2626]`}
+          />
+          <StudioIconButton
+            icon={X}
+            label="Закрыть"
+            variant="ghost"
+            className="w-11 hover:bg-[#B91C1C] hover:text-white active:bg-[#DC2626] active:text-white"
             onClick={() => {
               void appWindow.close();
             }}
-          >
-            <X size={16} strokeWidth={1.5} />
-          </button>
+          />
         </div>
 
         {dragSide(null, "end")}

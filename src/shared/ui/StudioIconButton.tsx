@@ -11,6 +11,7 @@ interface StudioIconButtonProps {
   iconFilled?: boolean;
   accent?: StudioAccent;
   disabled?: boolean;
+  className?: string;
   variant?: "filled" | "ghost";
   onClick?: () => void;
 }
@@ -24,6 +25,7 @@ export const StudioIconButton: React.FC<StudioIconButtonProps> = ({
   iconFilled = false,
   accent,
   disabled = false,
+  className,
   variant = "filled",
   onClick,
 }) => {
@@ -37,7 +39,7 @@ export const StudioIconButton: React.FC<StudioIconButtonProps> = ({
       aria-pressed={pressed}
       style={accent ? studioAccentStyle(accent) : undefined}
       onClick={onClick}
-      className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-[8px] transition-all duration-150 motion-reduce:transition-none active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed ${
+      className={`flex h-8 w-8 cursor-pointer items-center justify-center rounded-[8px] transition-all duration-150 motion-reduce:transition-none active:scale-95 disabled:opacity-40 disabled:cursor-not-allowed ${className ?? ""} ${
         accent
           ? `text-[var(--studio-accent)] hover:bg-[color-mix(in_srgb,var(--studio-accent)_20%,transparent)] ring-1 ring-inset ${
               pressed
