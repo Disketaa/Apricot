@@ -372,6 +372,27 @@ pub(super) fn timed_pixels() -> Option<TimedPixels> {
     display_pixels(slot.as_ref()?, Duration::from_secs(10))
 }
 
+// Advisory read for Rapid Tap only. Borrow the existing ImageReader cache on
+// precisely this worker/profile/display generation; never fetch or wait for video.
+pub(super) fn with_cached_project_rgba<T>(
+    target: &(u32, u32, String),
+    read: impl FnOnce(u64, Instant, &[u8]) -> Option<T>,
+) -> Option<T> {
+    let slot = display_slot().try_lock().ok()?;
+    let display = slot.as_ref().filter(|display| {
+        display.is_project()
+            && display.id == target.0
+            && display.user_id == target.1
+            && target.1 == super::meitu_worker::user()
+            && display.hierarchy_path() == target.2
+    })?;
+    let frame = display.latest.try_lock().ok()?;
+    if frame.error.is_some() || frame.sequence == 0 {
+        return None;
+    }
+    read(frame.sequence, frame.received?, &frame.rgba)
+}
+
 pub(super) fn project_observe(
     target: &(u32, u32, String),
     request: super::meitu_display::ObservationRequest,

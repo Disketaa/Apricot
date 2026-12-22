@@ -14,7 +14,9 @@ use super::{
 };
 use crate::commands::{
     meitu_display::{ObservationRequest, ObservationResponse},
-    meitu_live_capture::{EDITOR_FRAME, project_frame_baseline, project_observe},
+    meitu_live_capture::{
+        EDITOR_FRAME, project_frame_baseline, project_observe, with_cached_project_rgba,
+    },
     meitu_template_selector::{
         Control, MatchError, NavigationWindow, TemplateCard, find_control, find_template_card,
         find_template_card_for_apply, is_retouch_toolbar, navigation_window,
@@ -38,11 +40,205 @@ fn bounded_timeout(cap: Duration, remaining: Option<Duration>) -> Option<Duratio
     (!timeout.is_zero()).then_some(timeout)
 }
 
+const NAV_SAMPLE_STEP: usize = 8;
+const NAV_SAMPLE_TOOLBAR_HEIGHT: usize = 120;
+const NAV_SAMPLE_CAPACITY: usize = (WIDTH as usize).div_ceil(NAV_SAMPLE_STEP)
+    * NAV_SAMPLE_TOOLBAR_HEIGHT.div_ceil(NAV_SAMPLE_STEP);
+const NAV_TRANSITION_DELTA: f32 = 6.0;
+const NAV_RETURN_DELTA: f32 = 2.0;
+const NAV_STATIC_RETURN_INTERVAL: Duration = Duration::from_millis(200);
+// The normal preview polls at 200 ms. An old cached frame must not seed a new tap.
+const NAV_MAX_FRAME_AGE: Duration = Duration::from_millis(500);
+
+#[derive(Clone, Copy)]
+enum NavigationToolbar {
+    Retouch,
+    Templates,
+}
+
+impl NavigationToolbar {
+    fn fingerprint(self, rgba: &[u8]) -> Option<ToolbarFingerprint> {
+        let stride = WIDTH as usize * 4;
+        if rgba.len() != stride * HEIGHT as usize {
+            return None;
+        }
+        let [left, _, right, bottom] = EDITOR_FRAME.map(|value| value as usize);
+        // Keep above the system navigation inset and below the photo. The
+        // open Retouch entry occupies the bottom 100 px; Templates also watches
+        // the first 20 px of the dark toolbar surface (carousel footer).
+        let top = bottom
+            - match self {
+                Self::Retouch => 100,
+                Self::Templates => NAV_SAMPLE_TOOLBAR_HEIGHT,
+            };
+        let bottom = bottom - 24;
+        let mut sample = ToolbarFingerprint {
+            cells: [0; NAV_SAMPLE_CAPACITY],
+            len: 0,
+        };
+        for y in (top..bottom).step_by(NAV_SAMPLE_STEP) {
+            let y_end = (y + NAV_SAMPLE_STEP).min(bottom);
+            for x in (left..right).step_by(NAV_SAMPLE_STEP) {
+                let x_end = (x + NAV_SAMPLE_STEP).min(right);
+                let mut luminance = 0;
+                for row in y..y_end {
+                    let span = &rgba[row * stride + x * 4..row * stride + x_end * 4];
+                    for &[r, g, b, _] in span.as_chunks::<4>().0 {
+                        luminance += 77 * u32::from(r) + 150 * u32::from(g) + 29 * u32::from(b);
+                    }
+                }
+                let pixel_count = ((x_end - x) * (y_end - y)) as u32;
+                sample.cells[sample.len] = (luminance / (256 * pixel_count)) as u8;
+                sample.len += 1;
+            }
+        }
+        Some(sample)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct ToolbarFingerprint {
+    cells: [u8; NAV_SAMPLE_CAPACITY],
+    len: usize,
+}
+
+impl ToolbarFingerprint {
+    fn delta(&self, after: &Self) -> Option<f32> {
+        if self.len == 0 || self.len != after.len {
+            return None;
+        }
+        let sum: u32 = self.cells[..self.len]
+            .iter()
+            .zip(&after.cells[..after.len])
+            .map(|(&a, &b)| u32::from(a.abs_diff(b)))
+            .sum();
+        Some(sum as f32 / self.len as f32)
+    }
+}
+
+struct VisualFrame {
+    sequence: u64,
+    received: Instant,
+    sample: ToolbarFingerprint,
+}
+
+struct VisualTap {
+    sent: Instant,
+    cursor: u64,
+    before: ToolbarFingerprint,
+    holding: bool,
+    return_since: Option<Instant>,
+    returned_at: Option<Instant>,
+    last_delta: f32,
+}
+
+#[derive(Default)]
+struct NavigationVisual {
+    latest: Option<VisualFrame>,
+    tap: Option<VisualTap>,
+    first_transition: Option<(Instant, Duration)>,
+    transitions: usize,
+    suppressed: usize,
+    unavailable_taps: usize,
+    analysis_us: u128,
+}
+
+impl NavigationVisual {
+    fn dispatched(&mut self, sent: Instant, cache_current: bool) {
+        self.tap = self
+            .latest
+            .as_ref()
+            .filter(|frame| {
+                cache_current
+                    && frame.received <= sent
+                    && sent.duration_since(frame.received) <= NAV_MAX_FRAME_AGE
+            })
+            .map(|frame| VisualTap {
+                sent,
+                cursor: frame.sequence,
+                before: frame.sample,
+                holding: false,
+                return_since: None,
+                returned_at: None,
+                last_delta: 0.0,
+            });
+        self.unavailable_taps += self.tap.is_none() as usize;
+    }
+
+    fn observe(&mut self, frame: VisualFrame) -> Option<f32> {
+        if self
+            .latest
+            .as_ref()
+            .is_some_and(|last| frame.sequence <= last.sequence)
+        {
+            return None;
+        }
+        let transition = self.tap.as_mut().and_then(|tap| {
+            if frame.sequence <= tap.cursor || frame.received < tap.sent {
+                return None;
+            }
+            let delta = tap.before.delta(&frame.sample)?;
+            tap.last_delta = delta;
+            if !tap.holding && delta >= NAV_TRANSITION_DELTA {
+                tap.holding = true;
+                self.transitions += 1;
+                self.first_transition
+                    .get_or_insert((frame.received, frame.received.duration_since(tap.sent)));
+                return Some(delta);
+            }
+            if tap.holding {
+                if delta <= NAV_RETURN_DELTA {
+                    if tap.return_since.is_some() {
+                        tap.returned_at.get_or_insert(frame.received);
+                    } else {
+                        tap.return_since = Some(frame.received);
+                    }
+                } else {
+                    tap.return_since = None;
+                    tap.returned_at = None;
+                }
+            }
+            None
+        });
+        self.latest = Some(frame);
+        transition
+    }
+
+    fn holding(&self) -> bool {
+        self.tap.as_ref().is_some_and(|tap| tap.holding)
+    }
+
+    fn resume_on_source(&mut self, xml_started: Instant, cache_current: bool) -> Option<f32> {
+        let tap = self.tap.as_mut()?;
+        // ImageReader may produce only one frame after returning to a static
+        // toolbar. Accept that new frame after it stays current for a normal
+        // preview interval, but still require a later independent source XML.
+        let stable = tap
+            .returned_at
+            .is_some_and(|returned| xml_started >= returned)
+            || tap.return_since.is_some_and(|returned| {
+                xml_started.saturating_duration_since(returned) >= NAV_STATIC_RETURN_INTERVAL
+            });
+        if tap.holding && cache_current && stable {
+            tap.holding = false;
+            tap.return_since = None;
+            tap.returned_at = None;
+            return Some(tap.last_delta);
+        }
+        None
+    }
+
+    fn tap_allowed(&self, now: Instant, deadline: Instant) -> bool {
+        now < deadline && !self.holding()
+    }
+}
+
 struct NavigationStage<T> {
     id: &'static str,
     expected: &'static str,
     source: &'static str,
     tap_id_offset: usize,
+    toolbar: NavigationToolbar,
     resolved: fn(&T) -> (&'static str, Option<[i32; 4]>),
 }
 
@@ -60,6 +256,7 @@ struct NavigationEvidence {
     last_source: bool,
     last_match: Option<MatchError>,
     last_xml: Option<(String, Instant)>,
+    visual: NavigationVisual,
 }
 
 fn navigation_failure_state(error: Option<&MatchError>, xml: Option<&str>) -> &'static str {
@@ -285,6 +482,42 @@ impl Probe<'_> {
         }
     }
 
+    fn poll_navigation_visual<T>(
+        &self,
+        navigation: &NavigationStage<T>,
+        visual: &mut NavigationVisual,
+    ) -> bool {
+        let started = Instant::now();
+        let cursor = visual.latest.as_ref().map_or(0, |frame| frame.sequence);
+        let cached = with_cached_project_rgba(&self.target, |sequence, received, rgba| {
+            if sequence < cursor || received.elapsed() > NAV_MAX_FRAME_AGE {
+                return None;
+            }
+            if sequence == cursor {
+                return Some(None);
+            }
+            Some(Some(VisualFrame {
+                sequence,
+                received,
+                sample: navigation.toolbar.fingerprint(rgba)?,
+            }))
+        });
+        let cache_current = cached.is_some();
+        let change = cached.flatten().and_then(|frame| {
+            let frame_seq = frame.sequence;
+            visual.observe(frame).map(|delta| (frame_seq, delta))
+        });
+        let analysis_us = started.elapsed().as_micros();
+        visual.analysis_us += analysis_us;
+        if let Some((frame_seq, delta)) = change {
+            eprintln!(
+                "[rapid.visual] stage={} display_id={} frame_seq={frame_seq} delta={delta:.2} state=transition-detected analysis_us={analysis_us}",
+                navigation.id, self.target.0,
+            );
+        }
+        cache_current
+    }
+
     fn rapid_navigation<T>(
         &self,
         navigation: NavigationStage<T>,
@@ -306,6 +539,7 @@ impl Probe<'_> {
                 break Err(failed(&detail));
             };
             evidence.reads += 1;
+            let xml_started = Instant::now();
             let xml = match self.hierarchy_with_deadline(timeout, Some(deadline)) {
                 Ok(xml) => xml,
                 Err(error) => {
@@ -317,17 +551,37 @@ impl Probe<'_> {
             };
             let state = inspect(&xml);
             evidence.last_xml = Some((xml, Instant::now()));
+            let cache_current = self.poll_navigation_visual(&navigation, &mut evidence.visual);
             match state {
                 Ok(RapidNavigation::Reached(result)) => break Ok(result),
                 Ok(RapidNavigation::Source(control)) => {
                     evidence.last_match = None;
                     evidence.last_source = true;
+                    let analysis_started = Instant::now();
+                    let resumed = evidence.visual.resume_on_source(xml_started, cache_current);
+                    let analysis_us = analysis_started.elapsed().as_micros();
+                    evidence.visual.analysis_us += analysis_us;
+                    if let Some(delta) = resumed {
+                        let frame_seq = evidence
+                            .visual
+                            .latest
+                            .as_ref()
+                            .map_or(0, |frame| frame.sequence);
+                        eprintln!(
+                            "[rapid.visual] stage={stage} display_id={} frame_seq={frame_seq} delta={delta:.2} state=source-restored analysis_us={analysis_us}",
+                            self.target.0,
+                        );
+                    }
                     let cooldown = evidence.last_started.map_or(Duration::ZERO, |started| {
                         NAVIGATION_TAP_INTERVAL.saturating_sub(started.elapsed())
                     });
                     if !cooldown.is_zero() {
                         thread::sleep(cooldown.min(remaining()));
                         // The paced tap must be resolved from a new XML, not the pre-sleep sample.
+                        continue;
+                    }
+                    if !evidence.visual.tap_allowed(Instant::now(), deadline) {
+                        evidence.visual.suppressed += evidence.visual.holding() as usize;
                         continue;
                     }
                     let Some(timeout) = navigation_hierarchy_budget(remaining()) else {
@@ -347,10 +601,12 @@ impl Probe<'_> {
                         evidence.last_bounds,
                         result.is_ok(),
                     );
-                    if let Err(error) = result {
+                    let sent = match result {
+                        Ok(sent) => sent,
                         // Failed input might still have executed. Do not send another tap.
-                        break Err(error);
-                    }
+                        Err(error) => break Err(error),
+                    };
+                    evidence.visual.dispatched(sent, cache_current);
                     let [l, t, r, b] = EDITOR_FRAME;
                     let _ = progress.send(MeituTemplateNavigationProgress::Tap {
                         id: evidence.taps * 2 + navigation.tap_id_offset,
@@ -394,6 +650,25 @@ impl Probe<'_> {
             ),
         };
         let bounds = resolved_bounds.or(evidence.last_bounds);
+        let visual = &evidence.visual;
+        let tap_to_first_visual_ms = visual.first_transition.map(|(_, delay)| delay.as_millis());
+        let first_visual_to_xml_ms = visual.first_transition.and_then(|(first, _)| {
+            evidence
+                .last_xml
+                .as_ref()
+                .filter(|_| outcome.is_ok())
+                .map(|(_, xml_at)| xml_at.saturating_duration_since(first).as_millis())
+        });
+        eprintln!(
+            "[rapid.summary] stage={stage} display_id={} taps={} visual_suppressed={} visual_transitions={} visual_unavailable_taps={} xml_confirmations={} elapsed_ms={elapsed_ms} tap_to_first_visual_ms={tap_to_first_visual_ms:?} first_visual_to_xml_ms={first_visual_to_xml_ms:?} analysis_us={}",
+            self.target.0,
+            evidence.taps,
+            visual.suppressed,
+            visual.transitions,
+            visual.unavailable_taps,
+            outcome.is_ok() as usize,
+            visual.analysis_us,
+        );
         eprintln!(
             "[rapid.tap] stage={stage} display_id={} confirmed={} attempts={} elapsed_ms={elapsed_ms}",
             self.target.0,
@@ -1451,6 +1726,7 @@ pub async fn inspect_meitu_template(
                 expected: "confirmed-retouch-panel",
                 source: "main-editor",
                 tap_id_offset: 0,
+                toolbar: NavigationToolbar::Retouch,
                 resolved: |()| ("retouch-panel", None),
             },
             &navigation_progress,
@@ -1465,6 +1741,7 @@ pub async fn inspect_meitu_template(
                 expected: "confirmed-template-carousel",
                 source: "retouch-panel",
                 tap_id_offset: 1,
+                toolbar: NavigationToolbar::Templates,
                 resolved: |card: &Option<TemplateCard>| match card {
                     Some(card) => ("carousel-with-exact-card", Some(card.bounds)),
                     None => ("carousel-without-exact-card", None),
@@ -1749,6 +2026,143 @@ mod tests {
         assert!(!material_photo_change(&original, &[110; SAMPLES]));
         let displaced: PhotoSample = std::array::from_fn(|i| original[(i + 45) % SAMPLES]);
         assert!(!material_photo_change(&original, &displaced));
+    }
+
+    fn rapid_visual_frame(sequence: u64, received: Instant, luma: u8) -> VisualFrame {
+        VisualFrame {
+            sequence,
+            received,
+            sample: ToolbarFingerprint {
+                cells: [luma; NAV_SAMPLE_CAPACITY],
+                len: NAV_SAMPLE_CAPACITY,
+            },
+        }
+    }
+
+    #[test]
+    fn rapid_visual_averages_entire_blocks_and_excludes_photo_and_navigation_inset() {
+        let toolbar = NavigationToolbar::Templates;
+        let width = WIDTH as usize;
+        let mut pixels = vec![40; width * HEIGHT as usize * 4];
+        let original = toolbar.fingerprint(&pixels).unwrap();
+        assert_eq!(original.delta(&original), Some(0.0));
+        let [_, _, _, bottom] = EDITOR_FRAME.map(|value| value as usize);
+        let top = bottom - NAV_SAMPLE_TOOLBAR_HEIGHT;
+        pixels[..top * width * 4].fill(200);
+        pixels[(bottom - 24) * width * 4..].fill(200);
+        assert_eq!(
+            original.delta(&toolbar.fingerprint(&pixels).unwrap()),
+            Some(0.0)
+        );
+
+        // In the first 8x8 block, only its second row changes from 40 to 120.
+        let row_start = (top + 1) * width * 4;
+        pixels[row_start..row_start + NAV_SAMPLE_STEP * 4].fill(120);
+        let one_row = toolbar.fingerprint(&pixels).unwrap();
+        assert_eq!(one_row.cells[0], 50);
+        assert!(original.delta(&one_row).unwrap() < NAV_RETURN_DELTA);
+        assert!(toolbar.fingerprint(&[160; 4]).is_none());
+        pixels[top * width * 4..(bottom - 24) * width * 4].fill(60);
+        let changed = toolbar.fingerprint(&pixels).unwrap();
+        assert_eq!(original.delta(&changed), Some(20.0));
+    }
+
+    #[test]
+    fn rapid_visual_holds_only_for_a_fresh_substantial_change() {
+        let start = Instant::now();
+        let tapped = start + Duration::from_millis(10);
+        let deadline = start + STAGE_TIMEOUT;
+        let mut state = NavigationVisual::default();
+        assert_eq!(state.observe(rapid_visual_frame(10, start, 30)), None);
+        state.dispatched(tapped, true);
+        assert_eq!(state.observe(rapid_visual_frame(10, tapped, 210)), None);
+        assert_eq!(state.observe(rapid_visual_frame(9, tapped, 210)), None);
+        assert_eq!(state.observe(rapid_visual_frame(11, start, 210)), None);
+        assert!(state.tap_allowed(tapped, deadline));
+        assert_eq!(state.observe(rapid_visual_frame(12, tapped, 35)), None);
+        assert!(state.tap_allowed(tapped, deadline));
+        assert_eq!(state.observe(rapid_visual_frame(13, tapped, 36)), Some(6.0));
+        assert!(!state.tap_allowed(tapped, deadline));
+        assert_eq!(state.transitions, 1);
+    }
+
+    #[test]
+    fn rapid_visual_resumes_only_after_distinct_return_frames_then_source_xml() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let mut state = NavigationVisual::default();
+        state.observe(rapid_visual_frame(2, at(0), 30));
+        state.dispatched(at(10), true);
+        state.observe(rapid_visual_frame(3, at(20), 80));
+        state.observe(rapid_visual_frame(4, at(30), 32));
+        state.observe(rapid_visual_frame(4, at(40), 30));
+        assert_eq!(
+            state.resume_on_source(at(40), true),
+            None,
+            "duplicate frame is not a return"
+        );
+        state.observe(rapid_visual_frame(5, at(50), 33));
+        state.observe(rapid_visual_frame(6, at(60), 30));
+        assert_eq!(
+            state.resume_on_source(at(60), true),
+            None,
+            "intervening change resets return"
+        );
+        state.observe(rapid_visual_frame(7, at(70), 31));
+        assert_eq!(
+            state.resume_on_source(at(69), true),
+            None,
+            "older XML is not source proof"
+        );
+        assert!(state.holding());
+        assert_eq!(
+            state.resume_on_source(at(71), false),
+            None,
+            "busy cache cannot clear a hold"
+        );
+        assert_eq!(state.resume_on_source(at(71), true), Some(1.0));
+        assert!(state.tap_allowed(at(71), start + STAGE_TIMEOUT));
+    }
+
+    #[test]
+    fn rapid_visual_missing_cache_falls_back_but_never_clears_a_hold_or_extends_deadline() {
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let deadline = start + STAGE_TIMEOUT;
+        let mut state = NavigationVisual::default();
+        state.dispatched(at(10), false);
+        assert_eq!(state.unavailable_taps, 1);
+        assert!(state.tap_allowed(at(11), deadline));
+        state.observe(rapid_visual_frame(2, at(20), 30));
+        state.dispatched(at(700), true);
+        assert_eq!(state.unavailable_taps, 2, "stale baseline");
+        assert!(state.tap_allowed(at(701), deadline));
+        assert!(!state.tap_allowed(deadline, deadline));
+
+        state.observe(rapid_visual_frame(3, at(710), 30));
+        state.dispatched(at(720), true);
+        assert!(
+            state.tap_allowed(at(721), deadline),
+            "no new frame falls back to XML"
+        );
+        state.observe(rapid_visual_frame(4, at(730), 150));
+        assert_eq!(
+            state.resume_on_source(at(900), false),
+            None,
+            "absence is not a visual return"
+        );
+        assert!(!state.tap_allowed(at(900), deadline));
+        assert!(!state.tap_allowed(deadline, deadline));
+        assert_eq!(navigation_hierarchy_budget(Duration::ZERO), None);
+
+        state.observe(rapid_visual_frame(5, at(910), 31));
+        assert_eq!(state.resume_on_source(at(1109), true), None);
+        assert_eq!(state.resume_on_source(at(1110), false), None);
+        assert_eq!(
+            state.resume_on_source(at(1110), true),
+            Some(1.0),
+            "a new static return may persist"
+        );
     }
 
     #[test]
