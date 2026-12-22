@@ -11,6 +11,7 @@ import {
 } from "@features/project-macros/prefetchPipeline";
 import { createWorkerQueue, runQueuedWorker } from "@features/project-macros/workerQueue";
 import {
+  applyMeituTemplate,
   type BenchmarkTelemetry,
   cancelMeituReplay,
   cleanupMeituProjectStorage,
@@ -18,7 +19,6 @@ import {
   type DeferredCleanupReport,
   finishAndroidAnimationBatch,
   finishMeituProjectBatch,
-  inspectMeituTemplate,
   MAX_MEITU_WORKERS,
   type MeituBenchmarkInputs,
   type MeituMacroStep,
@@ -38,6 +38,7 @@ import {
   startBenchmarkTelemetry,
   stopBenchmarkTelemetry,
   storeBenchmarkExport,
+  type TemplateApplication,
 } from "@shared/lib/tauri";
 
 import { useEditorStore } from "@/store/useEditorStore";
@@ -46,11 +47,11 @@ export interface BenchmarkRunResult {
   workers: number;
   photos: number;
   completed: number;
+  confirmedExports: number;
   failures: string[];
   cancelled: boolean;
   restoreFailed?: boolean;
   resultPaths: string[];
-  templateProbe?: MeituTemplateProbe;
 }
 
 export type BenchmarkWorkerStage =
@@ -58,7 +59,6 @@ export type BenchmarkWorkerStage =
   | "opening"
   | "ready"
   | "running"
-  | "diagnosed"
   | "exporting"
   | "confirming"
   | "completed"
@@ -103,8 +103,7 @@ function actionLabel(step: MeituMacroStep): { type: string; name: string } {
 
 export type BenchmarkTarget =
   | { kind: "scenario"; scenario: NamedMacro }
-  | { kind: "templateProbe"; meituName: string; apply?: boolean; distinct?: MeituBenchmarkInputs }
-  | { kind: "templateMacro"; meituName: string; scenario: NamedMacro };
+  | { kind: "templateProbe"; meituName: string; distinct?: MeituBenchmarkInputs };
 
 export async function runBenchmark(
   target: BenchmarkTarget,
@@ -122,10 +121,8 @@ export async function runBenchmark(
   if (isProcessing || isUpdatingPhotos) {
     throw new Error("Сейчас нельзя запустить замер: идёт обработка или запись сценария.");
   }
-  const isTemplateMacro = target.kind === "templateMacro";
   const isTemplateProbe = target.kind === "templateProbe";
   const templateName = target.kind === "scenario" ? undefined : target.meituName;
-  const applyTemplate = isTemplateMacro || (isTemplateProbe && target.apply === true);
   const distinct = isTemplateProbe ? target.distinct : undefined;
   const scenario = isTemplateProbe ? null : target.scenario;
   if (
@@ -133,12 +130,10 @@ export async function runBenchmark(
     (!target.meituName.trim() ||
       new TextEncoder().encode(target.meituName).length > 1024 ||
       !(distinct
-        ? applyTemplate && workerCount === 1 && photoCount === 4 && distinct.inputs.length === 4
-        : validTemplateBatch(applyTemplate, workerCount, photoCount, referencePaths.length)))
+        ? workerCount === 1 && photoCount === 4 && distinct.inputs.length === 4
+        : validTemplateBatch(workerCount, photoCount, referencePaths.length)))
   ) {
-    throw new Error(
-      "Проверьте число воркеров, исходные фото и имя шаблона. Поиск выполняется один раз."
-    );
+    throw new Error("Проверьте число воркеров, исходные фото и имя шаблона.");
   }
   const steps = scenario ? enabledSteps(scenario) : [];
   if (scenario && (!steps.length || steps.length > 200)) {
@@ -146,36 +141,6 @@ export async function runBenchmark(
   }
   if (scenario && (!scenario.width || !scenario.height)) {
     throw new Error(`«${scenario.name}»: запишите сценарий в редакторе.`);
-  }
-  let templateResultStep: number | undefined;
-  if (isTemplateMacro) {
-    if (!target.meituName.trim() || new TextEncoder().encode(target.meituName).length > 1024) {
-      throw new Error("Проверьте имя шаблона.");
-    }
-    if (workerCount !== 1 && workerCount !== 2) {
-      throw new Error("Поддерживается 1 или 2 воркера.");
-    }
-    const resultSteps = steps.flatMap((step, index) => {
-      const region = step.wait?.region;
-      return index > 0 &&
-        step.type !== "swipe" &&
-        step.wait?.mode === "result" &&
-        region &&
-        region.width > 0 &&
-        region.height > 0 &&
-        region.x >= 0 &&
-        region.y >= 0 &&
-        region.x + region.width <= 1 &&
-        region.y + region.height <= 1
-        ? [index]
-        : [];
-    });
-    if (resultSteps.length !== 1) {
-      throw new Error(
-        "Укажите одно ожидание «До результата» на тапе выбора шаблона и выделите область фото."
-      );
-    }
-    [templateResultStep] = resultSteps;
   }
   const totalPhotos = Math.min(100, Math.max(1, Math.floor(photoCount) || 1));
   if (!referencePaths.length) throw new Error("Не выбрано ни одного исходного фото.");
@@ -191,7 +156,7 @@ export async function runBenchmark(
     totalPhotos
   );
   const runId = `run-${Date.now().toString(36)}`;
-  const prefetchEnabled = applyTemplate && workerLimit === 1 && totalPhotos > 1;
+  const prefetchEnabled = isTemplateProbe && workerLimit === 1 && totalPhotos > 1;
   const plannedPrefetchJobs = prefetchEnabled
     ? prefetchJobs(
         runId,
@@ -221,9 +186,8 @@ export async function runBenchmark(
     addLog(prefetchLog(report));
   };
   const snapshot = { steps, width: scenario?.width ?? 0, height: scenario?.height ?? 0 };
-  const templateProbes: MeituTemplateProbe[] = [];
+  const templateProbes: (MeituTemplateProbe & { application: TemplateApplication })[] = [];
   const jobTimings: string[] = [];
-  const applicationIntervals: { worker: number; job: number; start: number; end: number }[] = [];
   const runStarted = performance.now();
   const timings = new Map<number, Record<string, number[]>>();
   const actionStarts = new Map<string, number>();
@@ -257,7 +221,7 @@ export async function runBenchmark(
   let runtimeFailed = false;
   const pendingRuntimeJobs = new Set(Array.from({ length: totalPhotos }, (_, job) => job));
   const warmWorkers = new Set<number>();
-  const canResumeRuntime = isTemplateMacro || (applyTemplate && workerLimit > 1 && !distinct);
+  const canResumeRuntime = isTemplateProbe && workerLimit > 1 && !distinct;
   let runtimeRecoveryUsed = false;
   const workerCompleted = new Map<number, number>();
   const workerRecoveries = new Map<number, string[]>();
@@ -345,6 +309,7 @@ export async function runBenchmark(
         workers: workerLimit,
         photos: totalPhotos,
         completed,
+        confirmedExports,
         failures,
         cancelled: true,
         resultPaths,
@@ -375,17 +340,6 @@ export async function runBenchmark(
     workerIds.forEach((worker) =>
       record(worker, "preparation", performance.now() - preparationStarted)
     );
-    if (signal.aborted) {
-      preparedWorkers.forEach(markCancelled);
-      return {
-        workers: workerLimit,
-        photos: totalPhotos,
-        completed,
-        failures,
-        cancelled: true,
-        resultPaths,
-      };
-    }
 
     // Independent per-worker pipelines: each worker opens its photo, waits
     // only for its own editor readiness, then replays and exports. No global
@@ -393,9 +347,7 @@ export async function runBenchmark(
     setStage(
       templateName === undefined
         ? `Выполнение сценария: воркеров ${preparedWorkers.length}…`
-        : isTemplateMacro
-          ? "Применение шаблона через сценарий…"
-          : "Проверка шаблона Meitu…",
+        : "Проверка шаблона Meitu:",
       40
     );
 
@@ -458,7 +410,7 @@ export async function runBenchmark(
                   `Воркер ${worker + 1}: восстановление после ошибки открытия: ${reason}`
                 );
                 addLog(
-                  isTemplateProbe && applyTemplate && workerLimit === 1 && worker === 0
+                  isTemplateProbe && workerLimit === 1 && worker === 0
                     ? `[benchmark.open] job_id=${job + 1} recovery=${reason}: ${detail}`
                     : detail
                 );
@@ -466,14 +418,11 @@ export async function runBenchmark(
               {
                 prefetchJob: plannedPrefetchJobs[job],
                 benchmarkJobId:
-                  isTemplateProbe && applyTemplate && workerLimit === 1 && worker === 0
-                    ? job + 1
-                    : undefined,
+                  isTemplateProbe && workerLimit === 1 && worker === 0 ? job + 1 : undefined,
                 benchmarkWarmObservation:
-                  isTemplateProbe && applyTemplate && workerLimit === 1 && worker === 0 && warm,
+                  isTemplateProbe && workerLimit === 1 && worker === 0 && warm,
                 benchmarkColdObservation:
                   isTemplateProbe &&
-                  applyTemplate &&
                   workerLimit === 1 &&
                   worker === 0 &&
                   job === 0 &&
@@ -498,13 +447,12 @@ export async function runBenchmark(
         setWorkerState(worker, { stage: "ready" });
         const prefetchNext = nextPrefetchJob(plannedPrefetchJobs, job, signal.aborted);
         if (isTemplateProbe) {
-          activeStage = applyTemplate ? "template application" : "template inspection";
+          activeStage = "template application";
           activeStageStarted = performance.now();
           setWorkerState(worker, { stage: "running", templatePhase: "openingRetouch" });
-          const probe = await inspectMeituTemplate(
+          const probe = await applyMeituTemplate(
             target.meituName,
             runId,
-            applyTemplate,
             worker,
             job + 1,
             (progress) => {
@@ -547,35 +495,26 @@ export async function runBenchmark(
             markCancelled(worker);
             return false;
           }
-          templateProbes.push(probe);
           const probeMs = performance.now() - activeStageStarted;
           phase(activeStage, probeMs);
-          if (probe.application) {
-            const { baselineMs, markerMs, settledMs } = probe.application;
-            phases.push(
-              `baseline=${baselineMs}`,
-              `marker=${markerMs}`,
-              `settle=${settledMs}`,
-              `navigation and overhead=${Math.max(0, Math.round(probeMs - baselineMs - markerMs - settledMs))}`
-            );
-          }
-          if (!applyTemplate) {
-            setWorkerState(worker, { stage: "diagnosed", finishedAt: Date.now() });
-            return false;
-          }
           if (!probe.application)
             throw new Error("Применение шаблона не подтверждено. Экспорт не запущен.");
+          templateProbes.push({ ...probe, application: probe.application });
+          const { baselineMs, markerMs, settledMs } = probe.application;
+          phases.push(
+            `baseline=${baselineMs}`,
+            `marker=${markerMs}`,
+            `settle=${settledMs}`,
+            `navigation and overhead=${Math.max(0, Math.round(probeMs - baselineMs - markerMs - settledMs))}`
+          );
         } else {
           setWorkerState(worker, { stage: "running", actionIndex: 0 });
           const replayStarted = performance.now();
-          activeStage = isTemplateMacro ? "template macro application" : "replay";
+          activeStage = "replay";
           activeStageStarted = replayStarted;
           await replayMeituMacro(snapshot.steps, snapshot.width, snapshot.height, {
             projectWorker: worker,
             runId,
-            templateResultStep,
-            prefetchResultStep: prefetchNext ? templateResultStep : undefined,
-            prefetchNext,
             onStep: (progress) => {
               // Ignore stale events from a previous run or another worker.
               if (signal.aborted || progress.runId !== runId || progress.projectWorker !== worker)
@@ -626,15 +565,6 @@ export async function runBenchmark(
                 waiting: progress.completed ? null : progress.wait ? progress : current.waiting,
               });
             },
-          }).finally(() => {
-            if (isTemplateMacro) {
-              applicationIntervals.push({
-                worker,
-                job: job + 1,
-                start: replayStarted,
-                end: performance.now(),
-              });
-            }
           });
           phase(activeStage, performance.now() - replayStarted);
         }
@@ -748,7 +678,7 @@ export async function runBenchmark(
     const runPendingJobs = async () => {
       const jobs = [...pendingRuntimeJobs];
       const runQueue = createWorkerQueue(jobs.length, () => signal.aborted || runtimeFailed);
-      const serializeTemplateProbe = isTemplateProbe && applyTemplate && workerLimit > 1;
+      const serializeTemplateProbe = isTemplateProbe && workerLimit > 1;
       let templateJobQueue = Promise.resolve();
       const results = await Promise.allSettled(
         preparedWorkers.map((workerId) =>
@@ -773,7 +703,7 @@ export async function runBenchmark(
       const failure = results.find((result) => result.status === "rejected");
       if (failure) throw failure.reason;
     };
-    await runPendingJobs();
+    if (!signal.aborted) await runPendingJobs();
     if (canResumeRuntime && runtimeFailed && !signal.aborted && pendingRuntimeJobs.size > 0) {
       runtimeRecoveryUsed = true;
       const recoveryStarted = performance.now();
@@ -799,10 +729,7 @@ export async function runBenchmark(
     if (signal.aborted) {
       for (const worker of preparedWorkers) {
         const state = workerStates.get(worker);
-        if (
-          state &&
-          !["diagnosed", "completed", "cleanupPending", "failed", "cancelled"].includes(state.stage)
-        )
+        if (state && !["completed", "cleanupPending", "failed", "cancelled"].includes(state.stage))
           markCancelled(worker);
       }
     }
@@ -890,30 +817,25 @@ export async function runBenchmark(
           : completed > confirmedExports
             ? "unconfirmedExports"
             : queueCrashed ||
-                (!signal.aborted &&
-                  (preparedWorkers.length === 0 ||
-                    ((!isTemplateProbe || applyTemplate) && pendingRuntimeJobs.size > 0)))
+                (!signal.aborted && (preparedWorkers.length === 0 || pendingRuntimeJobs.size > 0))
               ? "queueFailed"
               : undefined;
-    // Search-only benchmarks do not export; report only critical or restore errors.
-    if (!isTemplateProbe || applyTemplate || queueReason || restoreFailed) {
-      void notifyProcessingTerminal({
-        runId,
-        kind: "benchmark",
-        label: templateName ?? scenario?.name,
-        successful: confirmedExports,
-        failed: failedPhotos,
-        total: totalPhotos,
-        elapsedMs: Math.round(elapsed * 1000),
-        outcome: queueReason
-          ? "critical"
-          : signal.aborted && confirmedExports < totalPhotos
-            ? "cancelled"
-            : "finished",
-        reason: queueReason,
-        restoreFailed,
-      });
-    }
+    void notifyProcessingTerminal({
+      runId,
+      kind: "benchmark",
+      label: templateName ?? scenario?.name,
+      successful: confirmedExports,
+      failed: failedPhotos,
+      total: totalPhotos,
+      elapsedMs: Math.round(elapsed * 1000),
+      outcome: queueReason
+        ? "critical"
+        : signal.aborted && confirmedExports < totalPhotos
+          ? "cancelled"
+          : "finished",
+      reason: queueReason,
+      restoreFailed,
+    });
     const telemetry = finalTelemetry as BenchmarkTelemetry | null;
     const openingSummary = ["cold opening", "cold readiness", "warm opening", "warm readiness"].map(
       (stage) => {
@@ -939,16 +861,13 @@ export async function runBenchmark(
       jobsBySource,
       ([source, jobs]) => `  ${source}: jobs ${jobs.join(", ")}`
     );
-    const cleanupLine =
-      templateName !== undefined && !applyTemplate
-        ? "Diagnostic only: no export attempted"
-        : pendingCleanups.length
-          ? `Android cleanup pending: ${pendingCleanups.length} (` +
-            pendingCleanups
-              .map((entry) => `worker ${entry.worker + 1}, photo ${entry.job}`)
-              .join("; ") +
-            `)`
-          : "Android cleanup: all confirmed";
+    const cleanupLine = pendingCleanups.length
+      ? `Android cleanup pending: ${pendingCleanups.length} (` +
+        pendingCleanups
+          .map((entry) => `worker ${entry.worker + 1}, photo ${entry.job}`)
+          .join("; ") +
+        `)`
+      : "Android cleanup: all confirmed";
     // Deferred storage cleanup at the global run boundary: scheduled vs
     // failed are reported separately, and its time is part of the total
     // elapsed above (it runs before the elapsed snapshot).
@@ -965,26 +884,14 @@ export async function runBenchmark(
       (deferredMediaPending ? `, MediaStore retry pending=${deferredMediaPending}` : "") +
       ` (${Math.round(deferredCleanupElapsedMs)} ms)` +
       (deferredFailed > 0 ? " — FAILED cleanups are preserved in the recovery journal" : "");
-    let maxApplicationOverlapMs = 0;
-    for (const [index, a] of applicationIntervals.entries()) {
-      for (let j = index + 1; j < applicationIntervals.length; j++) {
-        const b = applicationIntervals[j];
-        if (a.worker === b.worker) continue;
-        const overlap = Math.min(a.end, b.end) - Math.max(a.start, b.start);
-        maxApplicationOverlapMs = Math.max(maxApplicationOverlapMs, overlap);
-      }
-    }
     const prefetch = prefetchSummary(prefetchReports, openedPrefetchReports);
     const lines = [
       `Apricot benchmark ${runId}`,
       `Build base commit: ${import.meta.env?.VITE_APRICOT_COMMIT ?? "unknown"} (working tree may contain changes)`,
-      `Workers: ${workerLimit}; photos: ${totalPhotos}; ${isTemplateMacro ? `template macro: ${templateName} · ${scenario?.name}` : scenario ? `scenario: ${scenario.name}` : `template ${applyTemplate ? "application" : "inspection"}: ${templateName}`}; monitoring: ${monitoring ? "on" : "off"}`,
-      ...(isTemplateMacro
-        ? [`Max cross-worker application overlap: ${Math.round(maxApplicationOverlapMs)} ms`]
-        : []),
+      `Workers: ${workerLimit}; photos: ${totalPhotos}; ${scenario ? `scenario: ${scenario.name}` : `template application: ${templateName}`}; monitoring: ${monitoring ? "on" : "off"}`,
       ...templateProbes.map(
         (probe) =>
-          `Template visible on display ${probe.displayId}; bounds=${probe.bounds.join(",")}; already applied=${probe.alreadyApplied}.${probe.application ? ` Marker confirmed (${probe.application.markerMs} ms); ROI=${probe.application.roi.join(",")}; delta=${probe.application.meanDelta.toFixed(2)}; baseline=${probe.application.baselineMs} ms; settled=${probe.application.settledMs} ms.` : " No export attempted."}`
+          `Template visible on display ${probe.displayId}; bounds=${probe.bounds.join(",")}; already applied=${probe.alreadyApplied}. Marker confirmed (${probe.application.markerMs} ms); ROI=${probe.application.roi.join(",")}; delta=${probe.application.meanDelta.toFixed(2)}; baseline=${probe.application.baselineMs} ms; settled=${probe.application.settledMs} ms.`
       ),
       ...resultPaths.map((path) => `Saved benchmark export: ${path}`),
       ...runtimeRecoveryLog,
@@ -1053,10 +960,10 @@ export async function runBenchmark(
     workers: workerLimit,
     photos: totalPhotos,
     completed,
+    confirmedExports,
     failures,
     restoreFailed,
     cancelled: signal.aborted,
     resultPaths,
-    templateProbe: templateProbes[0],
   };
 }

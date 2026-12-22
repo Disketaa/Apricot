@@ -1,6 +1,5 @@
 import assert from "node:assert/strict";
 import { registerHooks } from "node:module";
-import { mock } from "node:test";
 
 import {
   nextPrefetchJob,
@@ -14,9 +13,9 @@ const exports = {
   cancelMeituReplay: async () => {},
   cleanupMeituProjectStorage: async () => [],
   confirmMeituProjectExport: (worker) => ops.confirm(worker),
-  finishAndroidAnimationBatch: async () => {},
+  finishAndroidAnimationBatch: () => ops.finishAnimation(),
   finishMeituProjectBatch: (worker) => ops.finish(worker),
-  inspectMeituTemplate: (...args) => ops.inspect(...args),
+  applyMeituTemplate: (...args) => ops.inspect(...args),
   MAX_MEITU_WORKERS: 8,
   notifyProcessingTerminal: async () => {},
   openMeituBenchmarkPhoto: (...args) => ops.openDistinct(...args),
@@ -31,7 +30,7 @@ const exports = {
   },
   storeBenchmarkExport: (...args) => ops.store(...args),
 };
-const mockKey = Symbol.for("apricot.test.templateMacro");
+const mockKey = Symbol.for("apricot.test.templateBenchmark");
 globalThis[mockKey] = {
   tauri: exports,
   store: { useEditorStore: { getState: () => ({ setProcessing() {}, addLog() {} }) } },
@@ -47,7 +46,7 @@ const hooks = registerHooks({
     const moduleName = mocks.get(specifier);
     if (moduleName) {
       const bindings = Object.keys(globalThis[mockKey][moduleName]).join(", ");
-      const source = `export const { ${bindings} } = globalThis[Symbol.for("apricot.test.templateMacro")].${moduleName};`;
+      const source = `export const { ${bindings} } = globalThis[Symbol.for("apricot.test.templateBenchmark")].${moduleName};`;
       return { url: `data:text/javascript,${encodeURIComponent(source)}`, shortCircuit: true };
     }
     if (specifier.startsWith("@features/")) {
@@ -65,14 +64,12 @@ hooks.deregister();
 delete globalThis[mockKey];
 
 const tick = () => new Promise((resolve) => setImmediate(resolve));
-const target = {
-  kind: "templateMacro",
-  meituName: "Молочный тон",
+const scenarioTarget = {
+  kind: "scenario",
   scenario: {
-    name: "Template",
+    name: "Scenario",
     width: 374,
     height: 805,
-    initialDelayMs: 0,
     steps: [
       { type: "tap", enabled: true, x: 0.1, y: 0.9 },
       {
@@ -91,8 +88,12 @@ const target = {
     ],
   },
 };
-const legacyTarget = { kind: "templateProbe", meituName: target.meituName, apply: true };
-const run = (kind = target, photos = 2, reportText, workers = 2) =>
+const nativeTarget = { kind: "templateProbe", meituName: "Молочный тон" };
+const verifiedTemplate = {
+  bounds: [],
+  application: { roi: [], meanDelta: 0, baselineMs: 0, markerMs: 0, settledMs: 0 },
+};
+const run = (kind = nativeTarget, photos = 2, reportText, workers = 2) =>
   runBenchmark(
     kind,
     ["a.jpg"],
@@ -111,6 +112,7 @@ function reset() {
     open: async () => ({ readinessMs: null, logs: [] }),
     openDistinct: async () => assert.fail("Unexpected distinct input path"),
     finish: async () => {},
+    finishAnimation: async () => {},
     releaseDistinct: async () => {},
     inspect: async () => assert.fail("Unexpected hierarchy probe"),
     replay: async () => assert.fail("Unexpected macro replay"),
@@ -123,26 +125,13 @@ function reset() {
 
 reset();
 {
-  const pending = [];
-  ops.replay = (_steps, _width, _height, options) => {
-    assert.equal(options.templateResultStep, 1);
-    return new Promise((resolve) => pending.push(resolve));
+  let replayed = 0;
+  ops.replay = async (steps) => {
+    assert.equal(steps.length, 2);
+    replayed++;
   };
-  let report;
-  let time = 0;
-  const clock = mock.method(performance, "now", () => ++time);
-  try {
-    const result = run(target, 2, (value) => {
-      report = value;
-    });
-    await tick();
-    assert.equal(pending.length, 2, "Both macros must reach replay before either can finish");
-    pending.forEach((resolve) => resolve());
-    assert.equal((await result).completed, 2);
-    assert.match(report, /Max cross-worker application overlap: [1-9]\d* ms/);
-  } finally {
-    clock.mock.restore();
-  }
+  assert.equal((await run(scenarioTarget, 1, undefined, 1)).completed, 1);
+  assert.equal(replayed, 1, "The ordinary scenario runner remains available");
 }
 
 reset();
@@ -157,63 +146,62 @@ reset();
         })
       )
     );
-  const result = run(legacyTarget);
+  const result = run(nativeTarget);
   await tick();
   assert.equal(pending.length, 1);
   pending[0]();
   await tick();
   assert.equal(pending.length, 2);
   pending[1]();
-  assert.equal((await result).completed, 2);
+  const outcome = await result;
+  assert.equal(outcome.completed, 2);
+  assert.equal(outcome.confirmedExports, 2);
 }
 
 reset();
 {
-  const invalid = structuredClone(target);
-  invalid.scenario.steps[1].wait.mode = "change";
-  await assert.rejects(run(invalid), /До результата/);
-  ops.replay = async () => {
-    throw new Error("область не изменилась");
-  };
+  ops.inspect = async () => ({ ...verifiedTemplate, application: null });
   let exportsAttempted = 0;
   ops.save = async () => {
     exportsAttempted++;
     throw new Error("Unexpected export");
   };
-  const result = await run(target, 1, undefined, 1);
+  const result = await run(nativeTarget, 1, undefined, 1);
   assert.equal(result.completed, 0);
   assert.equal(exportsAttempted, 0);
-  assert.match(result.failures[0], /область не изменилась/);
+  assert.equal(result.failures.length, 1);
+}
+
+reset();
+{
+  ops.inspect = async () => verifiedTemplate;
+  ops.confirm = async () => {
+    throw new Error("Confirmation unavailable");
+  };
+  const result = await run(nativeTarget, 1, undefined, 1);
+  assert.equal(result.completed, 1);
+  assert.equal(result.confirmedExports, 0, "A stored JPEG is not a confirmed export");
 }
 
 reset();
 {
   let preparations = 0;
   const stored = [];
-  let rejectReplay;
   ops.prepare = async () => {
     preparations++;
     return [];
   };
-  ops.replay = async (_steps, _width, _height, { projectWorker }) => {
-    if (preparations === 1 && projectWorker === 1) {
-      await new Promise((_resolve, reject) => {
-        rejectReplay = reject;
-      });
+  ops.inspect = async (_name, _runId, _worker, job) => {
+    if (preparations === 1 && job === 1) {
+      throw new Error("Meitu Android runtime lost: test");
     }
+    return verifiedTemplate;
   };
   ops.store = async (_path, _runId, _worker, job) => {
     stored.push(job);
     return `host-${job}.jpg`;
   };
-  ops.confirm = async (worker) => {
-    if (preparations === 1 && worker === 0) {
-      const error = new Error("Meitu Android runtime lost: test");
-      rejectReplay(error);
-      throw error;
-    }
-  };
-  const result = await run(target, 3);
+  const result = await run(nativeTarget, 3);
   assert.equal(preparations, 2);
   assert.deepEqual(stored.sort(), [1, 2, 3]);
   assert.equal(result.completed, 3);
@@ -231,7 +219,7 @@ reset();
   assert.equal(nextPrefetchJob(jobs, 0, false), jobs[1]);
   assert.equal(nextPrefetchJob(jobs, 1, false), undefined, "Never stage after the last job");
 
-  const macro = { steps: target.scenario.steps };
+  const macro = { steps: scenarioTarget.scenario.steps };
   assert.deepEqual(uniquePrefetchResultStep([macro]), { scenario: 0, step: 1 });
   assert.equal(uniquePrefetchResultStep([macro, macro]), undefined);
   assert.equal(uniquePrefetchResultStep([{ steps: [macro.steps[1]] }]), undefined);
@@ -292,13 +280,12 @@ reset();
     if (jobs.length > 1) assert.deepEqual(prefetchJob, next, "Consume the exact planned identity");
     return { readinessMs: null, logs: [], prefetch: jobs.length > 1 ? readyPrefetch : undefined };
   };
-  ops.replay = async (_steps, _width, _height, options) => {
-    next = options.prefetchNext;
-    assert.equal(options.templateResultStep, 1, "Keep existing template verification");
-    assert.equal(options.prefetchResultStep, next ? 1 : undefined);
+  ops.inspect = async (_name, _runId, _worker, _job, _progress, prefetchNext) => {
+    next = prefetchNext;
+    return verifiedTemplate;
   };
   const result = await run(
-    target,
+    nativeTarget,
     2,
     (value) => {
       report = value;
@@ -327,7 +314,7 @@ reset();
   };
   let next;
   let finished = false;
-  ops.inspect = async (_name, runId, _apply, _worker, jobId, _progress, prefetchNext) => {
+  ops.inspect = async (_name, runId, _worker, jobId, _progress, prefetchNext) => {
     next = prefetchNext;
     if (jobId < 4) {
       assert.equal(next.queueId, runId);
@@ -351,7 +338,7 @@ reset();
     finished = true;
   };
   ops.releaseDistinct = async () => assert.equal(finished, true);
-  assert.equal((await run({ ...legacyTarget, distinct }, 4, undefined, 1)).completed, 4);
+  assert.equal((await run({ ...nativeTarget, distinct }, 4, undefined, 1)).completed, 4);
 }
 
 reset();
@@ -364,7 +351,7 @@ reset();
     openedJobs++;
     return { readinessMs: null, logs: [] };
   };
-  ops.inspect = async (_name, _runId, _apply, _worker, _job, _progress, prefetchNext) => {
+  ops.inspect = async (_name, _runId, _worker, _job, _progress, prefetchNext) => {
     assert.equal(prefetchNext.jobId, 2);
     return new Promise((resolve) => {
       abortDuringApplication = () => {
@@ -377,7 +364,7 @@ reset();
     finished.push(worker);
   };
   const pending = runBenchmark(
-    legacyTarget,
+    nativeTarget,
     ["a.jpg"],
     1,
     2,
@@ -393,4 +380,34 @@ reset();
   assert.deepEqual(finished, [0], "Always reach the Rust worker prefetch drain");
 }
 
-console.log("Template macro and prefetch benchmark tests passed");
+reset();
+{
+  const controller = new AbortController();
+  ops.prepare = async () => {
+    controller.abort();
+    return [];
+  };
+  ops.open = async () => assert.fail("Cancelled before the first photo");
+  ops.finishAnimation = async () => {
+    throw new Error("Restore unavailable");
+  };
+  const result = await runBenchmark(
+    nativeTarget,
+    ["a.jpg"],
+    1,
+    1,
+    controller.signal,
+    () => {},
+    undefined,
+    false
+  );
+  assert.equal(result.cancelled, true);
+  assert.equal(result.confirmedExports, 0);
+  assert.equal(
+    result.restoreFailed,
+    true,
+    "Finalization errors survive cancellation in preparation"
+  );
+}
+
+console.log("Native template, scenario and prefetch benchmark tests passed");

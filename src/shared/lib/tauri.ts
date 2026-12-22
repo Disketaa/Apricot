@@ -235,10 +235,9 @@ export type MeituTemplateNavigationProgress =
   | { kind: "stage"; stage: MeituTemplateNavigationStage }
   | { kind: "tap"; id: number; attempt: number; x: number; y: number };
 
-export const inspectMeituTemplate = (
+export const applyMeituTemplate = (
   templateName: string,
   runId: string,
-  apply = false,
   workerId = 0,
   jobId?: number,
   onProgress?: (progress: MeituTemplateNavigationProgress) => void,
@@ -248,7 +247,7 @@ export const inspectMeituTemplate = (
   return loggedInvoke<MeituTemplateProbe>("inspect_meitu_template", {
     templateName,
     runId,
-    apply,
+    apply: true,
     workerId,
     jobId,
     navigationProgress,
@@ -393,7 +392,6 @@ export const replayMeituMacro = (
     projectProgress?: ProjectReplayProgress;
     projectWorker?: number;
     runId?: string;
-    templateResultStep?: number;
     prefetchResultStep?: number;
     prefetchNext?: PrefetchPhotoRequest;
     onStep?: (progress: ReplayStepProgress) => void;
@@ -408,7 +406,6 @@ export const replayMeituMacro = (
     projectProgress: options.projectProgress,
     projectWorker: options.projectWorker,
     runId: options.runId,
-    templateResultStep: options.templateResultStep,
     prefetchResultStep: options.prefetchResultStep,
     prefetchNext: options.prefetchNext,
     stepProgress,

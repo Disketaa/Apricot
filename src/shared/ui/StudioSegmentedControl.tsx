@@ -1,6 +1,7 @@
 export interface SegmentedOption<T extends string> {
   value: T;
   label: string;
+  disabled?: boolean;
 }
 
 interface StudioSegmentedControlProps<T extends string> {
@@ -24,15 +25,16 @@ export function StudioSegmentedControl<T extends string>({
     >
       {options.map((option) => {
         const isActive = option.value === value;
+        const isDisabled = disabled || option.disabled;
         return (
           <button
             key={option.value}
             type="button"
-            disabled={disabled}
+            disabled={isDisabled}
             aria-pressed={isActive}
             onClick={() => onChange(option.value)}
             className={`h-6 rounded-[6px] px-2.5 text-[12px] font-medium transition-colors duration-150 motion-reduce:transition-none ${
-              disabled
+              isDisabled
                 ? "text-white/35"
                 : isActive
                   ? "bg-[#3A3A3C] text-white"

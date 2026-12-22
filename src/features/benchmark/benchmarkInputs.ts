@@ -13,20 +13,15 @@ export interface BenchmarkSourceInput {
 
 export const MAX_TEMPLATE_WORKERS = 3;
 
-export function validTemplateBatch(
-  apply: boolean,
-  workers: number,
-  photos: number,
-  sources: number
-): boolean {
+export function validTemplateBatch(workers: number, photos: number, sources: number): boolean {
   return (
     Number.isInteger(workers) &&
     workers >= 1 &&
-    workers <= (apply ? MAX_TEMPLATE_WORKERS : 1) &&
+    workers <= MAX_TEMPLATE_WORKERS &&
     sources === 1 &&
     Number.isInteger(photos) &&
     photos >= 1 &&
-    photos <= (apply ? 100 : 1)
+    photos <= 100
   );
 }
 

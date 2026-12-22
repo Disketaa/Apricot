@@ -13,7 +13,7 @@
     "typecheck": "tsc --noEmit",
     "test:timeline": "node scripts/test-macro-timeline.mjs",
     "test:processing": "node scripts/test-processing-progress.mjs",
-    "test:benchmark": "node scripts/test-benchmark-inputs.mjs && node scripts/test-template-macro.mjs",
+    "test:benchmark": "node scripts/test-benchmark-inputs.mjs && node scripts/test-template-benchmark.mjs",
     "test:meitu-templates": "node scripts/test-meitu-template-bindings.mjs",
     "test:benchmark-export": "node scripts/test-export-outcomes.mjs",
     "test:taskbar": "node scripts/test-taskbar-progress.mjs",
