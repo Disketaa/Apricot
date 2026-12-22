@@ -38,14 +38,11 @@ interface EditorState {
   recipes: Record<string, AdjustmentRecipe>;
   viewMode: ViewMode;
   logs: string[];
-  selectedPresetId: string | null;
   isProcessing: boolean;
   processingPhotoIds: string[];
   queuedPhotoIds: string[] | null;
   batchProgress: BatchProgress | null;
   progress: MeituProgress | null;
-  setPhotos: (photos: PhotoItem[]) => void;
-  setActivePhotoId: (id: string | null) => void;
   selectPhoto: (id: string, mode: "single" | "toggle" | "range") => void;
   selectAllPhotos: () => void;
   selectPhotoArea: (ids: string[], additive: boolean) => void;
@@ -64,10 +61,8 @@ interface EditorState {
   assignMacroChain: (sourcePhotoId: string, snapshot: ProjectMacroChain) => boolean;
   selectNextPhoto: () => void;
   selectPrevPhoto: () => void;
-  setProcessedPath: (photoId: string, processedPath: string) => void;
   setViewMode: (mode: ViewMode) => void;
   addLog: (message: string) => void;
-  setSelectedPresetId: (id: string | null) => void;
   setProcessing: (
     isProcessing: boolean,
     progress?: MeituProgress | null,
@@ -77,12 +72,6 @@ interface EditorState {
     processingPhotoIds?: string[]
   ) => void;
   setProgress: (progress: MeituProgress | null) => void;
-  updateRecipeValue: (
-    photoId: string,
-    moduleId: string,
-    key: string,
-    value: number | boolean | string
-  ) => void;
 }
 
 export function isPhotoLocked(
@@ -154,32 +143,11 @@ export const useEditorStore = create<EditorState>((set, get) => {
     recipes: {},
     viewMode: "after",
     logs: [],
-    selectedPresetId: "standard",
     isProcessing: false,
     processingPhotoIds: [],
     queuedPhotoIds: null,
     batchProgress: null,
     progress: null,
-    setPhotos: (photos) =>
-      set({
-        photos,
-        galleryFolder: "all",
-        recipes: indexFavoriteRecipes(photos, get().recipes),
-        activePhotoId: photos.length > 0 ? photos[0].id : null,
-        selectedPhotoIds: photos.length > 0 ? [photos[0].id] : [],
-        selectionAnchorId: photos[0]?.id ?? null,
-      }),
-    setActivePhotoId: (activePhotoId) =>
-      set((state) => {
-        const active = state.photos.find((photo) => photo.id === activePhotoId);
-        let galleryFolder = state.galleryFolder;
-        if (
-          (galleryFolder === "favorites" && !active?.liked) ||
-          (galleryFolder === "processed" && !active?.processedPath)
-        )
-          galleryFolder = "all";
-        return { activePhotoId, galleryFolder };
-      }),
     selectPhoto: (id, mode) =>
       set((state) => {
         const photos = galleryPhotos(state.photos, state.galleryFolder);
@@ -327,12 +295,6 @@ export const useEditorStore = create<EditorState>((set, get) => {
         const idx = photos.findIndex((p) => p.id === state.activePhotoId);
         return { activePhotoId: photos[prevGalleryIndex(idx, photos.length)].id };
       }),
-    setProcessedPath: (photoId, processedPath) =>
-      set((state) => ({
-        photos: state.photos.map((photo) =>
-          photo.id === photoId ? { ...photo, processedPath } : photo
-        ),
-      })),
     setViewMode: (viewMode) => set({ viewMode }),
     addLog: (message) =>
       set((state) => {
@@ -341,7 +303,6 @@ export const useEditorStore = create<EditorState>((set, get) => {
           logs: [...state.logs.slice(-49), `[${time}] ${message}`],
         };
       }),
-    setSelectedPresetId: (selectedPresetId) => set({ selectedPresetId }),
     setProcessing: (
       isProcessing,
       progress = null,
@@ -351,29 +312,5 @@ export const useEditorStore = create<EditorState>((set, get) => {
       processingPhotoIds = processingPhotoId ? [processingPhotoId] : []
     ) => set({ isProcessing, progress, processingPhotoIds, batchProgress, queuedPhotoIds }),
     setProgress: (progress) => set({ progress }),
-    updateRecipeValue: (photoId, moduleId, key, value) =>
-      set((state) => {
-        const existing = state.recipes[photoId] ?? {
-          photoId,
-          version: 1,
-          modules: {},
-        };
-        const existingModule = existing.modules[moduleId] ?? {};
-        return {
-          recipes: {
-            ...state.recipes,
-            [photoId]: {
-              ...existing,
-              modules: {
-                ...existing.modules,
-                [moduleId]: {
-                  ...existingModule,
-                  [key]: value,
-                },
-              },
-            },
-          },
-        };
-      }),
   };
 });
