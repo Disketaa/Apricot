@@ -2003,7 +2003,10 @@ pub async fn cleanup_meitu_project_storage(
                 .map_err(|_| "Meitu operation already in progress".to_string())?;
             photo_prefetch::drain(worker_id);
             if worker_id != 0 && worker::user() == 0 {
-                reports.push(DeferredCleanupReport { prefetch: photo_prefetch::terminal(worker_id), ..Default::default() });
+                reports.push(DeferredCleanupReport {
+                    prefetch: photo_prefetch::terminal(worker_id),
+                    ..Default::default()
+                });
                 continue;
             }
             let _system = PROJECT_SYSTEM_OPERATION
@@ -4493,7 +4496,10 @@ fn new_export_candidate(
         }
         // Both filesystem inventory and the candidate gate independently
         // exclude Apricot input staging, including concurrent prefetch.
-        if path.strip_prefix(storage).is_some_and(|relative| relative.starts_with("/Pictures/Apricot/")) {
+        if path
+            .strip_prefix(storage)
+            .is_some_and(|relative| relative.starts_with("/Pictures/Apricot/"))
+        {
             continue;
         }
         if !before
@@ -7059,7 +7065,9 @@ mod meitu_window_tests {
             None
         );
         assert_eq!(
-            new_export_candidate(&[], vec![input, exported], "/sdcard").unwrap().as_deref(),
+            new_export_candidate(&[], vec![input, exported], "/sdcard")
+                .unwrap()
+                .as_deref(),
             Some("11|200|/sdcard/DCIM/Camera/after.jpg")
         );
     }

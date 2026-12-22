@@ -144,8 +144,6 @@ export const openMeituBenchmarkPhoto = (
     prefetchJob,
   });
 
-export const startMeituProjectBatch = (projectWorker: number) =>
-  loggedInvoke<string>("start_meitu_project_batch", { projectWorker });
 export const reserveAndroidAnimationBatch = (session: string) =>
   loggedInvoke<void>("reserve_android_animation_batch", { session });
 export const finishAndroidAnimationBatch = (session: string) =>

@@ -466,7 +466,7 @@ pub(super) fn start(
             if let Ok(mut timing) = task_timing.lock() {
                 timing.preparation = Some((preparation_started, None));
             }
-            let result = (|| {
+            let result: Result<PreparedPhoto, String> = (|| {
                 let _scope = worker::enter_project(Some(id))?;
                 worker::require_profile()?;
                 // No editor mutex: this guard only excludes system mutations.
