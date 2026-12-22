@@ -8,9 +8,9 @@ use std::{
 use serde::Serialize;
 
 use super::{
-    ActiveReplay, MEITU_OPERATION, PROJECT_SYSTEM_OPERATION, PointerGesture, ProjectEditorPhase,
-    adb_path, adb_tap_xy_with_timeout, check_project_transport, hierarchy_target, project_batch,
-    project_command_error, read_worker_hierarchy, run_meitu_input, worker,
+    ActiveReplay, MEITU_OPERATION, PROJECT_SYSTEM_OPERATION, ProjectEditorPhase, adb_path,
+    adb_tap_xy_with_timeout, check_project_transport, hierarchy_target, project_batch,
+    project_command_error, read_worker_hierarchy, worker,
 };
 use crate::commands::{
     meitu_display::{ObservationRequest, ObservationResponse},
@@ -22,15 +22,12 @@ use crate::commands::{
     meitu_video::{HEIGHT, WIDTH},
 };
 
-#[path = "meitu_rapid_feedback.rs"]
-mod rapid_feedback;
-use rapid_feedback::{Feedback, Toolbar};
-
 const STAGE_TIMEOUT: Duration = Duration::from_secs(8);
 const MAX_BASELINE_MEASUREMENTS: usize = 3;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const POLL_INTERVAL: Duration = Duration::from_millis(120);
-const NAVIGATION_TAP_INTERVAL: Duration = Duration::from_millis(100);
+const NAVIGATION_TAP_INTERVAL: Duration = Duration::from_millis(200);
+const NAVIGATION_POLL_INTERVAL: Duration = Duration::from_millis(100);
 // A navigation read now uses a persistent helper. Use the existing stage's
 // remainder rather than reserving three seconds for a fresh Android process.
 fn navigation_hierarchy_budget(remaining: Duration) -> Option<Duration> {
@@ -47,7 +44,6 @@ struct NavigationStage<T> {
     expected: &'static str,
     source: &'static str,
     tap_id_offset: usize,
-    toolbar: Toolbar,
     resolved: fn(&T) -> (&'static str, Option<[i32; 4]>),
 }
 
@@ -293,7 +289,6 @@ impl Probe<'_> {
     fn rapid_navigation<T>(
         &self,
         navigation: NavigationStage<T>,
-        visual: &Feedback,
         progress: &tauri::ipc::Channel<MeituTemplateNavigationProgress>,
         mut inspect: impl FnMut(&str) -> Result<RapidNavigation<T>, MatchError>,
     ) -> Result<T, String> {
@@ -302,7 +297,6 @@ impl Probe<'_> {
         let remaining = || deadline.saturating_duration_since(Instant::now());
         let mut evidence = NavigationEvidence::default();
         let stage = navigation.id;
-        visual.begin(stage, navigation.toolbar, start, deadline);
         let failed = |detail: &str| format!("Meitu, {stage}, display {}: {detail}", self.target.0);
         let outcome = loop {
             let Some(timeout) = navigation_hierarchy_budget(remaining()) else {
@@ -313,7 +307,6 @@ impl Probe<'_> {
                 break Err(failed(&detail));
             };
             evidence.reads += 1;
-            let xml_started = Instant::now();
             let xml = match self.hierarchy_with_deadline(timeout, Some(deadline)) {
                 Ok(xml) => xml,
                 Err(error) => {
@@ -323,9 +316,8 @@ impl Probe<'_> {
                     )));
                 }
             };
-            let xml_received = Instant::now();
             let state = inspect(&xml);
-            evidence.last_xml = Some((xml, xml_received));
+            evidence.last_xml = Some((xml, Instant::now()));
             match state {
                 Ok(RapidNavigation::Reached(result)) => break Ok(result),
                 Ok(RapidNavigation::Source(control)) => {
@@ -339,31 +331,15 @@ impl Probe<'_> {
                         // The paced tap must be resolved from a new XML, not the pre-sleep sample.
                         continue;
                     }
-                    // Finish potentially blocking target validation before the
-                    // final atomic reservation. No visual lock spans input I/O.
-                    if let Err(error) = self.check() {
-                        break Err(failed(&error));
-                    }
-                    let pointer_args = match PointerGesture::Tap(control.tap).input_args() {
-                        Ok(args) => args,
-                        Err(error) => break Err(failed(&error)),
-                    };
-                    let args = pointer_args.iter().map(String::as_str).collect::<Vec<_>>();
-                    let Some(tap_started) = visual.reserve(xml_started, control.tap) else {
-                        continue;
-                    };
                     let Some(timeout) = navigation_hierarchy_budget(remaining()) else {
                         continue;
                     };
+                    let tap_started = Instant::now();
                     evidence.last_started = Some(tap_started);
                     evidence.last_bounds = Some(control.bounds);
                     evidence.taps += 1;
                     let [x, y] = control.tap;
-                    let result = run_meitu_input(self.adb, self.target.0, &args, timeout)
-                        .map_err(project_command_error);
-                    if result.is_ok() {
-                        visual.completed(tap_started);
-                    }
+                    let result = self.tap_control(stage, control, timeout, Some(deadline));
                     eprintln!(
                         "[rapid.tap] stage={stage} display_id={} attempt={} input_ms={} control_bounds={:?} input_ok={}",
                         self.target.0,
@@ -372,9 +348,9 @@ impl Probe<'_> {
                         evidence.last_bounds,
                         result.is_ok(),
                     );
-                    // Failed input might still have executed. Do not send another tap.
-                    if let Err(error) = result.and_then(|()| self.check()) {
-                        break Err(failed(&error));
+                    if let Err(error) = result {
+                        // Failed input might still have executed. Do not send another tap.
+                        break Err(error);
                     }
                     let [l, t, r, b] = EDITOR_FRAME;
                     let _ = progress.send(MeituTemplateNavigationProgress::Tap {
@@ -387,18 +363,11 @@ impl Probe<'_> {
                 Err(error) => {
                     evidence.last_match = Some(error);
                     evidence.last_source = false;
-                    thread::sleep(NAVIGATION_TAP_INTERVAL.min(remaining()));
+                    thread::sleep(NAVIGATION_POLL_INTERVAL.min(remaining()));
                 }
             }
         };
-        let elapsed = start.elapsed();
-        let confirmed = evidence
-            .last_xml
-            .as_ref()
-            .filter(|_| outcome.is_ok())
-            .map(|(_, observed)| *observed);
-        visual.summarize(self.target.0, evidence.taps, elapsed, confirmed);
-        self.finish_rapid_navigation(navigation, &evidence, elapsed, &outcome);
+        self.finish_rapid_navigation(navigation, &evidence, start.elapsed(), &outcome);
         outcome
     }
 
@@ -1482,8 +1451,6 @@ pub async fn inspect_meitu_template(
             eprintln!("[template.frames] display_id={} observation_started acquired={}", probe.target.0, guard.cursor);
             Some(guard)
         } else { None };
-        // Search-only owns a temporary observation; application already has one.
-        let visual = Feedback::start(&probe.target, !apply);
         let _ = navigation_progress.send(MeituTemplateNavigationProgress::Stage {
             stage: MeituTemplateNavigationStage::OpeningRetouch,
         });
@@ -1493,10 +1460,8 @@ pub async fn inspect_meitu_template(
                 expected: "confirmed-retouch-panel",
                 source: "main-editor",
                 tap_id_offset: 0,
-                toolbar: Toolbar::Retouch,
                 resolved: |()| ("retouch-panel", None),
             },
-            &visual,
             &navigation_progress,
             retouch_navigation,
         )?;
@@ -1509,18 +1474,15 @@ pub async fn inspect_meitu_template(
                 expected: "confirmed-template-carousel",
                 source: "retouch-panel",
                 tap_id_offset: 1,
-                toolbar: Toolbar::Templates,
                 resolved: |card: &Option<TemplateCard>| match card {
                     Some(card) => ("carousel-with-exact-card", Some(card.bounds)),
                     None => ("carousel-without-exact-card", None),
                 },
             },
-            &visual,
             &navigation_progress,
             |xml| templates_navigation(xml, &template_name, apply),
         )?
         .ok_or("Meitu, лента шаблонов: полное имя не найдено в видимой области; прокрутка не запускалась")?;
-        drop(visual);
         let [l, t, r, b] = card.bounds;
         let [fl, ft, fr, fb] = EDITOR_FRAME;
         if l < fl || t < ft || r > fr || b > fb {

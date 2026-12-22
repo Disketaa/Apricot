@@ -3,7 +3,7 @@ use std::time::{Duration, Instant};
 
 use super::bridge::rel_pt;
 use super::meitu_control::TouchAction;
-use super::meitu_display::{AndroidDisplay, ProjectObservation};
+use super::meitu_display::AndroidDisplay;
 use super::meitu_video::{HEIGHT, WIDTH};
 
 static DISPLAY: Mutex<Option<AndroidDisplay>> = Mutex::new(None);
@@ -249,17 +249,14 @@ pub(super) fn hierarchy_target() -> Option<(u32, u32, String)> {
 
 #[track_caller]
 fn stop_slot(slot: &Mutex<Option<AndroidDisplay>>) -> bool {
-    let display = slot.lock().ok().and_then(|mut slot| {
-        let mut display = slot.take()?;
-        display.mark_stopped();
-        Some(display)
-    });
-    if let Some(display) = display {
+    let display = slot.lock().ok().and_then(|mut slot| slot.take());
+    if let Some(mut display) = display {
         eprintln!(
             "[android] display={} stop requested by {}",
             display.id,
             std::panic::Location::caller()
         );
+        display.mark_stopped();
         true
     } else {
         false
@@ -373,28 +370,6 @@ pub(super) fn pixels() -> Option<(i32, i32, Vec<u8>)> {
 pub(super) fn timed_pixels() -> Option<TimedPixels> {
     let slot = display_slot().lock().ok()?;
     display_pixels(slot.as_ref()?, Duration::from_secs(10))
-}
-
-pub(super) fn project_observation(
-    target: &(u32, u32, String),
-) -> Result<ProjectObservation, String> {
-    if !super::meitu_worker::project_mode() {
-        return Err("Meitu: no active project worker scope".into());
-    }
-    let worker = super::meitu_worker::index();
-    let user = super::meitu_worker::user();
-    let slot = project_display_slot(worker)
-        .try_lock()
-        .map_err(|error| format!("Meitu: observation display slot unavailable: {error}"))?;
-    slot.as_ref()
-        .filter(|display| {
-            display.id == target.0
-                && display.user_id == user
-                && user == target.1
-                && display.hierarchy_path() == target.2
-        })
-        .and_then(|display| display.observation_handle(worker))
-        .ok_or_else(|| "Meitu: display changed during navigation observation".into())
 }
 
 pub(super) fn project_observe(
@@ -535,19 +510,6 @@ fn benchmark_preview_frame_sync(
         .map_err(|error| error.to_string())?;
     let last_sequence =
         preview_cursor_for_display(&mut session, display.hierarchy_path(), last_sequence);
-    // Reuse a fresh navigation sample if available, without another transfer or
-    // RGBA clone. The frontend keeps asking at its ordinary cadence.
-    if display.observed_preview_frame(last_sequence)
-        && let Ok(latest) = display.latest.try_lock()
-        && latest.error.is_none()
-        && !latest.rgba.is_empty()
-        && latest.sequence > last_sequence
-    {
-        let bytes = preview_frame_bytes(WIDTH, HEIGHT, latest.sequence, &latest.rgba);
-        preview_cursor_delivered(&mut session, latest.sequence);
-        display.record_preview_delivery();
-        return Ok(tauri::ipc::Response::new(bytes));
-    }
     // The device skips the RGBA transfer when its cached sequence is not newer
     // than the worker preview's last seen one; an empty payload means
     // "unchanged".
@@ -576,25 +538,22 @@ fn benchmark_preview_frame_sync(
         }),
     };
     // Skip frames the caller already saw: an empty payload means "unchanged".
-    let bytes = if let Some((width, height, rgba, sequence, _)) = frame
+    let mut bytes = Vec::new();
+    let mut delivered_sequence = None;
+    if let Some((width, height, rgba, sequence, _)) = frame
         && sequence > last_sequence
     {
+        bytes.reserve(16 + rgba.len());
+        bytes.extend_from_slice(&(width as u32).to_le_bytes());
+        bytes.extend_from_slice(&(height as u32).to_le_bytes());
+        bytes.extend_from_slice(&sequence.to_le_bytes());
+        bytes.extend_from_slice(&rgba);
+        delivered_sequence = Some(sequence);
+    }
+    if let Some(sequence) = delivered_sequence {
         preview_cursor_delivered(&mut session, sequence);
-        display.record_preview_delivery();
-        preview_frame_bytes(width as u32, height as u32, sequence, &rgba)
-    } else {
-        Vec::new()
-    };
+    }
     Ok(tauri::ipc::Response::new(bytes))
-}
-
-fn preview_frame_bytes(width: u32, height: u32, sequence: u64, rgba: &[u8]) -> Vec<u8> {
-    let mut bytes = Vec::with_capacity(16 + rgba.len());
-    bytes.extend_from_slice(&width.to_le_bytes());
-    bytes.extend_from_slice(&height.to_le_bytes());
-    bytes.extend_from_slice(&sequence.to_le_bytes());
-    bytes.extend_from_slice(rgba);
-    bytes
 }
 
 #[tauri::command]

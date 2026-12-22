@@ -3,11 +3,7 @@ use std::{
     net::{Shutdown, TcpStream},
     path::{Path, PathBuf},
     process::{Child, Stdio},
-    sync::{
-        Arc, Mutex, TryLockError,
-        atomic::{AtomicBool, AtomicU64, Ordering},
-        mpsc,
-    },
+    sync::{Arc, Mutex, mpsc},
     thread::{self, JoinHandle},
     time::{Duration, Instant},
 };
@@ -129,26 +125,8 @@ impl ProjectChannel {
     // per-byte progress stays visible when a socket timeout interrupts the
     // read, which is what makes the clean-timeout detection sound.
     fn read_header(&mut self) -> HeaderRead {
-        self.read_header_until(None)
-    }
-
-    fn read_header_until(&mut self, deadline: Option<Instant>) -> HeaderRead {
         let mut line = Vec::new();
         loop {
-            if let Some(deadline) = deadline {
-                let left = deadline.saturating_duration_since(Instant::now());
-                if left.is_zero() {
-                    let error = std::io::Error::other("ImageReader observation deadline expired");
-                    return if line.is_empty() {
-                        HeaderRead::CleanTimeout(error)
-                    } else {
-                        HeaderRead::Fatal(error.to_string())
-                    };
-                }
-                if let Err(error) = self.reader.get_ref().set_read_timeout(Some(left)) {
-                    return HeaderRead::Fatal(format!("ImageReader observation timeout: {error}"));
-                }
-            }
             match self.reader.fill_buf() {
                 Ok([]) => {
                     return HeaderRead::Fatal("ImageReader latest channel closed".into());
@@ -191,10 +169,6 @@ impl ProjectChannel {
     // delayed answer must be consumed (without sending anything) before the
     // next command, or the connection is safely invalidated.
     fn resume_pending(&mut self) -> Result<(), String> {
-        self.resume_pending_until(None)
-    }
-
-    fn resume_pending_until(&mut self, deadline: Option<Instant>) -> Result<(), String> {
         if !self.pending_response {
             return Ok(());
         }
@@ -202,14 +176,8 @@ impl ProjectChannel {
             .reader
             .get_ref()
             .set_read_timeout(Some(LATEST_HEADER_TIMEOUT));
-        let header_deadline = deadline.map(|end| end.min(Instant::now() + LATEST_HEADER_TIMEOUT));
-        let header = match self.read_header_until(header_deadline) {
+        let header = match self.read_header() {
             HeaderRead::Line(header) => header,
-            HeaderRead::CleanTimeout(_) if deadline.is_some_and(|end| end <= Instant::now()) => {
-                return Err(
-                    "ImageReader observation deadline expired with pending response".into(),
-                );
-            }
             HeaderRead::CleanTimeout(_) => {
                 self.pending_response = false;
                 self.broken = true;
@@ -226,19 +194,9 @@ impl ProjectChannel {
         if let Some((sequence, length)) = Self::frame_payload_length(header) {
             // A delayed FRAME carries its RGBA payload on the same stream:
             // discard it too, or every later response would desynchronize.
-            self.read_payload(
-                length,
-                sequence,
-                Self::observation_budget(deadline, PAYLOAD_TRANSFER_BUDGET),
-            )?;
+            self.read_payload(length, sequence, PAYLOAD_TRANSFER_BUDGET)?;
         }
         Ok(())
-    }
-
-    fn observation_budget(deadline: Option<Instant>, default: Duration) -> Duration {
-        deadline
-            .map(|end| end.saturating_duration_since(Instant::now()).min(default))
-            .unwrap_or(default)
     }
 
     fn read_payload(
@@ -287,54 +245,27 @@ impl ProjectChannel {
     }
 
     fn observe(&mut self, request: ObservationRequest) -> Result<ObservationResponse, String> {
-        self.observe_until(request, None)
-    }
-
-    fn observe_until(
-        &mut self,
-        request: ObservationRequest,
-        deadline: Option<Instant>,
-    ) -> Result<ObservationResponse, String> {
         if self.broken {
             return Err("ImageReader capture channel is closed".into());
         }
-        self.resume_pending_until(deadline)?;
-        if let Some(end) = deadline {
-            let left = end.saturating_duration_since(Instant::now());
-            if left.is_zero() {
-                return Err("ImageReader observation deadline expired before request".into());
-            }
-            self.writer
-                .set_write_timeout(Some(left))
-                .map_err(|error| format!("ImageReader observation write timeout: {error}"))?;
-        }
+        self.resume_pending()?;
         let command = match request {
             ObservationRequest::Start => "observe start\n".into(),
             ObservationRequest::Snapshot(cursor) => format!("observe snapshot {cursor}\n"),
             ObservationRequest::Stop => "observe stop\n".into(),
         };
-        let written = self
-            .writer
+        self.writer
             .write_all(command.as_bytes())
-            .and_then(|_| self.writer.flush());
-        let reset_write_timeout = if deadline.is_some() {
-            self.writer.set_write_timeout(None)
-        } else {
-            Ok(())
-        };
-        written.and(reset_write_timeout).map_err(|error| {
-            self.broken = true;
-            format!("ImageReader observation write: {error}")
-        })?;
+            .and_then(|_| self.writer.flush())
+            .map_err(|error| {
+                self.broken = true;
+                format!("ImageReader observation write: {error}")
+            })?;
         self.reader
             .get_ref()
             .set_read_timeout(Some(LATEST_HEADER_TIMEOUT))
-            .map_err(|error| {
-                self.broken = true;
-                format!("ImageReader observation timeout: {error}")
-            })?;
-        let header_deadline = deadline.map(|end| end.min(Instant::now() + LATEST_HEADER_TIMEOUT));
-        let header = match self.read_header_until(header_deadline) {
+            .map_err(|error| format!("ImageReader observation timeout: {error}"))?;
+        let header = match self.read_header() {
             HeaderRead::Line(header) => header,
             HeaderRead::CleanTimeout(error) => {
                 self.pending_response = true;
@@ -386,8 +317,7 @@ impl ProjectChannel {
                     let rgba = if length == 0 {
                         None
                     } else {
-                        let budget = Self::observation_budget(deadline, PAYLOAD_TRANSFER_BUDGET);
-                        Some(self.read_payload(length, published, budget)?)
+                        Some(self.read_payload(length, published, PAYLOAD_TRANSFER_BUDGET)?)
                     };
                     return Ok(ObservationResponse::Snapshot {
                         published,
@@ -573,94 +503,6 @@ impl ProjectChannel {
     }
 }
 
-// Shared only by the owning display and its scoped navigation sampler.
-#[derive(Default)]
-struct ProjectObservationState {
-    closed: AtomicBool,
-    preview_deliveries: AtomicU64,
-    observed_sequence: AtomicU64,
-}
-
-pub(super) struct ProjectObservation {
-    channel: Arc<Mutex<ProjectChannel>>,
-    latest: Arc<Mutex<LatestFrame>>,
-    state: Arc<ProjectObservationState>,
-}
-
-impl ProjectObservation {
-    fn ensure_open(&self) -> Result<(), String> {
-        if self.state.closed.load(Ordering::Acquire) {
-            return Err("Meitu: observation display session closed".into());
-        }
-        Ok(())
-    }
-
-    fn request(&self, request: ObservationRequest) -> Result<ObservationResponse, String> {
-        self.ensure_open()?;
-        let mut channel = self.channel.lock().map_err(|error| error.to_string())?;
-        self.ensure_open()?;
-        let response = channel.observe(request)?;
-        self.ensure_open()?;
-        Ok(response)
-    }
-
-    pub(super) fn start(&self) -> Result<u64, String> {
-        match self.request(ObservationRequest::Start)? {
-            ObservationResponse::Started(cursor) => Ok(cursor),
-            _ => Err("ImageReader did not acknowledge observation".into()),
-        }
-    }
-
-    pub(super) fn stop(&self) -> Result<(), String> {
-        match self.request(ObservationRequest::Stop)? {
-            ObservationResponse::Stopped => Ok(()),
-            _ => Err("ImageReader did not acknowledge observation stop".into()),
-        }
-    }
-
-    pub(super) fn try_snapshot(
-        &self,
-        cursor: u64,
-        deadline: Instant,
-    ) -> Result<Option<ObservationResponse>, String> {
-        self.ensure_open()?;
-        if Instant::now() >= deadline {
-            return Ok(None);
-        }
-        let mut channel = match self.channel.try_lock() {
-            Ok(channel) => channel,
-            Err(TryLockError::WouldBlock) => return Ok(None),
-            Err(error) => return Err(error.to_string()),
-        };
-        self.ensure_open()?;
-        let response =
-            channel.observe_until(ObservationRequest::Snapshot(cursor), Some(deadline))?;
-        self.ensure_open()?;
-        Ok(Some(response))
-    }
-
-    // Reuse the owned transfer for preview after the navigation fingerprint
-    // has borrowed it. An in-flight older sample cannot replace a newer frame.
-    pub(super) fn publish(&self, sequence: u64, rgba: Vec<u8>, received: Instant) {
-        if let Ok(mut frame) = self.latest.lock()
-            && !self.state.closed.load(Ordering::Acquire)
-            && sequence > frame.sequence
-        {
-            frame.rgba = rgba;
-            frame.sequence = sequence;
-            frame.received = Some(received);
-            frame.error = None;
-            self.state
-                .observed_sequence
-                .store(sequence, Ordering::Release);
-        }
-    }
-
-    pub(super) fn preview_deliveries(&self) -> u64 {
-        self.state.preview_deliveries.load(Ordering::Relaxed)
-    }
-}
-
 pub(super) struct AndroidDisplay {
     pub id: u32,
     pub user_id: u32,
@@ -677,8 +519,7 @@ pub(super) struct AndroidDisplay {
     started: Instant,
     drop_reason: &'static str,
     project: bool,
-    project_channel: Option<Arc<Mutex<ProjectChannel>>>,
-    observation_state: Arc<ProjectObservationState>,
+    project_channel: Option<Mutex<ProjectChannel>>,
     pub(super) hierarchy: Option<Arc<HierarchySession>>,
 }
 
@@ -703,7 +544,6 @@ impl AndroidDisplay {
             drop_reason: "test",
             worker_id: crate::commands::meitu_worker::index(),
             project: true,
-            observation_state: Arc::default(),
             project_channel: None,
             hierarchy: None,
         }
@@ -732,7 +572,6 @@ impl AndroidDisplay {
             drop_reason: "initialization_incomplete",
             worker_id: crate::commands::meitu_worker::index(),
             project: false,
-            observation_state: Arc::default(),
             project_channel: None,
             hierarchy: None,
         };
@@ -900,7 +739,6 @@ impl AndroidDisplay {
             drop_reason: "initialization_incomplete",
             worker_id: crate::commands::meitu_worker::index(),
             project: true,
-            observation_state: Arc::default(),
             project_channel: None,
             hierarchy: None,
         };
@@ -988,15 +826,12 @@ impl AndroidDisplay {
                 thread::sleep(Duration::from_millis(50));
             };
             display.id = id;
-            // Hold a descriptor for asynchronous shutdown if a scoped sampler
-            // still owns the channel. This is a clone, not a second connection.
-            display.socket = Some(writer.try_clone().map_err(|error| error.to_string())?);
-            display.project_channel = Some(Arc::new(Mutex::new(ProjectChannel {
+            display.project_channel = Some(Mutex::new(ProjectChannel {
                 reader,
                 writer,
                 broken: false,
                 pending_response: false,
-            })));
+            }));
             display.hierarchy = Some(HierarchySession::start(
                 adb,
                 display.hierarchy_path(),
@@ -1158,32 +993,7 @@ impl AndroidDisplay {
             .observe(request)
     }
 
-    pub(super) fn observation_handle(&self, worker: usize) -> Option<ProjectObservation> {
-        if !self.project || self.worker_id != worker {
-            return None;
-        }
-        Some(ProjectObservation {
-            channel: self.project_channel.clone()?,
-            latest: Arc::clone(&self.latest),
-            state: Arc::clone(&self.observation_state),
-        })
-    }
-
-    pub(super) fn observed_preview_frame(&self, cursor: u64) -> bool {
-        self.observation_state
-            .observed_sequence
-            .load(Ordering::Acquire)
-            > cursor
-    }
-
-    pub(super) fn record_preview_delivery(&self) {
-        self.observation_state
-            .preview_deliveries
-            .fetch_add(1, Ordering::Relaxed);
-    }
-
     pub(super) fn mark_stopped(&mut self) {
-        self.observation_state.closed.store(true, Ordering::Release);
         self.drop_reason = "stop_display";
     }
 
@@ -1261,7 +1071,6 @@ impl AndroidDisplay {
 
 impl Drop for AndroidDisplay {
     fn drop(&mut self) {
-        self.observation_state.closed.store(true, Ordering::Release);
         let frame = self.latest.lock().ok().map(|frame| {
             (
                 frame.sequence,
@@ -1284,7 +1093,11 @@ impl Drop for AndroidDisplay {
         if let Some(hierarchy) = self.hierarchy.take() {
             hierarchy.close();
         }
-        drop(self.project_channel.take());
+        if let Some(channel) = self.project_channel.take()
+            && let Ok(channel) = channel.into_inner()
+        {
+            drop(channel);
+        }
         if let Some(socket) = self.control.take() {
             let _ = socket.shutdown(Shutdown::Both);
         }
@@ -1368,14 +1181,13 @@ mod tests {
             drop_reason: "test",
             worker_id: crate::commands::meitu_worker::index(),
             project: true,
-            observation_state: Arc::default(),
             hierarchy: None,
-            project_channel: Some(Arc::new(Mutex::new(ProjectChannel {
+            project_channel: Some(Mutex::new(ProjectChannel {
                 reader: BufReader::new(client.try_clone().unwrap()),
                 writer: client,
                 broken: false,
                 pending_response: false,
-            }))),
+            })),
         });
 
         let result = display.try_latest_frame(sequence);
@@ -1672,12 +1484,12 @@ mod tests {
         let client = TcpStream::connect(address).unwrap();
         let mut display =
             std::mem::ManuallyDrop::new(AndroidDisplay::test_project_display(88, 10, None));
-        display.project_channel = Some(Arc::new(Mutex::new(ProjectChannel {
+        display.project_channel = Some(Mutex::new(ProjectChannel {
             reader: BufReader::new(client.try_clone().unwrap()),
             writer: client,
             broken: false,
             pending_response: false,
-        })));
+        }));
         let first = display.try_latest_frame(0).unwrap().unwrap_err();
         assert!(first.contains("transferred=7 expected=24"), "{first}");
         let second = display.try_latest_frame(0).unwrap().unwrap_err();
@@ -1759,14 +1571,13 @@ mod tests {
             drop_reason: "test",
             worker_id: crate::commands::meitu_worker::index(),
             project: true,
-            observation_state: Arc::default(),
             hierarchy: None,
-            project_channel: Some(Arc::new(Mutex::new(ProjectChannel {
+            project_channel: Some(Mutex::new(ProjectChannel {
                 reader: BufReader::new(client.try_clone().unwrap()),
                 writer: client,
                 broken: false,
                 pending_response: false,
-            }))),
+            })),
         });
 
         let first = display.capture(Duration::from_secs(1)).unwrap();
@@ -1855,14 +1666,13 @@ mod tests {
             drop_reason: "test",
             worker_id: crate::commands::meitu_worker::index(),
             project: true,
-            observation_state: Arc::default(),
             hierarchy: None,
-            project_channel: Some(Arc::new(Mutex::new(ProjectChannel {
+            project_channel: Some(Mutex::new(ProjectChannel {
                 reader: BufReader::new(client.try_clone().unwrap()),
                 writer: client,
                 broken: false,
                 pending_response: false,
-            }))),
+            })),
         });
 
         let counters = display.project_counters().unwrap().unwrap();
@@ -1890,7 +1700,6 @@ mod tests {
             drop_reason: "test",
             worker_id: crate::commands::meitu_worker::index(),
             project: false,
-            observation_state: Arc::default(),
             project_channel: None,
             hierarchy: None,
         });
