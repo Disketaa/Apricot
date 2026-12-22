@@ -1,4 +1,13 @@
+// A detached Windows dev console may close its output pipe while an operation
+// owns a runtime lock. Standard print macros panic on I/O errors; diagnostics
+// must never poison processing state. Keep the existing call sites and output.
+macro_rules! eprintln {
+    () => { $crate::console_log::stderr(format_args!("")) };
+    ($($arg:tt)*) => { $crate::console_log::stderr(format_args!($($arg)*)) };
+}
+
 mod commands;
+mod console_log;
 mod models;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
