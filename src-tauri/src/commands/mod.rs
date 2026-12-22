@@ -17,5 +17,6 @@ mod meitu_video;
 mod meitu_visual_trace;
 mod meitu_worker;
 pub mod processing_notification;
+pub mod project_diagnostics;
 pub mod projects;
 pub mod storage_hygiene;

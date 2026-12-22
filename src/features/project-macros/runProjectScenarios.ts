@@ -16,6 +16,7 @@ import {
   replayMeituMacro,
   reserveAndroidAnimationBatch,
   saveMeituPhoto,
+  saveProjectDiagnostic,
   saveProjectResult,
 } from "@shared/lib/tauri";
 import type { PhotoItem } from "@shared/types";
@@ -231,19 +232,22 @@ async function runProjectChain(
   const workerOpenCounts = new Map<number, number>();
   setViewMode("after");
   const startedAt = performance.now();
-  const diagnostics = import.meta.env.DEV
-    ? startDiagnostics(
-        templates?.map((template) => template.meituName) ??
-          scenarios.map((scenario) => scenario.name),
-        workerLimit,
-        total
-      )
-    : undefined;
+  const diagnostics = startDiagnostics(
+    animationRunId,
+    templates ? "templates" : "scenarios",
+    workerLimit,
+    total,
+    saveProjectDiagnostic
+  );
 
-  const recordFailure = (message: string) => {
+  const recordFailure = (
+    message: string,
+    stage = "queue",
+    failureKind: "stopped" | "finalization" = "stopped"
+  ) => {
     if (message.includes("Meitu Android runtime lost:")) runtimeFailed = true;
     failures.push(message);
-    if (!message.startsWith("[export]")) diagnostics?.note(message);
+    if (!message.startsWith("[export]")) diagnostics.failure(stage, message, failureKind);
     addLog(message);
   };
   const rememberWorkerContexts = (messages: string[]) => {
@@ -283,6 +287,7 @@ async function runProjectChain(
   ): Promise<boolean> => {
     if (runtimeFailed) throw new Error("Пакет остановлен после сбоя Android.");
     context.stage = "open";
+    diagnostics.stage(worker, job + 1, context.stage);
     const previousOpens = workerOpenCounts.get(worker) ?? 0;
     const openingStarted = performance.now();
     const projectTemplate: ProjectTemplatePhotoRequest | undefined = templates
@@ -311,6 +316,7 @@ async function runProjectChain(
     if (signal.aborted || runtimeFailed) return false;
 
     context.stage = templates ? "template application" : "replay";
+    diagnostics.stage(worker, job + 1, context.stage);
     if (templates) {
       for (const [index, template] of templates.entries()) {
         if (signal.aborted || runtimeFailed) return false;
@@ -320,7 +326,6 @@ async function runProjectChain(
           etaSeconds: 0,
           determinate: true,
         });
-        if (diagnostics) diagnostics.workers[worker].scenario = template.meituName;
         const proof = await applyProjectMeituTemplate(template.meituName, animationRunId, {
           projectId: project.id,
           photoId: photo.id,
@@ -346,7 +351,6 @@ async function runProjectChain(
         etaSeconds: Math.ceil((plannedMs - completedMs + scenario.plannedMs) / 1000),
         determinate: true,
       });
-      if (diagnostics) diagnostics.workers[worker].scenario = scenario.name;
       const prefetchNext =
         prefetchTap?.scenario === scenarioIndex
           ? nextPrefetchJob(plannedPrefetchJobs, job, signal.aborted)
@@ -373,19 +377,22 @@ async function runProjectChain(
       determinate: true,
     });
     context.stage = "export";
+    diagnostics.stage(worker, job + 1, context.stage);
     const exported = await saveMeituPhoto(true, worker);
     exported.logs.forEach(addLog);
     if (!exported.processedPath) throw new Error("Meitu не вернула сохранённое фото.");
     const exportedPath = exported.processedPath;
     if (diagnostics) diagnostics.workers[worker].exported++;
     context.stage = "project save";
+    diagnostics.stage(worker, job + 1, context.stage);
     const savedResult = commit.then(async () => {
       const updatedProject = await saveProjectResult(project.id, photo.id, exportedPath, signature);
       context.hostStored = true;
       context.persistedPath = findPersistedProjectExportPath(updatedProject, photo.id);
+      diagnostics.workers[worker].saved++;
+      diagnostics.note(`worker=${worker} job=${job + 1} host_save=ok`);
       syncProjectPhotos(updatedProject, false, [photo.id]);
       saved++;
-      if (diagnostics) diagnostics.workers[worker].saved++;
       pendingIds.delete(photo.id);
       activePhotos.delete(worker);
       updateProcessingPhotos();
@@ -395,10 +402,12 @@ async function runProjectChain(
     // Once the project save commits, confirmation failures must never trigger
     // a photo retry: the persisted photo and its export recovery duty remain.
     context.stage = "export confirmation";
+    diagnostics.stage(worker, job + 1, context.stage);
     if (!context.persistedPath) throw new Error("Проект не вернул путь сохранённого фото.");
     await confirmMeituProjectExport(worker, true, context.persistedPath);
     confirmedExports++;
-    if (diagnostics) diagnostics.workers[worker].confirmed++;
+    diagnostics.workers[worker].confirmed++;
+    diagnostics.note(`worker=${worker} job=${job + 1} export_confirmation=ok`);
     return true;
   };
 
@@ -422,12 +431,16 @@ async function runProjectChain(
             return value;
           } catch (error) {
             lastAttemptError = error;
-            const scenario =
-              context.stage === "replay" || context.stage === "template application"
-                ? diagnostics?.workers[worker].scenario
-                : "";
-            diagnostics?.note(
-              `worker_id=${worker} photo=${photo.name} attempt=${attemptNumber} stage=${context.stage} ${scenario || ""} error=${errorMessage(error)}`
+            diagnostics.failure(
+              "worker=" +
+                worker +
+                " job=" +
+                (job + 1) +
+                " attempt=" +
+                attemptNumber +
+                " stage=" +
+                context.stage,
+              errorMessage(error)
             );
             addLog(
               `[worker] worker_id=${worker} photo=${photo.name} attempt=${attemptNumber} outcome=failed stage=${context.stage} error=${errorMessage(error)} duration_ms=${Math.round(performance.now() - attemptStarted)}`
@@ -437,14 +450,17 @@ async function runProjectChain(
         },
         async (resetRecovery) => {
           const recoveryStarted = performance.now();
+          diagnostics.note(
+            `worker=${worker} job=${job + 1} local_recovery=started reset=${resetRecovery}`
+          );
           addLog(
             `[worker] worker_id=${worker} photo=${photo.name} recovery_reset=${resetRecovery} original_error=${errorMessage(lastAttemptError)}`
           );
           try {
             const detail = await recoverProjectPhotoSession(worker, resetRecovery);
             if (diagnostics) diagnostics.workers[worker].recovery++;
-            diagnostics?.note(
-              `worker_id=${worker} photo=${photo.name} recovery=ok reset=${resetRecovery}`
+            diagnostics.note(
+              `worker=${worker} job=${job + 1} local_recovery=ok reset=${resetRecovery}`
             );
             addLog(
               `[worker] worker_id=${worker} photo=${photo.name} cold_restart_ms=${Math.round(performance.now() - recoveryStarted)} outcome=success detail=${detail}`
@@ -452,7 +468,10 @@ async function runProjectChain(
             return detail;
           } catch (error) {
             if (diagnostics) diagnostics.workers[worker].recoveryFailed++;
-            diagnostics?.note(`worker_id=${worker} recovery_failed=${errorMessage(error)}`);
+            diagnostics.failure(
+              `worker=${worker} job=${job + 1} local_recovery`,
+              errorMessage(error)
+            );
             addLog(
               `[worker] worker_id=${worker} photo=${photo.name} cold_restart_ms=${Math.round(performance.now() - recoveryStarted)} outcome=failed error=${errorMessage(error)} retirement_reason=recovery_failed`
             );
@@ -531,9 +550,7 @@ async function runProjectChain(
           recordFailure(
             "Android отключился до подтверждения. Сохранённое фото не будет обработано повторно."
           );
-        diagnostics?.note(
-          `worker_id=${worker} photo=${photo.name} saved=true cleanup_pending=true`
-        );
+        diagnostics.note(`worker=${worker} job=${job + 1} saved=true cleanup_pending=true`);
         addLog(
           `[export] ${workerContext} stage=${context.stage} photo=${photo.name} saved=true cleanup_pending=${errorMessage(result.photoError)}`
         );
@@ -541,6 +558,11 @@ async function runProjectChain(
         if (diagnostics) diagnostics.workers[worker].failed++;
         const message = `[export] ${workerContext} stage=${context.stage} photo=${photo.name} error=${errorMessage(result.photoError)}`;
         console.error(message, result.photoError);
+        diagnostics.failure(
+          `worker=${worker} job=${job + 1} stage=${context.stage}`,
+          errorMessage(result.error),
+          "stopped"
+        );
         recordFailure(message);
       }
       if (result.error !== result.photoError) {
@@ -591,15 +613,19 @@ async function runProjectChain(
   };
   const finishWorker = async (worker: number) => {
     if (finishedWorkers.has(worker)) return;
+    diagnostics.note(`worker=${worker} finish=started`);
     finishedWorkers.add(worker);
     try {
       const detail = await finishMeituProjectBatch(worker);
-      diagnostics?.outcomes.push(`worker_id=${worker} finish=ok`);
+      diagnostics.note(`worker=${worker} finish=ok`);
       addLog(`Обработчик ${worker + 1} завершён: ${detail}`);
     } catch (error) {
       sessionFinalizeFailed = true;
-      diagnostics?.outcomes.push(`worker_id=${worker} finish=failed`);
-      recordFailure(`Не удалось завершить сессию Meitu: ${errorMessage(error)}`);
+      recordFailure(
+        `Не удалось завершить сессию Meitu: ${errorMessage(error)}`,
+        "worker=" + worker + " finish",
+        "finalization"
+      );
     }
   };
 
@@ -621,9 +647,11 @@ async function runProjectChain(
     );
     if (!signal.aborted) {
       try {
+        diagnostics.note("preparation=reserve-started");
         await reserveAndroidAnimationBatch(animationRunId);
         animationReserved = true;
         startedWorkers.push(...workerIds);
+        diagnostics.note("preparation=android-started");
         const preparation = await prepareMeituProjectBatch(workerIds, animationRunId, true);
         preparation.forEach(addLog);
         rememberWorkerContexts(preparation);
@@ -641,6 +669,7 @@ async function runProjectChain(
             );
           }
         }
+        diagnostics.note(`preparation=finished ready_workers=${preparedWorkers.length}`);
       } catch (error) {
         diagnostics?.workers.forEach((worker) => {
           worker.preparation = "failed";
@@ -675,6 +704,9 @@ async function runProjectChain(
         determinate: false,
       });
       if (!templates) signal.addEventListener("abort", cancelScopedRun, { once: true });
+      diagnostics.note(
+        `runtime_recovery=started attempt=${attempt}/${MAX_RUNTIME_RECOVERY_ATTEMPTS}`
+      );
       addLog(`[WSA recovery] attempt=${attempt}/${MAX_RUNTIME_RECOVERY_ATTEMPTS}`);
       try {
         const recovery = await recoverMeituProjectRuntime(
@@ -693,16 +725,24 @@ async function runProjectChain(
           if (diagnostics) diagnostics.workers[pendingConfirmation.worker].confirmed++;
           pendingConfirmation = undefined;
         }
-        if (signal.aborted) break;
+        if (signal.aborted) {
+          diagnostics.note("runtime_recovery=cancelled attempt=" + attempt);
+          break;
+        }
         if (!preparedProjectWorkers([0], messages).length)
           throw new Error("Android не подтвердил готовность дисплея после восстановления.");
         messages.forEach(addLog);
         rememberWorkerContexts(messages);
         workerOpenCounts.clear();
         runtimeFailed = false;
+        diagnostics.note(`runtime_recovery=display-ready attempt=${attempt}`);
       } catch (error) {
-        if (signal.aborted) break;
+        if (signal.aborted) {
+          diagnostics.note("runtime_recovery=cancelled attempt=" + attempt);
+          break;
+        }
         const reason = errorMessage(error);
+        diagnostics.failure(`runtime_recovery attempt=${attempt}`, reason);
         addLog(`[WSA recovery] attempt=${attempt} failed: ${reason}`);
         if (isRetryableRuntimeRecovery(error) && attempt < MAX_RUNTIME_RECOVERY_ATTEMPTS) continue;
         recordFailure(
@@ -722,6 +762,7 @@ async function runProjectChain(
       runtimeFailed = false;
   } catch (error) {
     queueCrashed = true;
+    diagnostics.failure("queue", errorMessage(error), "stopped");
     throw error;
   } finally {
     signal.removeEventListener("abort", cancelScopedRun);
@@ -738,17 +779,18 @@ async function runProjectChain(
         const deferredCleanupStarted = performance.now();
         try {
           const participants = preparedWorkers.length ? preparedWorkers : globalWorkerIds;
+          diagnostics.note("cleanup=started");
           const reports = await cleanupMeituProjectStorage(participants);
           for (const { prefetch } of reports) {
             if (prefetch) addLog(prefetchLog(prefetch));
           }
-          diagnostics?.outcomes.push(
-            ...reports.map((report) => `cleanup ${JSON.stringify(report)}`)
-          );
           const scheduled = reports.reduce((sum, report) => sum + report.scheduled, 0);
           const deleted = reports.reduce((sum, report) => sum + report.deleted, 0);
           const failed = reports.reduce((sum, report) => sum + report.failed, 0);
           const mediaPending = reports.reduce((sum, report) => sum + report.mediaPending, 0);
+          diagnostics.note(
+            `cleanup=finished scheduled=${scheduled} deleted=${deleted} failed=${failed} media_pending=${mediaPending}`
+          );
           addLog(
             `Отложенная очистка Android: запланировано ${scheduled}, удалено ${deleted}, ` +
               `не удалено ${failed}` +
@@ -761,17 +803,19 @@ async function runProjectChain(
             );
         } catch (error) {
           sessionFinalizeFailed = true;
-          diagnostics?.outcomes.push(`cleanup failed: ${errorMessage(error)}`);
+          diagnostics.failure("cleanup", errorMessage(error), "finalization");
           addLog(`Отложенная очистка Android не выполнена: ${errorMessage(error)}`);
         }
       }
     } finally {
       if (animationReserved) {
         try {
+          diagnostics.note("animation_restore=started");
           await finishAndroidAnimationBatch(animationRunId);
+          diagnostics.note("animation_restore=ok_no_pending_journal");
         } catch (error) {
           restoreFailed = true;
-          recordFailure(errorMessage(error));
+          recordFailure(errorMessage(error), "animation_restore", "finalization");
         }
       }
     }
@@ -782,6 +826,9 @@ async function runProjectChain(
       signal.aborted && saved < total,
       performance.now() - startedAt
     );
+    if (!(await diagnostics.flush(1000))) {
+      addLog("Запись отчёта на диск не подтверждена. Скопируйте диагностику до закрытия Apricot.");
+    }
     setProcessing(false);
     const queueReason: ProcessingNotificationReason | undefined = runtimeFailed
       ? "androidDisconnected"

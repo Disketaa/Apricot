@@ -147,11 +147,9 @@ export const AppShell: React.FC = () => {
               {folderError}
             </span>
           )}
-          {import.meta.env.DEV && (
-            <div className="shrink-0">
-              <CopyDiagnosticsAction />
-            </div>
-          )}
+          <div className="shrink-0">
+            <CopyDiagnosticsAction />
+          </div>
           <div className="shrink-0">
             <StudioButton
               label="Открыть папку"

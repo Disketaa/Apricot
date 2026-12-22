@@ -1,7 +1,7 @@
 {
   "name": "_tauri_init",
   "private": true,
-  "version": "0.2.0",
+  "version": "0.2.1",
   "type": "module",
   "scripts": {
     "predev": "powershell -NoProfile -Command \"$c = Get-NetTCPConnection -LocalPort 1420 -ErrorAction SilentlyContinue; if ($c) { $c.OwningProcess | Select-Object -Unique | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue } }; exit 0\"",
@@ -12,7 +12,7 @@
     "tauri": "tauri",
     "typecheck": "tsc --noEmit",
     "test:timeline": "node scripts/test-macro-timeline.mjs",
-    "test:processing": "node scripts/test-processing-progress.mjs",
+    "test:processing": "node scripts/test-processing-progress.mjs && node scripts/test-project-diagnostics.mjs",
     "test:benchmark": "node scripts/test-benchmark-inputs.mjs && node scripts/test-template-benchmark.mjs",
     "test:meitu-templates": "node scripts/test-meitu-template-bindings.mjs",
     "test:benchmark-export": "node scripts/test-export-outcomes.mjs",

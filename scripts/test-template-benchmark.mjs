@@ -26,6 +26,7 @@ const exports = {
   reserveAndroidAnimationBatch: async () => {},
   replayMeituMacro: (...args) => ops.replay(...args),
   saveMeituPhoto: (project, worker) => ops.save(project, worker),
+  saveProjectDiagnostic: async () => {},
   saveProjectResult: (...args) => ops.saveProject(...args),
   startBenchmarkTelemetry: async () => {},
   stopBenchmarkTelemetry: async () => {

@@ -41,6 +41,8 @@ pub fn run() {
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
+            commands::project_diagnostics::save_project_diagnostic,
+            commands::project_diagnostics::read_latest_project_diagnostic,
             commands::projects::list_projects,
             commands::projects::open_project_folder,
             commands::projects::delete_project,

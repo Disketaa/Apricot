@@ -2,6 +2,19 @@ import type { PhotoItem, Project } from "@shared/types";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
+export interface ProjectDiagnosticSnapshot {
+  runId: string;
+  startedAtMs: number;
+  revision: number;
+  report: string;
+}
+
+export const saveProjectDiagnostic = (snapshot: ProjectDiagnosticSnapshot) =>
+  invoke<void>("save_project_diagnostic", { snapshot });
+
+export const readLatestProjectDiagnostic = () =>
+  invoke<ProjectDiagnosticSnapshot | null>("read_latest_project_diagnostic");
+
 export type ProcessingNotificationReason =
   "androidDisconnected" | "sessionFinalizeFailed" | "unconfirmedExports" | "queueFailed";
 
