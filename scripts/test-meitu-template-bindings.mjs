@@ -75,16 +75,23 @@ assert.deepEqual(readMeituTemplateBindings(storage), [
 ]);
 
 const appearance = { color: "lavender", icon: "gem" };
-const [withAppearance] = updateMeituTemplateAppearance(milk.id, appearance, storage);
-assert.deepEqual(withAppearance, { ...milk, appearance });
-assert.deepEqual(readMeituTemplateBindings(storage), [{ ...milk, appearance }]);
-assert.throws(() => updateMeituTemplateAppearance("missing", appearance, storage), /не найдена/);
-assert.equal(stored, JSON.stringify([{ ...milk, appearance }]));
+const now = Date.now;
+const modifiedAt = milk.modifiedAt + 1000;
+Date.now = () => modifiedAt;
+try {
+  const [withAppearance] = updateMeituTemplateAppearance(milk.id, appearance, storage);
+  assert.deepEqual(withAppearance, { ...milk, appearance, modifiedAt });
+  assert.deepEqual(readMeituTemplateBindings(storage), [{ ...milk, appearance, modifiedAt }]);
+  assert.throws(() => updateMeituTemplateAppearance("missing", appearance, storage), /не найдена/);
+  assert.deepEqual(JSON.parse(stored), [{ ...milk, appearance, modifiedAt }]);
 
-stored = JSON.stringify([{ id: milk.id, meituName: milk.meituName }]);
-assert.deepEqual(updateMeituTemplateAppearance(milk.id, appearance, storage), [
-  { ...milk, appearance },
-]);
+  stored = JSON.stringify([{ id: milk.id, meituName: milk.meituName }]);
+  assert.deepEqual(updateMeituTemplateAppearance(milk.id, appearance, storage), [
+    { ...milk, appearance, modifiedAt },
+  ]);
+} finally {
+  Date.now = now;
+}
 
 console.log("Meitu template bindings: OK");
 

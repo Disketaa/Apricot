@@ -15,12 +15,13 @@ import {
 import { getVersion } from "@tauri-apps/api/app";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import {
-  ArrowLeft,
+  ArrowRight,
   Clock,
   FlaskConical,
   FolderOpen,
   Layers,
   MousePointerClick,
+  Smartphone,
 } from "lucide-react";
 import React, { useEffect, useState } from "react";
 
@@ -31,7 +32,7 @@ import apricotLogo from "../../../src-tauri/icons/128x128.png";
 const WORKSPACE_ENTRY = "h-full motion-safe:animate-[screen-enter_180ms_ease-out_both]";
 
 const MEITU_PROFILES = [
-  { worker: 0, label: "Открыть профиль 1 (владелец)" },
+  { worker: 0, label: "Открыть профиль 1" },
   { worker: 1, label: "Открыть профиль 2" },
   { worker: 2, label: "Открыть профиль 3" },
 ];
@@ -73,6 +74,9 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
   };
   const setProject = useEditorStore((state) => state.setProject);
   const current = useEditorStore((state) => state.project);
+  // Buttons make sense only when the picker was opened intentionally from the
+  // editor with a project already open, not on automatic screen transitions.
+  const [showProjectActions] = useState(() => current !== null);
   useEffect(() => {
     void getVersion().then(setVersion).catch(console.error);
     void listProjects()
@@ -186,6 +190,7 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
           {MEITU_PROFILES.map(({ worker, label }) => (
             <StudioButton
               key={worker}
+              icon={Smartphone}
               label={label}
               variant="secondary"
               alignLeft
@@ -199,10 +204,10 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
             </p>
           ) : null}
         </div>
-        {current && (
+        {current && showProjectActions && (
           <div className="mt-auto flex flex-col gap-2">
             <StudioButton
-              icon={ArrowLeft}
+              icon={ArrowRight}
               label="Вернуться в редактор"
               variant="secondary"
               disabled={processing}

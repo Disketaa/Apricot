@@ -2,7 +2,6 @@ import { type StudioAccent, studioAccentStyle } from "@shared/tokens/studioAccen
 import { type LucideIcon, X } from "lucide-react";
 import React from "react";
 
-import { StudioButton } from "./StudioButton";
 import { StudioIconButton } from "./StudioIconButton";
 
 interface StudioGalleryItemProps {
@@ -12,6 +11,7 @@ interface StudioGalleryItemProps {
   backgroundSrc?: string;
   accent?: StudioAccent;
   disabled?: boolean;
+  compact?: boolean;
   onDelete?: () => void;
   onOpen?: () => void;
 }
@@ -23,13 +23,40 @@ export const StudioGalleryItem: React.FC<StudioGalleryItemProps> = ({
   backgroundSrc,
   accent,
   disabled = false,
+  compact = false,
   onDelete,
   onOpen,
 }) => {
+  const openable = onOpen !== undefined && !disabled;
   return (
     <div
       style={accent ? studioAccentStyle(accent) : undefined}
+      role={onOpen ? "button" : undefined}
+      tabIndex={onOpen ? (openable ? 0 : -1) : undefined}
+      aria-disabled={onOpen && disabled ? true : undefined}
+      onClick={onOpen ? () => openable && onOpen() : undefined}
+      onKeyDown={
+        onOpen
+          ? (event) => {
+              if (!openable) return;
+              if (event.key === "Enter" || event.key === " ") {
+                event.preventDefault();
+                onOpen();
+              }
+            }
+          : undefined
+      }
       className={`relative isolate flex min-w-0 flex-col gap-4 overflow-hidden rounded-xl border p-4 transition-colors duration-200 motion-reduce:transition-none ${
+        compact ? "" : "min-h-32"
+      } ${meta ? "justify-between" : "justify-center"} ${
+        onOpen ? (openable ? "cursor-pointer" : "cursor-not-allowed opacity-50") : ""
+      } ${
+        onOpen && openable
+          ? accent
+            ? "hover:border-[color-mix(in_srgb,var(--studio-accent)_40%,transparent)] hover:bg-[color-mix(in_srgb,var(--studio-accent)_12%,#1C1C1E)]"
+            : "hover:border-white/[0.18] hover:bg-[#232326]"
+          : ""
+      } ${
         accent
           ? "border-[color-mix(in_srgb,var(--studio-accent)_17%,transparent)] bg-[color-mix(in_srgb,var(--studio-accent)_7%,#1C1C1E)]"
           : "border-white/[0.08] bg-[#1C1C1E]"
@@ -62,36 +89,23 @@ export const StudioGalleryItem: React.FC<StudioGalleryItemProps> = ({
         >
           <Icon size={19} strokeWidth={1.5} />
         </span>
-        <div className="min-w-0 flex-1">
-          <div className="truncate text-sm font-medium" title={label}>
-            {label}
-          </div>
-          {meta && (
-            <div className="mt-1 flex items-center gap-1 text-xs text-white/30 tabular-nums">
-              {meta}
-            </div>
-          )}
+        <div className="min-w-0 flex-1 truncate text-sm font-medium" title={label}>
+          {label}
         </div>
         {onDelete && (
-          <StudioIconButton
-            icon={X}
-            label={`Удалить ${label}`}
-            disabled={disabled}
-            accent={accent}
-            onClick={onDelete}
-          />
+          <span onClick={(event) => event.stopPropagation()}>
+            <StudioIconButton
+              icon={X}
+              label={`Удалить ${label}`}
+              disabled={disabled}
+              accent={accent}
+              onClick={onDelete}
+            />
+          </span>
         )}
       </div>
-      {onOpen && (
-        <div className="mt-auto">
-          <StudioButton
-            label="Открыть"
-            variant="secondary"
-            accent={accent}
-            disabled={disabled}
-            onClick={onOpen}
-          />
-        </div>
+      {meta && (
+        <div className="flex items-center gap-1 text-xs text-white/30 tabular-nums">{meta}</div>
       )}
     </div>
   );

@@ -5,6 +5,7 @@ export interface MeituTemplateBinding {
   id: string;
   meituName: string;
   appearance?: MacroAppearance;
+  modifiedAt?: number;
 }
 
 const STORAGE_KEY = "apricot:meitu-template-bindings";
@@ -34,7 +35,12 @@ function isBinding(value: unknown): value is MeituTemplateBinding {
     "meituName" in value &&
     typeof value.meituName === "string" &&
     Boolean(value.meituName.trim()) &&
-    (!("appearance" in value) || value.appearance === undefined || isAppearance(value.appearance))
+    (!("appearance" in value) ||
+      value.appearance === undefined ||
+      isAppearance(value.appearance)) &&
+    (!("modifiedAt" in value) ||
+      value.modifiedAt === undefined ||
+      (typeof value.modifiedAt === "number" && Number.isFinite(value.modifiedAt)))
   );
 }
 
@@ -73,7 +79,20 @@ export function registerMeituTemplate(
   }
 
   // This ID belongs to Apricot, not to Meitu; the native name remains exact.
-  const next = [...existing, { id: crypto.randomUUID(), meituName }];
+  const next = [...existing, { id: crypto.randomUUID(), meituName, modifiedAt: Date.now() }];
+  storage.setItem(STORAGE_KEY, JSON.stringify(next));
+  return next;
+}
+
+export function deleteMeituTemplate(
+  id: string,
+  storage: BindingStorage = localStorage
+): MeituTemplateBinding[] {
+  const existing = readMeituTemplateBindings(storage);
+  if (!existing.some((binding) => binding.id === id)) {
+    throw new Error("Привязка шаблона не найдена.");
+  }
+  const next = existing.filter((binding) => binding.id !== id);
   storage.setItem(STORAGE_KEY, JSON.stringify(next));
   return next;
 }
@@ -88,7 +107,7 @@ export function updateMeituTemplateAppearance(
     throw new Error("Привязка шаблона не найдена.");
   }
   const next = existing.map((binding) =>
-    binding.id === id ? { ...binding, appearance } : binding
+    binding.id === id ? { ...binding, appearance, modifiedAt: Date.now() } : binding
   );
   storage.setItem(STORAGE_KEY, JSON.stringify(next));
   return next;

@@ -21,6 +21,7 @@ interface StudioGalleryPageProps {
   count: number;
   emptyText: string;
   empty?: boolean;
+  createAction?: React.ReactNode;
   children: React.ReactNode;
 }
 
@@ -41,6 +42,7 @@ export const StudioGalleryPage: React.FC<StudioGalleryPageProps> = ({
   emptyText,
   empty = false,
   container = "max-w-4xl",
+  createAction,
   children,
 }) => {
   return (
@@ -49,8 +51,13 @@ export const StudioGalleryPage: React.FC<StudioGalleryPageProps> = ({
       <h1 className="mt-4 text-3xl font-semibold tracking-tight">{title}</h1>
       <p className="mt-2 text-sm text-white/45">{subtitle}</p>
       <div className="mt-10 rounded-xl border border-white/[0.08] bg-[#1C1C1E] p-6">
-        <div className="text-sm font-medium">{createTitle}</div>
-        <p className="mt-1 text-xs text-white/45">{createHint}</p>
+        <div className={createAction ? "flex items-start justify-between gap-4" : undefined}>
+          <div>
+            <div className="text-sm font-medium">{createTitle}</div>
+            <p className="mt-1 text-xs text-white/45">{createHint}</p>
+          </div>
+          {createAction ? <div className="shrink-0">{createAction}</div> : null}
+        </div>
         <div className="mt-4 flex gap-2">
           <StudioTextInput
             value={name}

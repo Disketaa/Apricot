@@ -106,9 +106,7 @@ export function PhotoFavoriteAction() {
               (id) =>
                 [
                   id,
-                  confirmedLikes.current.get(key(id)) ??
-                    previousLikes.get(id) ??
-                    !nextLiked,
+                  confirmedLikes.current.get(key(id)) ?? previousLikes.get(id) ?? !nextLiked,
                 ] as const
             )
           )
