@@ -100,6 +100,10 @@ export const ProjectPicker: React.FC<{ onClose: () => void }> = ({ onClose }) =>
   };
   const confirmDelete = async () => {
     if (!deleting || busy) return;
+    if (useEditorStore.getState().importProjectId === deleting.id) {
+      setDeleteError("Дождитесь окончания импорта фотографий.");
+      return;
+    }
     setBusy(true);
     setDeleteError("");
     try {

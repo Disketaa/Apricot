@@ -48,7 +48,10 @@ assert.deepEqual(
   galleryPhotos(afterProcess, "processed").map((p) => p.id),
   ["a", "b", "c"]
 );
-assert.deepEqual(galleryPhotos(afterProcess, "unprocessed").map((p) => p.id), ["d"]);
+assert.deepEqual(
+  galleryPhotos(afterProcess, "unprocessed").map((p) => p.id),
+  ["d"]
+);
 
 // reactive: restoring originals clears processedPath and removes the photo from the tab
 const afterRestore = photos.map((p) => (p.id === "a" ? { ...p, processedPath: undefined } : p));
@@ -121,3 +124,91 @@ assert.deepEqual(
 );
 
 await import("./test-manual-meitu-ipc.mjs");
+
+// A native import publishes each durable result before invoking the next file.
+const { importPhotosInOrder } = await import("../src/features/projects/importPhotosInOrder.ts");
+const events = [];
+let releaseFirst;
+const firstPending = new Promise((resolve) => {
+  releaseFirst = resolve;
+});
+const importing = importPhotosInOrder(
+  ["first", "broken", "last"],
+  async (input) => {
+    events.push(["start", input]);
+    if (input === "first") await firstPending;
+    if (input === "broken") throw new Error("invalid image");
+    return input;
+  },
+  (result, remaining) => events.push(["ready", result, remaining]),
+  (input, _error, remaining) => events.push(["error", input, remaining])
+);
+assert.deepEqual(events, [["start", "first"]]);
+releaseFirst();
+assert.equal(await importing, 2);
+assert.deepEqual(events, [
+  ["start", "first"],
+  ["ready", "first", 2],
+  ["start", "broken"],
+  ["error", "broken", 1],
+  ["start", "last"],
+  ["ready", "last", 0],
+]);
+
+// Exercise the real editor store without loading unrelated macro storage.
+const { registerHooks } = await import("node:module");
+const hook = registerHooks({
+  resolve(specifier, context, nextResolve) {
+    if (specifier === "@features/photo-favorites/photoFavoritesModel") {
+      return nextResolve(
+        new URL("../src/features/photo-favorites/photoFavoritesModel.ts", import.meta.url).href,
+        context
+      );
+    }
+    const mock = {
+      "@features/project-macros/projectMacroModel":
+        "export const EMPTY_MACRO_CHAIN=[]; export const duplicateMacro=()=>{}; export const loadMacroRecipes=()=>({}); export const saveMacroRecipes=()=>{}; export const withMacroChain=()=>{};",
+      "@features/project-macros/projectTemplateModel":
+        "export const EMPTY_TEMPLATE_CHAIN=[]; export const loadTemplateRecipes=(_id,_ids,recipes)=>recipes; export const saveTemplateRecipes=()=>{}; export const withTemplateChain=()=>{};",
+    }[specifier];
+    if (mock)
+      return { url: "data:text/javascript," + encodeURIComponent(mock), shortCircuit: true };
+    return nextResolve(specifier, context);
+  },
+});
+const { useEditorStore } = await import("../src/store/useEditorStore.ts");
+hook.deregister();
+const store = useEditorStore.getState();
+const empty = { id: "import", name: "Import", modifiedAt: 1, photos: [] };
+const other = { id: "other", name: "Other", modifiedAt: 1, photos: [photo("other")] };
+const importedFirst = photo("first");
+const importedLast = photo("last");
+store.setProject(empty);
+assert.equal(store.beginPhotoUpdate(), true);
+store.setPendingImportCount(3, empty.id);
+store.appendImportedPhotos({ ...empty, modifiedAt: 2, photos: [importedFirst] }, 2);
+assert.equal(useEditorStore.getState().activePhotoId, "first");
+assert.equal(useEditorStore.getState().photos[0], importedFirst);
+assert.equal(useEditorStore.getState().pendingImportCount, 2);
+store.setProject(other);
+store.setPendingImportCount(1, empty.id);
+const final = { ...empty, modifiedAt: 3, photos: [importedFirst, importedLast] };
+store.appendImportedPhotos(final, 0);
+assert.equal(useEditorStore.getState().activePhotoId, "other");
+assert.deepEqual(useEditorStore.getState().photos, other.photos);
+store.finishPhotoUpdate();
+store.setProject(empty);
+assert.deepEqual(useEditorStore.getState().photos, final.photos);
+// Additional items must keep the active selection and existing photo identity.
+assert.equal(store.beginPhotoUpdate(), true);
+store.setPendingImportCount(1, empty.id);
+store.selectPhoto("last", "single");
+store.appendImportedPhotos(
+  { ...final, modifiedAt: 4, photos: [photo("first"), photo("last"), photo("next")] },
+  0
+);
+assert.equal(useEditorStore.getState().activePhotoId, "last");
+assert.equal(useEditorStore.getState().photos[0], importedFirst);
+assert.deepEqual(useEditorStore.getState().selectedPhotoIds, ["last"]);
+store.finishPhotoUpdate();
+console.log("incremental project import tests passed");

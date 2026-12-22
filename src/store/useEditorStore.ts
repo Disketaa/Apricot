@@ -42,6 +42,7 @@ interface EditorState {
   selectionAnchorId: string | null;
   isUpdatingPhotos: boolean;
   pendingImportCount: number;
+  importProjectId: string | null;
   recipes: Record<string, AdjustmentRecipe>;
   templateSelection: MeituTemplateBinding[];
   setTemplateSelection: (
@@ -58,7 +59,8 @@ interface EditorState {
   selectAllPhotos: () => void;
   selectPhotoArea: (ids: string[], additive: boolean) => void;
   beginPhotoUpdate: (photoIds?: string[]) => boolean;
-  setPendingImportCount: (count: number) => void;
+  setPendingImportCount: (count: number, projectId: string) => void;
+  appendImportedPhotos: (project: Project, remaining: number) => void;
   finishPhotoUpdate: () => void;
   syncProjectPhotos: (
     project: Project,
@@ -125,9 +127,19 @@ export const useEditorStore = create<EditorState>((set, get) => {
     }
   };
 
+  // The picker may hold a snapshot from before an in-flight import finished.
+  let latestImport: Project | null = null;
+
   return {
     project: null,
     setProject: (project) => {
+      if (project && latestImport?.id === project.id) {
+        if (get().importProjectId === project.id || latestImport.modifiedAt > project.modifiedAt) {
+          project = latestImport.modifiedAt >= project.modifiedAt ? latestImport : project;
+        } else {
+          latestImport = null;
+        }
+      }
       const photos = project?.photos ?? [];
       const activePhotoId = photos[0]?.id ?? null;
       let recipes: EditorState["recipes"] = {};
@@ -162,7 +174,6 @@ export const useEditorStore = create<EditorState>((set, get) => {
         activePhotoId,
         selectedPhotoIds: activePhotoId ? [activePhotoId] : [],
         selectionAnchorId: activePhotoId,
-        pendingImportCount: 0,
       });
     },
     photos: [],
@@ -180,6 +191,7 @@ export const useEditorStore = create<EditorState>((set, get) => {
     selectionAnchorId: null,
     isUpdatingPhotos: false,
     pendingImportCount: 0,
+    importProjectId: null,
     recipes: {},
     templateSelection: EMPTY_TEMPLATE_CHAIN,
     setTemplateSelection: (update) =>
@@ -246,8 +258,32 @@ export const useEditorStore = create<EditorState>((set, get) => {
       set({ isUpdatingPhotos: true });
       return true;
     },
-    setPendingImportCount: (pendingImportCount) => set({ pendingImportCount }),
-    finishPhotoUpdate: () => set({ isUpdatingPhotos: false, pendingImportCount: 0 }),
+    setPendingImportCount: (pendingImportCount, importProjectId) =>
+      set({ pendingImportCount, importProjectId }),
+    finishPhotoUpdate: () =>
+      set({ isUpdatingPhotos: false, pendingImportCount: 0, importProjectId: null }),
+    appendImportedPhotos: (project, remaining) => {
+      latestImport = project;
+      set((state) => {
+        if (state.importProjectId !== project.id) return state;
+        if (state.project?.id !== project.id) return { pendingImportCount: remaining };
+        const ids = new Set(state.photos.map((photo) => photo.id));
+        const additions = project.photos.filter((photo) => !ids.has(photo.id));
+        const photos = additions.length ? [...state.photos, ...additions] : state.photos;
+        const first =
+          state.activePhotoId === null
+            ? galleryPhotos(photos, state.galleryFolder)[0]?.id
+            : undefined;
+        return {
+          project: { ...state.project, modifiedAt: project.modifiedAt, photos },
+          photos,
+          pendingImportCount: remaining,
+          ...(first
+            ? { activePhotoId: first, selectedPhotoIds: [first], selectionAnchorId: first }
+            : {}),
+        };
+      });
+    },
     syncProjectPhotos: (project, selectImported = false, updatedPhotoIds) => {
       const state = get();
       if (state.project?.id !== project.id) return 0;

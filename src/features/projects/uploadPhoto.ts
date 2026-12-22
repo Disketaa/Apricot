@@ -1,6 +1,8 @@
-import { importProjectPhotos, listProjects, pickPhotos } from "@shared/lib/tauri";
+import { importProjectPhotos, pickPhotos } from "@shared/lib/tauri";
 
 import { useEditorStore } from "@/store/useEditorStore";
+
+import { importPhotosInOrder } from "./importPhotosInOrder";
 
 export async function uploadPhoto(): Promise<void> {
   const {
@@ -9,7 +11,7 @@ export async function uploadPhoto(): Promise<void> {
     beginPhotoUpdate,
     finishPhotoUpdate,
     setPendingImportCount,
-    syncProjectPhotos,
+    appendImportedPhotos,
   } = useEditorStore.getState();
   if (!project || !beginPhotoUpdate()) return;
 
@@ -21,18 +23,19 @@ export async function uploadPhoto(): Promise<void> {
       return;
     }
 
-    setPendingImportCount(selected.length);
-    try {
-      const updated = await importProjectPhotos(project.id, selected);
-      const imported = syncProjectPhotos(updated, true);
-      addLog(`Добавлено фото: ${imported}`);
-    } catch (error) {
-      // The native importer may have saved earlier photos before a later file failed.
-      const saved = await listProjects().catch(() => []);
-      const updated = saved.find((item) => item.id === project.id);
-      if (updated) syncProjectPhotos(updated, true);
-      throw error;
-    }
+    setPendingImportCount(selected.length, project.id);
+    // Each native import generates its cached thumbnail on a blocking worker
+    // and persists the project before returning. Publish only completed items.
+    const imported = await importPhotosInOrder(
+      selected,
+      (photo) => importProjectPhotos(project.id, [photo]),
+      (updated, remaining) => appendImportedPhotos(updated, remaining),
+      (photo, error, remaining) => {
+        setPendingImportCount(remaining, project.id);
+        addLog(`Ошибка импорта ${photo.name}: ${String(error)}`);
+      }
+    );
+    addLog(`Добавлено фото: ${imported}/${selected.length}`);
   } catch (error) {
     addLog(`Ошибка импорта: ${String(error)}`);
   } finally {

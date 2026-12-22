@@ -49,7 +49,9 @@ export const Filmstrip: React.FC = () => {
   const isProcessing = useEditorStore((state) => state.isProcessing);
   const isUpdatingPhotos = useEditorStore((state) => state.isUpdatingPhotos);
   const pendingImportCount = useEditorStore((state) =>
-    state.galleryFolder === "all" ? state.pendingImportCount : 0
+    state.galleryFolder === "all" && state.project?.id === state.importProjectId
+      ? state.pendingImportCount
+      : 0
   );
   const processingPhotoIds = useEditorStore((state) => state.processingPhotoIds);
   const queuedPhotoIds = useEditorStore((state) => state.queuedPhotoIds);
@@ -95,16 +97,10 @@ export const Filmstrip: React.FC = () => {
   }, [selectionKey]);
 
   useEffect(() => {
-    if (!activePhotoId) return;
-    const idx = photos.findIndex((p) => p.id === activePhotoId);
-    if (idx >= 0) {
-      virtualizer.scrollToIndex(idx, { align: "auto" });
+    if (activePhotoId && activeIndex >= 0) {
+      virtualizer.scrollToIndex(activeIndex, { align: "auto" });
     }
-  }, [activePhotoId, photos, virtualizer]);
-
-  useEffect(() => {
-    if (pendingImportCount > 0) virtualizer.scrollToIndex(photos.length, { align: "auto" });
-  }, [pendingImportCount, photos.length, virtualizer]);
+  }, [activePhotoId, activeIndex, virtualizer]);
 
   const requestDelete = () => {
     if (!deletablePhotos.length) return;
