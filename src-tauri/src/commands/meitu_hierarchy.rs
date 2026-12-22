@@ -44,21 +44,56 @@ fn field<T: std::str::FromStr>(value: Option<&str>) -> io::Result<T> {
         .ok_or_else(|| invalid("invalid hierarchy header field"))
 }
 
-fn header(reader: &mut impl BufRead) -> io::Result<String> {
+fn header_bytes(reader: &mut impl BufRead) -> io::Result<Vec<u8>> {
     let mut bytes = Vec::new();
     let n = reader
         .take((MAX_HEADER + 1) as u64)
         .read_until(b'\n', &mut bytes)?;
     if n > MAX_HEADER {
-        return Err(invalid("hierarchy header exceeds limit"));
+        return Err(invalid(&format!(
+            "hierarchy header exceeds limit: {:?}",
+            bytes.escape_ascii().to_string()
+        )));
     }
-    if bytes.pop() != Some(b'\n') {
-        return Err(io::ErrorKind::UnexpectedEof.into());
+    if bytes.last() != Some(&b'\n') {
+        return Err(io::Error::new(
+            io::ErrorKind::UnexpectedEof,
+            format!(
+                "partial hierarchy header: {:?}",
+                bytes.escape_ascii().to_string()
+            ),
+        ));
     }
+    bytes.pop();
+    Ok(bytes)
+}
+
+fn header(reader: &mut impl BufRead) -> io::Result<String> {
+    let bytes = header_bytes(reader)?;
     if !bytes.is_ascii() {
         return Err(invalid("non-ASCII hierarchy header"));
     }
     String::from_utf8(bytes).map_err(|_| invalid("invalid hierarchy header"))
+}
+
+fn handshake(reader: &mut impl BufRead, owner: Owner) -> io::Result<bool> {
+    let expected = format!("READY 1 {owner}");
+    let line = header_bytes(reader).map_err(|error| {
+        io::Error::new(
+            error.kind(),
+            format!("hierarchy handshake expected {expected:?}: {error}"),
+        )
+    })?;
+    if line == expected.as_bytes() {
+        Ok(false)
+    } else if line.strip_suffix(b"\r") == Some(expected.as_bytes()) {
+        Ok(true)
+    } else {
+        Err(invalid(&format!(
+            "hierarchy handshake mismatch: expected {expected:?}, received {:?}",
+            line.escape_ascii().to_string()
+        )))
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -133,31 +168,94 @@ fn exchange(
 
 type Reply<T> = mpsc::Sender<io::Result<T>>;
 type Request = (u64, Reply<Response>);
-fn pump(
-    owner: Owner,
-    reader: impl Read,
+// Windows adb shell -T inserts one CR before each stdout LF, even with no PTY.
+// Detect it only on a byte-for-byte matching READY, then undo it before parsing
+// any lengths. A source CRLF arrives as CR CR LF and remains CRLF after decoding.
+struct AdbCrlf<R> {
+    reader: R,
+    pending_cr: bool,
+}
+
+impl<R: BufRead> Read for AdbCrlf<R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        loop {
+            let available = self.reader.fill_buf()?;
+            if available.is_empty() {
+                if std::mem::take(&mut self.pending_cr) {
+                    out[0] = b'\r';
+                    return Ok(1);
+                }
+                return Ok(0);
+            }
+            let mut used = 0;
+            let mut written = 0;
+            while used < available.len() && written < out.len() {
+                let byte = available[used];
+                if std::mem::take(&mut self.pending_cr) && byte != b'\n' {
+                    out[written] = b'\r';
+                    written += 1;
+                    if written == out.len() {
+                        break;
+                    }
+                }
+                used += 1;
+                if byte == b'\r' {
+                    self.pending_cr = true;
+                } else {
+                    out[written] = byte;
+                    written += 1;
+                }
+            }
+            self.reader.consume(used);
+            if written != 0 {
+                return Ok(written);
+            }
+        }
+    }
+}
+
+fn serve(
+    reader: &mut impl BufRead,
     mut writer: impl Write,
-    ready: Reply<()>,
+    owner: Owner,
     requests: mpsc::Receiver<Request>,
 ) {
-    let mut reader = BufReader::new(reader);
-    let handshake = header(&mut reader).and_then(|line| {
-        if line == format!("READY 1 {owner}") {
-            Ok(())
-        } else {
-            Err(invalid("hierarchy handshake mismatch"))
-        }
-    });
-    let usable = handshake.is_ok();
-    if ready.send(handshake).is_err() || !usable {
-        return;
-    }
     for (id, reply) in requests {
-        let result = exchange(&mut reader, &mut writer, owner, id);
+        let result = exchange(reader, &mut writer, owner, id);
         let broken = result.is_err();
         if reply.send(result).is_err() || broken {
             break;
         }
+    }
+}
+
+fn pump(
+    owner: Owner,
+    reader: impl Read,
+    writer: impl Write,
+    ready: Reply<()>,
+    requests: mpsc::Receiver<Request>,
+) {
+    let mut reader = BufReader::new(reader);
+    match handshake(&mut reader, owner) {
+        Ok(crlf) if ready.send(Ok(())).is_ok() => {
+            if crlf {
+                let mut decoded = BufReader::new(AdbCrlf {
+                    reader,
+                    pending_cr: false,
+                });
+                serve(&mut decoded, writer, owner, requests);
+            } else {
+                serve(&mut reader, writer, owner, requests);
+            }
+        }
+        Err(error) => {
+            let _ = ready.send(Err(error));
+        }
+        _ => {}
     }
 }
 
@@ -191,22 +289,45 @@ impl Process {
         )
     }
 }
-impl Drop for Process {
-    fn drop(&mut self) {
+impl Process {
+    fn stop(&mut self, graceful: bool) {
         self.requests.take();
-        // Closing the shell-v2 client terminates the remote foreground command; no forward exists.
         let Some(mut child) = self.child.take() else {
             return;
         };
-        let _ = child.kill();
         let io = self.io.take();
-        // Do not add process reaping or a blocked pipe join to the request deadline.
+        if !graceful {
+            let _ = child.kill();
+        }
+        // Normal close drops stdin when pump exits; app_process handles EOF.
+        // Fault shutdown remains immediate; neither path waits on the caller's deadline.
         thread::spawn(move || {
+            if graceful {
+                let deadline = Instant::now() + Duration::from_secs(2);
+                loop {
+                    if let Ok(Some(status)) = child.try_wait() {
+                        eprintln!("[hierarchy.stop] eof=true status={status}");
+                        break;
+                    }
+                    if budget(deadline).is_err() {
+                        let _ = child.kill();
+                        eprintln!("[hierarchy.stop] eof=false forced=true");
+                        break;
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+            }
             let _ = child.wait();
             if let Some(io) = io {
                 let _ = io.join();
             }
         });
+    }
+}
+
+impl Drop for Process {
+    fn drop(&mut self) {
+        self.stop(false);
     }
 }
 
@@ -320,8 +441,13 @@ impl HierarchySession {
     pub(super) fn close(&self) {
         self.closed
             .store(true, std::sync::atomic::Ordering::Release);
-        if let Ok(mut state) = self.state.lock() {
-            state.process.take();
+        if let Some(mut process) = self
+            .state
+            .lock()
+            .ok()
+            .and_then(|mut state| state.process.take())
+        {
+            process.stop(true);
         }
     }
     pub(super) fn dump(
@@ -571,5 +697,55 @@ mod tests {
             io::ErrorKind::BrokenPipe
         );
         dev.join().unwrap();
+    }
+
+    #[test]
+    fn hierarchy_handshake_accepts_only_exact_owner_and_wire_ending() {
+        for (line, expected) in [("READY 1 1 10 7\n", false), ("READY 1 1 10 7\r\n", true)] {
+            assert_eq!(handshake(&mut line.as_bytes(), OWNER).unwrap(), expected);
+        }
+        for line in [
+            b"READY 2 1 10 7\r\n".as_slice(),
+            b"READY 1 1 10 8\r\n",
+            b"READY 1 1 10 7\r\r\n",
+            b"junk\xff\n",
+            b"log\nREADY 1 1 10 7\r\n",
+        ] {
+            let mut input = line;
+            let error = handshake(&mut input, OWNER).unwrap_err().to_string();
+            assert!(error.contains("expected \"READY 1 1 10 7\""));
+            assert!(error.contains("received"));
+            if line.contains(&255) {
+                assert!(error.contains("\\xff"));
+            }
+        }
+    }
+
+    #[test]
+    fn hierarchy_windows_adb_crlf_preserves_byte_lengths_and_transport_boundaries() {
+        let xml = "<hierarchy>Молочный тон\r\nZ\rQ\0\n</hierarchy>\n";
+        let next = "<hierarchy>next\n</hierarchy>\n";
+        let wire =
+            format!("READY 1 {OWNER}\n{}{}", frame(1, xml), frame(2, next)).replace('\n', "\r\n");
+        let mut reader = BufReader::with_capacity(1, wire.as_bytes());
+        assert!(handshake(&mut reader, OWNER).unwrap());
+        let mut decoded = BufReader::with_capacity(
+            1,
+            AdbCrlf {
+                reader,
+                pending_cr: false,
+            },
+        );
+        let mut writes = Vec::new();
+        let first = exchange(&mut decoded, &mut writes, OWNER, 1).unwrap();
+        assert_eq!(first.bytes, xml.len());
+        assert_eq!(first.result.unwrap(), xml);
+        let second = exchange(&mut decoded, &mut writes, OWNER, 2).unwrap();
+        assert_eq!(second.bytes, next.len());
+        assert_eq!(second.result.unwrap(), next);
+        assert_eq!(
+            writes,
+            format!("DUMP 1 {OWNER}\nDUMP 2 {OWNER}\n").into_bytes()
+        );
     }
 }
