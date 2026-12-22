@@ -4,7 +4,7 @@ use std::fs::File;
 use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard};
 
-#[derive(Clone, Debug, Deserialize, Eq, PartialEq)]
+#[derive(Clone, Debug, Deserialize, Serialize, Eq, PartialEq)]
 #[serde(rename_all = "camelCase")]
 pub struct ProjectManualMeituRequest {
     session_id: String,
@@ -101,15 +101,158 @@ fn live_editor(state: &CalibrationWindowState, boot: String) -> Option<NativeEdi
     })
 }
 
+fn wait_for_native_storage(adb: &Path) -> Result<(), String> {
+    let deadline = Instant::now() + Duration::from_secs(30);
+    wait_for_project_android_boot_until(adb, deadline, &|| false)?;
+    let script = "if test -d /storage/emulated/0/Pictures/Apricot; then test -w /storage/emulated/0/Pictures/Apricot; elif test -d /storage/emulated/0/Pictures; then test -w /storage/emulated/0/Pictures; else test -d /storage/emulated/0 && test -w /storage/emulated/0; fi";
+    loop {
+        let remaining = check_runtime_recovery_budget(deadline, &|| false)?;
+        let result = run_command(
+            adb_cmd(adb).args(["shell", script]),
+            remaining.min(Duration::from_secs(3)),
+        );
+        if result.success {
+            return Ok(());
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(
+                "Meitu: хранилище Android ещё недоступно для записи. Повторите после запуска WSA."
+                    .into(),
+            );
+        }
+        sleep_recovery_poll(remaining.min(Duration::from_millis(500)), &|| false);
+    }
+}
 fn inspect_default_editor(adb: &Path) -> Result<(CalibrationWindowState, String), String> {
-    if worker::index() != 0 || worker::user() != 0 || display_id()? != 0 {
+    if worker::index() != 0 || worker::user() != 0 || worker::project_mode() {
         return Err("Meitu: ручной редактор доступен только на основном экране.".into());
     }
     let boot = boot_id(adb)?;
-    let state = inspect_calibration_window(adb, Duration::from_secs(3), false)?;
+    let result = run_command(
+        adb_cmd(adb).args(["shell", "dumpsys", "window", "windows"]),
+        Duration::from_secs(3),
+    );
+    if !result.success {
+        return Err(describe_result(&result));
+    }
+    let state = calibration_window_from_dump(&result.stdout, 0, 0, false);
     Ok((state, boot))
 }
 
+pub(super) struct NativeExport {
+    adb: PathBuf,
+    jar: String,
+    hierarchy: Option<std::sync::Arc<crate::commands::meitu_hierarchy::HierarchySession>>,
+    pub(super) screen: [i32; 4],
+}
+
+fn native_screen_size(output: &str) -> Option<[i32; 4]> {
+    let parse = |prefix: &str| {
+        let size = output
+            .lines()
+            .find_map(|line| line.trim().strip_prefix(prefix))?;
+        let (width, height) = size.trim().split_once('x')?;
+        let width: i32 = width.parse().ok()?;
+        let height: i32 = height.parse().ok()?;
+        (width > 0 && height > 0).then_some([0, 0, width, height])
+    };
+    if output
+        .lines()
+        .any(|line| line.trim().starts_with("Override size:"))
+    {
+        parse("Override size:")
+    } else {
+        parse("Physical size:")
+    }
+}
+
+impl NativeExport {
+    fn start(adb: &Path, session: &str) -> Result<Self, String> {
+        let size = run_command(
+            adb_cmd(adb).args(["shell", "wm", "size"]),
+            Duration::from_secs(3),
+        );
+        if !size.success {
+            return Err(describe_result(&size));
+        }
+        let screen =
+            native_screen_size(&size.stdout).ok_or("Cannot read native Meitu display size")?;
+        let jar = format!("/data/local/tmp/apricot-manual-{session}.jar");
+        let local = std::env::temp_dir().join(format!("apricot-manual-{session}.jar"));
+        std::fs::write(
+            &local,
+            include_bytes!("../../resources/scrcpy/apricot-ui.jar"),
+        )
+        .map_err(|error| error.to_string())?;
+        let mut export = Self {
+            adb: adb.to_owned(),
+            jar,
+            hierarchy: None,
+            screen,
+        };
+        let pushed = run_command(
+            adb_cmd(adb).arg("push").arg(&local).arg(&export.jar),
+            Duration::from_secs(8),
+        );
+        let _ = std::fs::remove_file(local);
+        if !pushed.success {
+            return Err(describe_result(&pushed));
+        }
+        export.hierarchy = Some(crate::commands::meitu_hierarchy::HierarchySession::start(
+            adb,
+            export.jar.clone(),
+            0,
+            0,
+            0,
+        )?);
+        Ok(export)
+    }
+
+    pub(super) fn frame(&self) -> Result<[i32; 4], String> {
+        let (state, _) = inspect_default_editor(&self.adb)?;
+        if state.blocking_dialog.is_some() {
+            return Err("Meitu editor is blocked by a dialog".into());
+        }
+        state
+            .editor_frame
+            .ok_or_else(|| "No native Meitu editor frame".into())
+    }
+
+    pub(super) fn hierarchy(&self, timeout: Duration) -> Result<String, String> {
+        let started = Instant::now();
+        self.hierarchy
+            .as_ref()
+            .ok_or("Native hierarchy helper unavailable")?
+            .dump(started, started + timeout, false)
+            .map_err(|error| error.to_string())
+    }
+
+    pub(super) fn tap(&self, x: i32, y: i32) -> Result<(), String> {
+        if !(self.screen[0]..self.screen[2]).contains(&x)
+            || !(self.screen[1]..self.screen[3]).contains(&y)
+        {
+            return Err("Native Meitu tap outside default display".into());
+        }
+        run_meitu_input(
+            &self.adb,
+            0,
+            &["tap", &x.to_string(), &y.to_string()],
+            Duration::from_secs(3),
+        )
+    }
+}
+
+impl Drop for NativeExport {
+    fn drop(&mut self) {
+        if let Some(hierarchy) = self.hierarchy.take() {
+            hierarchy.close();
+        }
+        if let Err(error) = remove_android_file(&self.adb, &self.jar) {
+            diag(&format!("manual hierarchy cleanup pending: {error}"));
+        }
+    }
+}
 fn current_editor(adb: &Path) -> Result<Option<NativeEditor>, String> {
     let (state, boot) = inspect_default_editor(adb)?;
     Ok(live_editor(&state, boot))
@@ -162,6 +305,17 @@ fn close_owned_editor(adb: &Path, active: &ManualSession) -> Result<(), String> 
 }
 
 #[tauri::command]
+pub async fn get_project_manual_meitu_session() -> Result<Option<ProjectManualMeituRequest>, String>
+{
+    tauri::async_runtime::spawn_blocking(move || {
+        Ok(session_slot()?
+            .as_ref()
+            .map(|session| session.request.clone()))
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+#[tauri::command]
 pub async fn open_project_manual_meitu(
     app: tauri::AppHandle,
     request: ProjectManualMeituRequest,
@@ -182,6 +336,7 @@ pub async fn open_project_manual_meitu(
 
         let adb = adb_path()?;
         ensure_adb_connected(&adb)?;
+        wait_for_native_storage(&adb)?;
         let lease = android_animations::manual(&app, &adb)?;
         let (before, boot) = inspect_default_editor(&adb)?;
         if live_editor(&before, boot.clone()).is_some() {
@@ -190,7 +345,6 @@ pub async fn open_project_manual_meitu(
         let (source, pin) = projects::pin_project_current(&request.project_id, &request.photo_id)?;
         let input = photo_prefetch::prepare_foreground(&adb, &source, false, true)?;
         drop(pin);
-        record_pending_media_cleanup(&input.path, 0)?;
         let launched = run_command(
             adb_cmd(&adb).args([
                 "shell",
@@ -340,6 +494,7 @@ pub async fn save_project_manual_meitu(
         let adb = adb_path()?;
         if needs_android_save(active.staged_export.as_deref(), active.save_started)? {
             still_owns_editor(&adb, &active.editor)?;
+            let native = NativeExport::start(&adb, &active.request.session_id)?;
             active.save_started = true;
             let verify_editor = || still_owns_editor(&adb, &active.editor);
             active.staged_export = Some(export_scenario_photo(
@@ -348,6 +503,7 @@ pub async fn save_project_manual_meitu(
                 false,
                 None,
                 Some(&verify_editor),
+                Some(&native),
             )?);
         }
         let output = active
@@ -375,6 +531,22 @@ pub async fn save_project_manual_meitu(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn manual_project_native_size_uses_override_and_rejects_invalid() {
+        assert_eq!(
+            native_screen_size("Physical size: 2560x1440\nOverride size: 1280x720"),
+            Some([0, 0, 1280, 720])
+        );
+        assert_eq!(
+            native_screen_size("Physical size: 2560x1440"),
+            Some([0, 0, 2560, 1440])
+        );
+        assert_eq!(
+            native_screen_size("Physical size: 2560x1440\nOverride size: invalid"),
+            None
+        );
+    }
 
     #[test]
     fn manual_project_never_repeats_uncertain_or_staged_save() {

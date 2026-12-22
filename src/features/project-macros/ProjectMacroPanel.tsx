@@ -1,30 +1,11 @@
 import { MACRO_ICONS, resolveMacroAppearance } from "@features/macro-appearance/macroAppearance";
 import { readMeituTemplateBindings } from "@features/meitu-templates/templateBindings";
-import { studioAccentStyle } from "@shared/tokens/studioAccent";
 import { StudioButton, StudioSection } from "@shared/ui";
-import { useLayoutEffect, useRef, useState } from "react";
+import { useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
 
-import { EMPTY_TEMPLATE_CHAIN } from "./projectTemplateModel";
-
-function TemplatePosition({ position }: { position?: number }) {
-  const previous = useRef(position);
-  useLayoutEffect(() => {
-    if (position !== undefined) previous.current = position;
-  }, [position]);
-
-  return (
-    <span
-      aria-hidden
-      className={`pointer-events-none absolute top-2 right-2 grid h-5 min-w-5 place-items-center rounded-full bg-[color-mix(in_srgb,var(--studio-accent)_20%,#1C1C1E)] px-1 text-[11px] leading-none font-semibold text-[var(--studio-accent)] tabular-nums ring-1 ring-[color-mix(in_srgb,var(--studio-accent)_38%,transparent)] ring-inset transition-[opacity,scale,background-color] duration-200 ease-out motion-reduce:transition-none ${
-        position === undefined ? "scale-90 opacity-0" : "scale-100 opacity-100"
-      }`}
-    >
-      {position ?? previous.current}
-    </span>
-  );
-}
+import { ProjectManualMeituAction } from "./ProjectManualMeituAction";
 
 export function ProjectMacroPanel() {
   const [{ templates, catalogError }] = useState(() => {
@@ -36,77 +17,68 @@ export function ProjectMacroPanel() {
   });
   const activePhotoId = useEditorStore((state) => state.activePhotoId);
   const isProcessing = useEditorStore((state) => state.isProcessing);
-  const chain = useEditorStore(
-    (state) =>
-      (activePhotoId && state.recipes[activePhotoId]?.templateChain) || EMPTY_TEMPLATE_CHAIN
-  );
-  const updateChain = useEditorStore((state) => state.updateTemplateChain);
+  const chain = useEditorStore((state) => state.templateSelection);
+  const updateChain = useEditorStore((state) => state.setTemplateSelection);
 
   const catalog = new Map(templates.map((template) => [template.id, template]));
-  const tiles = new Map(catalog);
-  const positions = new Map<string, number>();
+  const entries = new Map(catalog);
   for (const entry of chain) {
-    const id = entry.id;
-    if (!positions.has(id)) positions.set(id, positions.size + 1);
-    if (tiles.get(id)?.meituName !== entry.meituName) tiles.set(id, entry);
+    if (entries.get(entry.id)?.meituName !== entry.meituName) entries.set(entry.id, entry);
   }
+  const selected = chain.length === 1 ? chain[0] : undefined;
 
   return (
-    <StudioSection title="Шаблоны">
-      {tiles.size > 0 ? (
-        <div className="grid grid-cols-[repeat(auto-fill,minmax(72px,1fr))] gap-2">
-          {Array.from(tiles, ([id, template]) => {
-            const appearance = resolveMacroAppearance(template.appearance);
-            const position = positions.get(id);
-            const available = catalog.get(id)?.meituName === template.meituName;
-            return (
-              <div
-                key={id}
-                className="relative min-w-0 max-w-28"
-                style={studioAccentStyle(appearance.color)}
-              >
-                <StudioButton
-                  label={template.meituName}
-                  description={
-                    !available
-                      ? "Шаблон недоступен"
-                      : position === undefined
-                        ? undefined
-                        : `Порядок ${position}`
-                  }
-                  pressed={position !== undefined}
-                  active={position !== undefined}
-                  muted={position === undefined}
-                  icon={MACRO_ICONS[appearance.icon].icon}
-                  accent={appearance.color}
-                  variant="secondary"
-                  tile
-                  disabled={!activePhotoId || isProcessing}
-                  onClick={() => {
-                    if (!activePhotoId) return;
-                    updateChain(activePhotoId, (current) =>
-                      current.some((entry) => entry.id === id)
-                        ? current.filter((entry) => entry.id !== id)
-                        : available
-                          ? [...current, template]
-                          : current
-                    );
-                  }}
-                />
-                <TemplatePosition position={position} />
-              </div>
-            );
-          })}
-        </div>
-      ) : (
-        <p className="text-xs text-white/60">Привяжите шаблон на вкладке «Шаблоны».</p>
-      )}
-      {catalogError && (
-        <p className="text-xs text-white/60">Не удалось загрузить каталог шаблонов.</p>
-      )}
-      {tiles.size > 0 && !activePhotoId && (
-        <p className="text-xs text-white/60">Выберите фото, чтобы задать шаблоны.</p>
-      )}
-    </StudioSection>
+    <div className="flex min-h-0 flex-1 flex-col">
+      <div className="min-h-0 flex-1 overflow-y-auto">
+        <StudioSection title="Шаблоны">
+          {entries.size > 0 ? (
+            <div className="flex min-w-0 flex-col gap-2">
+              {Array.from(entries, ([id, template]) => {
+                const appearance = resolveMacroAppearance(template.appearance);
+                const active = selected?.id === id && selected.meituName === template.meituName;
+                const available = catalog.get(id)?.meituName === template.meituName;
+                return (
+                  <StudioButton
+                    key={id}
+                    label={template.meituName}
+                    description={!available ? "Шаблон недоступен" : undefined}
+                    pressed={active}
+                    active={active}
+                    muted={!active}
+                    icon={MACRO_ICONS[appearance.icon].icon}
+                    accent={appearance.color}
+                    variant="secondary"
+                    alignLeft
+                    disabled={!activePhotoId || isProcessing}
+                    onClick={() => {
+                      if (!activePhotoId) return;
+                      updateChain((current) =>
+                        current.length === 1 && current[0].id === id
+                          ? []
+                          : available
+                            ? [template]
+                            : current.filter((entry) => entry.id !== id)
+                      );
+                    }}
+                  />
+                );
+              })}
+            </div>
+          ) : (
+            <p className="text-xs text-white/60">Привяжите шаблон на вкладке «Шаблоны».</p>
+          )}
+          {catalogError && (
+            <p className="text-xs text-white/60">Не удалось загрузить каталог шаблонов.</p>
+          )}
+          {chain.length > 1 && <p className="text-xs text-white/60">Выберите один шаблон.</p>}
+          {entries.size > 0 && !activePhotoId && (
+            <p className="text-xs text-white/60">Выберите фото, чтобы задать шаблон.</p>
+          )}
+        </StudioSection>
+      </div>
+      <div className="shrink-0 border-t border-white/[0.08] p-3">
+        <ProjectManualMeituAction />
+      </div>
+    </div>
   );
 }

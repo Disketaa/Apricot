@@ -229,7 +229,7 @@ export const Viewport: React.FC = () => {
       onPointerCancel={handlePointerCancel}
       onWheel={handleWheel}
       onDoubleClick={handleDoubleClick}
-      className={`relative flex flex-1 items-center justify-center overflow-hidden bg-[#111113] pt-11 pr-[var(--sidebar-width)] pb-[var(--gallery-height)] ${
+      className={`relative flex flex-1 items-center justify-center overflow-hidden bg-[#111113] pt-11 pr-[var(--sidebar-width)] pb-[var(--gallery-height)] transition-[padding-right,padding-bottom] duration-[var(--panel-transition-duration)] motion-reduce:transition-none ${
         isDragging ? "cursor-move" : "cursor-default"
       }`}
     >

@@ -5,6 +5,7 @@ const key = Symbol.for("apricot.test.projectManualMeituIpc");
 const calls = [];
 globalThis[key] = async (command, args) => {
   calls.push({ command, args });
+  if (command === "get_project_manual_meitu_session") return null;
   if (command === "project_manual_meitu_is_open") return true;
   if (command === "save_project_manual_meitu") return { id: args.request.projectId, photos: [] };
 };
@@ -29,6 +30,7 @@ const hook = registerHooks({
 });
 const {
   closeProjectManualMeitu,
+  getProjectManualMeituSession,
   openProjectManualMeitu,
   projectManualMeituIsOpen,
   saveProjectManualMeitu,
@@ -41,6 +43,8 @@ const request = {
   projectId: "project",
   photoId: "photo",
 };
+assert.equal(await getProjectManualMeituSession(), null);
+assert.deepEqual(calls.shift(), { command: "get_project_manual_meitu_session", args: undefined });
 await openProjectManualMeitu(request);
 assert.equal(await projectManualMeituIsOpen(request), true);
 assert.deepEqual(await saveProjectManualMeitu(request), { id: "project", photos: [] });

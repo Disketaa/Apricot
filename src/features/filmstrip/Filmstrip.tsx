@@ -4,7 +4,6 @@ import {
 } from "@features/photo-favorites/PhotoFavorites";
 import { galleryPhotos } from "@features/photo-favorites/photoFavoritesModel";
 import { ProjectApplyAction } from "@features/project-macros/ProjectApplyAction";
-import { ProjectManualMeituAction } from "@features/project-macros/ProjectManualMeituAction";
 import { deleteProjectPhoto, restoreProjectPhoto } from "@shared/lib/tauri";
 import type { PhotoItem } from "@shared/types";
 import { StudioConfirmDialog, StudioIconButton, StudioLoadingGradient } from "@shared/ui";
@@ -284,9 +283,8 @@ export const Filmstrip: React.FC = () => {
           </div>
           <div className="flex min-w-0 items-center gap-2">
             <ProjectApplyAction />
-            <ProjectManualMeituAction />
             <PhotoFavoriteAction />
-            <div className="flex items-center gap-1">
+            <div className="relative inline-flex">
               <StudioIconButton
                 icon={RotateCcw}
                 label={
@@ -301,16 +299,14 @@ export const Filmstrip: React.FC = () => {
                 disabled={!canUndo}
                 onClick={requestUndo}
               />
-              <span
-                className="text-xs text-white/60 tabular-nums"
-                aria-label={
-                  undoCount === null
-                    ? "Разное количество откатов"
-                    : `Доступно откатов: ${undoCount}`
-                }
-              >
-                {undoCount ?? "—"}
-              </span>
+              {undoCount !== null && undoCount > 0 && (
+                <span
+                  aria-hidden="true"
+                  className={`pointer-events-none absolute inset-0 grid place-items-center text-[8px] leading-none font-semibold text-white/65 tabular-nums ${canUndo ? "" : "opacity-40"}`}
+                >
+                  {undoCount}
+                </span>
+              )}
             </div>
             <StudioIconButton
               icon={Trash2}
@@ -323,12 +319,12 @@ export const Filmstrip: React.FC = () => {
         </div>
         <GalleryTabs />
         {itemCount === 0 ? (
-          <div className="flex h-[88px] shrink-0 items-center rounded-lg bg-[#1C1C1E]/45 px-3 text-xs text-white/45 backdrop-blur-2xl backdrop-saturate-180">
+          <div className="flex h-[88px] shrink-0 items-center rounded-tl-lg bg-[#1C1C1E]/45 px-3 text-xs text-white/45 backdrop-blur-2xl backdrop-saturate-180">
             {folder === "favorites" && "Пока нет лучших фотографий"}
             {folder === "processed" && "Пока нет обработанных фотографий"}
           </div>
         ) : (
-          <div className="flex h-[88px] shrink-0 overflow-hidden rounded-lg bg-[#1C1C1E]/45 p-2 backdrop-blur-2xl backdrop-saturate-180">
+          <div className="flex h-[88px] shrink-0 overflow-hidden rounded-tl-lg bg-[#1C1C1E]/45 p-2 backdrop-blur-2xl backdrop-saturate-180">
             {pendingImportCount > 0 && (
               <span role="status" className="sr-only">
                 Импорт фото…

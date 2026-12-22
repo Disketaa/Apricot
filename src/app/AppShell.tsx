@@ -16,7 +16,7 @@ import {
   StudioScreenTransition,
   StudioSegmentedControl,
 } from "@shared/ui";
-import { ArrowLeft, FolderOpen, Plus } from "lucide-react";
+import { ArrowLeft, ChevronLeft, ChevronUp, FolderOpen, Plus } from "lucide-react";
 import React, { useEffect, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
@@ -107,6 +107,10 @@ export const AppShell: React.FC = () => {
           {
             "--sidebar-width": `${sidebar.size}px`,
             "--gallery-height": `${gallery.size}px`,
+            "--panel-transition-duration":
+              sidebar.transitionDuration === "0ms" || gallery.transitionDuration === "0ms"
+                ? "0ms"
+                : "220ms",
           } as React.CSSProperties
         }
       >
@@ -172,36 +176,91 @@ export const AppShell: React.FC = () => {
         </div>
       </header>
 
-      {/* Middle Workspace */}
-      <div className="pointer-events-none relative z-10 flex min-h-0 flex-1 justify-end">
-        {/* Right Inspector (280px) */}
-        <div
-          className="pointer-events-auto relative flex h-full shrink-0"
-          style={{ width: sidebar.size }}
-        >
-          <StudioResizeHandle
-            label="Ширина панели сценариев"
-            orientation="vertical"
-            value={sidebar.size}
-            min={sidebar.min}
-            max={sidebar.max}
-            onChange={sidebar.setSize}
-          />
-          <Inspector />
+      {/* Editor and gallery share the left column; the inspector spans both rows. */}
+      <div className="pointer-events-none relative z-10 flex min-h-0 flex-1">
+        <div className="flex min-w-0 flex-1 flex-col">
+          <div className="min-h-0 flex-1" />
+          <div
+            className="relative shrink-0 transition-[height] motion-reduce:transition-none"
+            style={{ height: gallery.size, transitionDuration: gallery.transitionDuration }}
+          >
+            <div
+              inert={gallery.collapsed}
+              className={`absolute inset-x-0 bottom-0 transition-transform motion-reduce:transition-none ${gallery.collapsed ? "translate-y-full pointer-events-none" : "pointer-events-auto"}`}
+              style={{
+                height: gallery.expandedSize,
+                transitionDuration: gallery.transitionDuration,
+              }}
+            >
+              <Filmstrip />
+            </div>
+            {gallery.collapsed ? (
+              <div className="pointer-events-auto absolute bottom-2 left-1/2 z-20 -translate-x-1/2">
+                <StudioIconButton
+                  icon={ChevronUp}
+                  label="Показать галерею"
+                  onClick={gallery.expand}
+                />
+              </div>
+            ) : null}
+            {(!gallery.collapsed || gallery.dragging) && (
+              <div className="pointer-events-auto absolute inset-x-0 top-0 h-0">
+                <StudioResizeHandle
+                  label="Высота галереи"
+                  orientation="horizontal"
+                  value={gallery.size}
+                  min={gallery.min}
+                  max={gallery.max}
+                  onChange={gallery.setSize}
+                  onResizeMove={gallery.previewResize}
+                  onDragStateChange={gallery.setDragging}
+                  onResizeEnd={gallery.finishResize}
+                  onCollapse={gallery.collapse}
+                />
+              </div>
+            )}
+          </div>
         </div>
-      </div>
-
-      {/* Bottom Filmstrip (96px) */}
-      <div className="relative z-10 shrink-0" style={{ height: gallery.size }}>
-        <StudioResizeHandle
-          label="Высота галереи"
-          orientation="horizontal"
-          value={gallery.size}
-          min={gallery.min}
-          max={gallery.max}
-          onChange={gallery.setSize}
-        />
-        <Filmstrip />
+        <div
+          className="relative h-full shrink-0 transition-[width] motion-reduce:transition-none"
+          style={{ width: sidebar.size, transitionDuration: sidebar.transitionDuration }}
+        >
+          <div
+            inert={sidebar.collapsed}
+            className={`absolute inset-y-0 right-0 flex transition-transform motion-reduce:transition-none ${sidebar.collapsed ? "translate-x-full pointer-events-none" : "pointer-events-auto"}`}
+            style={{
+              width: sidebar.expandedSize,
+              transitionDuration: sidebar.transitionDuration,
+            }}
+          >
+            <Inspector />
+          </div>
+          {sidebar.collapsed ? (
+            <div className="pointer-events-auto absolute right-2 top-1/2 z-20 -translate-y-1/2">
+              <StudioIconButton
+                icon={ChevronLeft}
+                label="Показать шаблоны"
+                onClick={sidebar.expand}
+              />
+            </div>
+          ) : null}
+          {(!sidebar.collapsed || sidebar.dragging) && (
+            <div className="pointer-events-auto absolute inset-y-0 left-0 w-0">
+              <StudioResizeHandle
+                label="Ширина панели шаблонов"
+                orientation="vertical"
+                value={sidebar.size}
+                min={sidebar.min}
+                max={sidebar.max}
+                onChange={sidebar.setSize}
+                onResizeMove={sidebar.previewResize}
+                onDragStateChange={sidebar.setDragging}
+                onResizeEnd={sidebar.finishResize}
+                onCollapse={sidebar.collapse}
+              />
+            </div>
+          )}
+        </div>
       </div>
     </PhotoSelectionSurface>
   );

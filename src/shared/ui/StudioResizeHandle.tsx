@@ -7,11 +7,31 @@ interface Props {
   min: number;
   max: number;
   onChange: (value: number) => void;
+  onResizeMove?: (value: number) => void;
+  onDragStateChange?: (dragging: boolean) => void;
+  onResizeEnd?: (value: number, initial: number) => void;
+  onCollapse?: () => void;
 }
 
-export function StudioResizeHandle({ label, orientation, value, min, max, onChange }: Props) {
+export function StudioResizeHandle({
+  label,
+  orientation,
+  value,
+  min,
+  max,
+  onChange,
+  onResizeMove,
+  onDragStateChange,
+  onResizeEnd,
+  onCollapse,
+}: Props) {
   const drag = useRef<{ coordinate: number; value: number } | null>(null);
   const vertical = orientation === "vertical";
+  const cancelDrag = () => {
+    if (!drag.current) return;
+    drag.current = null;
+    onDragStateChange?.(false);
+  };
   return (
     <div
       role="separator"
@@ -27,19 +47,30 @@ export function StudioResizeHandle({ label, orientation, value, min, max, onChan
         event.stopPropagation();
         drag.current = { coordinate: vertical ? event.clientX : event.clientY, value };
         event.currentTarget.setPointerCapture(event.pointerId);
+        onDragStateChange?.(true);
       }}
       onPointerMove={(event) => {
         if (!drag.current) return;
         const coordinate = vertical ? event.clientX : event.clientY;
-        onChange(drag.current.value + drag.current.coordinate - coordinate);
+        (onResizeMove ?? onChange)(drag.current.value + drag.current.coordinate - coordinate);
       }}
-      onPointerUp={() => {
+      onPointerUp={(event) => {
+        if (!drag.current) return;
+        const { value: initial, coordinate: start } = drag.current;
+        const coordinate = vertical ? event.clientX : event.clientY;
         drag.current = null;
+        if (onResizeEnd) onResizeEnd(initial + start - coordinate, initial);
+        onDragStateChange?.(false);
       }}
-      onPointerCancel={() => {
-        drag.current = null;
-      }}
+      onPointerCancel={cancelDrag}
+      onLostPointerCapture={cancelDrag}
       onKeyDown={(event) => {
+        if (event.key === "Home" && onCollapse) {
+          event.preventDefault();
+          event.stopPropagation();
+          onCollapse();
+          return;
+        }
         const delta = vertical
           ? event.key === "ArrowLeft"
             ? 8

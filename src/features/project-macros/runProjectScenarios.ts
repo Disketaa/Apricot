@@ -1,4 +1,5 @@
 import { enabledSteps, loadMacros } from "@features/meitu/macroModel";
+import type { MeituTemplateBinding } from "@features/meitu-templates/templateBindings";
 import {
   applyProjectMeituTemplate,
   cancelMeituReplay,
@@ -86,9 +87,10 @@ export function runProjectScenarios(
 
 export function runProjectTemplates(
   sourcePhotoId: string,
-  signal: AbortSignal
+  signal: AbortSignal,
+  selectedTemplates?: MeituTemplateBinding[]
 ): Promise<ProjectRunResult> {
-  return runProjectChain(sourcePhotoId, 1, signal, () => undefined, "template");
+  return runProjectChain(sourcePhotoId, 1, signal, () => undefined, "template", selectedTemplates);
 }
 
 async function runProjectChain(
@@ -96,7 +98,8 @@ async function runProjectChain(
   workerCount: number,
   signal: AbortSignal,
   reportActiveWorkers: (count: number) => void,
-  kind: "scenario" | "template"
+  kind: "scenario" | "template",
+  selectedTemplates?: MeituTemplateBinding[]
 ): Promise<ProjectRunResult> {
   const {
     project,
@@ -119,7 +122,7 @@ async function runProjectChain(
   }
   const selectedPhotos = photos.filter((photo) => selectedPhotoIds.includes(photo.id));
   const recipe = recipes[sourcePhotoId];
-  const templateChain = recipe?.templateChain ?? [];
+  const templateChain = selectedTemplates ?? recipe?.templateChain ?? [];
   const templates =
     kind === "template"
       ? templateChain.length
@@ -614,7 +617,7 @@ async function runProjectChain(
       targetIds[0],
       { current: 0, total, estimatedEndAt },
       targetIds.slice(workerLimit),
-      [...activePhotos.values()]
+      targetIds.slice(0, workerLimit)
     );
     if (!signal.aborted) {
       try {

@@ -43,6 +43,10 @@ interface EditorState {
   isUpdatingPhotos: boolean;
   pendingImportCount: number;
   recipes: Record<string, AdjustmentRecipe>;
+  templateSelection: MeituTemplateBinding[];
+  setTemplateSelection: (
+    update: (current: MeituTemplateBinding[]) => MeituTemplateBinding[]
+  ) => void;
   viewMode: ViewMode;
   logs: string[];
   isProcessing: boolean;
@@ -153,6 +157,8 @@ export const useEditorStore = create<EditorState>((set, get) => {
         photos,
         galleryFolder: "all",
         recipes: indexFavoriteRecipes(photos, recipes),
+        templateSelection:
+          (activePhotoId && recipes[activePhotoId]?.templateChain) || EMPTY_TEMPLATE_CHAIN,
         activePhotoId,
         selectedPhotoIds: activePhotoId ? [activePhotoId] : [],
         selectionAnchorId: activePhotoId,
@@ -175,6 +181,11 @@ export const useEditorStore = create<EditorState>((set, get) => {
     isUpdatingPhotos: false,
     pendingImportCount: 0,
     recipes: {},
+    templateSelection: EMPTY_TEMPLATE_CHAIN,
+    setTemplateSelection: (update) =>
+      set((state) =>
+        state.isProcessing ? state : { templateSelection: update(state.templateSelection) }
+      ),
     viewMode: "after",
     logs: [],
     isProcessing: false,

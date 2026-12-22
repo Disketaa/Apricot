@@ -4649,7 +4649,11 @@ fn export_hierarchy(
     adb: &Path,
     timeout: Duration,
     project: bool,
+    native: Option<&project_manual_meitu::NativeExport>,
 ) -> Result<Option<String>, String> {
+    if let Some(native) = native {
+        return native.hierarchy(timeout).map(Some);
+    }
     let result = read_macro_editor_ui_result(adb, timeout);
     if project {
         if let Err(error) = &result
@@ -4662,14 +4666,21 @@ fn export_hierarchy(
     Ok(result.ok())
 }
 
-fn wait_for_project_save(adb: &Path, project: bool) -> Result<ProjectSaveAction, String> {
+fn wait_for_project_save(
+    adb: &Path,
+    project: bool,
+    native: Option<&project_manual_meitu::NativeExport>,
+) -> Result<ProjectSaveAction, String> {
     let deadline = Instant::now() + Duration::from_secs(12);
 
     while Instant::now() < deadline {
         if project {
             check_project_runtime()?;
         }
-        let frame = get_macro_input_frame(adb);
+        let frame = match native {
+            Some(native) => native.frame(),
+            None => get_macro_input_frame(adb),
+        };
         if project
             && let Err(error) = &frame
             && android_runtime_lost(error)
@@ -4683,7 +4694,7 @@ fn wait_for_project_save(adb: &Path, project: bool) -> Result<ProjectSaveAction,
             if timeout.is_zero() {
                 break;
             }
-            if let Some(xml) = export_hierarchy(adb, timeout, project)?
+            if let Some(xml) = export_hierarchy(adb, timeout, project, native)?
                 && let Some(action) = project_save_action(&xml, frame)
             {
                 return Ok(action);
@@ -4694,16 +4705,29 @@ fn wait_for_project_save(adb: &Path, project: bool) -> Result<ProjectSaveAction,
     Err("После последнего действия Meitu не показала меню или кнопку сохранения.".into())
 }
 
+fn export_tap(
+    adb: &Path,
+    x: i32,
+    y: i32,
+    native: Option<&project_manual_meitu::NativeExport>,
+) -> Result<(), String> {
+    match native {
+        Some(native) => native.tap(x, y),
+        None => adb_tap_xy(adb, x, y),
+    }
+}
+
 fn start_project_export(
     adb: &Path,
     logs: &mut Vec<String>,
     project: bool,
     verify_editor: Option<&dyn Fn() -> Result<(), String>>,
+    native: Option<&project_manual_meitu::NativeExport>,
 ) -> Result<((i32, i32), bool), String> {
     if project {
         meitu_visual_trace::capture("export", 0, "before", "save-menu");
     }
-    let save_action = wait_for_project_save(adb, project);
+    let save_action = wait_for_project_save(adb, project, native);
     if project {
         meitu_visual_trace::capture("export", 1, "after", "save-menu");
     }
@@ -4718,7 +4742,7 @@ fn start_project_export(
             if let Some(verify) = verify_editor {
                 verify()?;
             }
-            let menu_result = adb_tap_xy(adb, x, y);
+            let menu_result = export_tap(adb, x, y, native);
             if project {
                 meitu_visual_trace::capture("export", 3, "after", "quick-menu");
             }
@@ -4731,9 +4755,12 @@ fn start_project_export(
                 if project {
                     check_project_runtime()?;
                 }
-                if let Some(xml) = export_hierarchy(adb, timeout, project)?
-                    && let Some(point) =
-                        meitu_control_point(&xml, QUICK_SAVE_LABELS, ANDROID_SCREEN)
+                if let Some(xml) = export_hierarchy(adb, timeout, project, native)?
+                    && let Some(point) = meitu_control_point(
+                        &xml,
+                        QUICK_SAVE_LABELS,
+                        native.map_or(ANDROID_SCREEN, |native| native.screen),
+                    )
                 {
                     // WSA can place this popup outside the photo editor window.
                     if project {
@@ -4747,7 +4774,7 @@ fn start_project_export(
                     if let Some(verify) = verify_editor {
                         verify()?;
                     }
-                    let quick_save_result = adb_tap_xy(adb, point.0, point.1);
+                    let quick_save_result = export_tap(adb, point.0, point.1, native);
                     if project {
                         meitu_visual_trace::capture("export", 5, "after", "quick-save");
                     }
@@ -4772,7 +4799,7 @@ fn start_project_export(
             if let Some(verify) = verify_editor {
                 verify()?;
             }
-            let save_result = adb_tap_xy(adb, point.0, point.1);
+            let save_result = export_tap(adb, point.0, point.1, native);
             if project {
                 meitu_visual_trace::capture("export", 3, "after", "save");
             }
@@ -4904,11 +4931,11 @@ fn save_project_scenario_photo(
     logs: &mut Vec<String>,
     project: bool,
 ) -> Result<String, String> {
-    export_scenario_photo(adb, logs, project, None, None)
+    export_scenario_photo(adb, logs, project, None, None, None)
 }
 
 fn export_template_diagnostic(adb: &Path, target: &Path) -> Result<(), String> {
-    export_scenario_photo(adb, &mut Vec::new(), true, Some(target), None).map(|_| ())
+    export_scenario_photo(adb, &mut Vec::new(), true, Some(target), None, None).map(|_| ())
 }
 
 fn export_scenario_photo(
@@ -4917,6 +4944,7 @@ fn export_scenario_photo(
     project: bool,
     diagnostic: Option<&Path>,
     verify_editor: Option<&dyn Fn() -> Result<(), String>>,
+    native: Option<&project_manual_meitu::NativeExport>,
 ) -> Result<String, String> {
     if project {
         let batch = project_batch().lock().map_err(|e| e.to_string())?;
@@ -4961,7 +4989,7 @@ fn export_scenario_photo(
             .map_err(|e| e.to_string())?
             .save_attempt = Some((worker::user(), before.clone()));
     }
-    let (save, mut confirmed) = start_project_export(adb, logs, project, verify_editor)?;
+    let (save, mut confirmed) = start_project_export(adb, logs, project, verify_editor, native)?;
     if project {
         meitu_visual_trace::capture("export", 6, "before", "wait-for-export");
     }
@@ -5153,9 +5181,12 @@ fn export_scenario_photo(
         }
         if current.is_none() && !confirmed && Instant::now() >= next_confirmation_check {
             next_confirmation_check = Instant::now() + Duration::from_secs(2);
-            if let Some(xml) =
-                export_hierarchy(adb, Duration::from_secs(COMMAND_TIMEOUT_SECS), project)?
-            {
+            if let Some(xml) = export_hierarchy(
+                adb,
+                Duration::from_secs(COMMAND_TIMEOUT_SECS),
+                project,
+                native,
+            )? {
                 let quick_save = [
                     "Быстрое сохранение",
                     "Quick Save",
@@ -5163,19 +5194,29 @@ fn export_scenario_photo(
                     "Сохранить в альбом",
                     "Save to album",
                 ];
-                let confirm =
-                    meitu_control_point(&xml, &quick_save, ANDROID_SCREEN).or_else(|| {
-                        (classify_macro_editor_ui(&xml) != MacroEditorUi::Ready)
-                            .then(|| meitu_control_point(&xml, &labels, ANDROID_SCREEN))
-                            .flatten()
-                    });
+                let confirm = meitu_control_point(
+                    &xml,
+                    &quick_save,
+                    native.map_or(ANDROID_SCREEN, |native| native.screen),
+                )
+                .or_else(|| {
+                    (classify_macro_editor_ui(&xml) != MacroEditorUi::Ready)
+                        .then(|| {
+                            meitu_control_point(
+                                &xml,
+                                &labels,
+                                native.map_or(ANDROID_SCREEN, |native| native.screen),
+                            )
+                        })
+                        .flatten()
+                });
                 if let Some((x, y)) = confirm
                     && (x, y) != save
                 {
                     if let Some(verify) = verify_editor {
                         verify()?;
                     }
-                    adb_tap_xy(adb, x, y)?;
+                    export_tap(adb, x, y, native)?;
                     confirmed = true;
                 }
             }

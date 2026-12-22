@@ -6,7 +6,6 @@ import { useEditorStore } from "@/store/useEditorStore";
 import {
   appliedTemplateChainSignature,
   canApplyProjectTemplateChain,
-  EMPTY_TEMPLATE_CHAIN,
   resolveProjectTemplateChain,
 } from "./projectTemplateModel";
 import { runProjectTemplates } from "./runProjectScenarios";
@@ -20,12 +19,9 @@ export function ProjectApplyAction() {
   const selectedIds = useEditorStore((state) => state.selectedPhotoIds);
   const isProcessing = useEditorStore((state) => state.isProcessing);
   const isUpdatingPhotos = useEditorStore((state) => state.isUpdatingPhotos);
-  const chain = useEditorStore(
-    (state) =>
-      (activePhotoId && state.recipes[activePhotoId]?.templateChain) || EMPTY_TEMPLATE_CHAIN
-  );
+  const chain = useEditorStore((state) => state.templateSelection);
   let chainAvailable = false;
-  if (chain.length) {
+  if (chain.length === 1) {
     try {
       resolveProjectTemplateChain(chain);
       chainAvailable = true;
@@ -52,10 +48,10 @@ export function ProjectApplyAction() {
           label={stopping ? "Остановить" : "Применить"}
           description={
             !chainAvailable
-              ? "Выберите доступные шаблоны"
+              ? "Выберите один доступный шаблон"
               : hasEligiblePhoto
-                ? "Применить выбранные шаблоны и сохранить результаты"
-                : "Шаблоны уже применены к выбранным фото"
+                ? "Применить выбранный шаблон и сохранить результаты"
+                : "Шаблон уже применён к выбранным фото"
           }
           variant={stopping ? "destructive" : "secondary"}
           accent="apricot"
@@ -71,7 +67,7 @@ export function ProjectApplyAction() {
             batchAbort.current = controller;
             setStarting(true);
             try {
-              await runProjectTemplates(activePhotoId, controller.signal);
+              await runProjectTemplates(activePhotoId, controller.signal, chain);
             } catch {
               // Processing errors are reported through the existing diagnostics.
             } finally {

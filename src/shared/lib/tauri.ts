@@ -304,6 +304,9 @@ export interface ProjectManualMeituRequest {
   photoId: string;
 }
 
+export const getProjectManualMeituSession = () =>
+  invoke<ProjectManualMeituRequest | null>("get_project_manual_meitu_session");
+
 export const openProjectManualMeitu = (request: ProjectManualMeituRequest) =>
   loggedInvoke<void>("open_project_manual_meitu", { request });
 

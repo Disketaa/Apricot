@@ -1,12 +1,12 @@
 import {
   closeProjectManualMeitu,
+  getProjectManualMeituSession,
   openProjectManualMeitu,
   projectManualMeituIsOpen,
   type ProjectManualMeituRequest,
   saveProjectManualMeitu,
 } from "@shared/lib/tauri";
-import { DESIGN_TOKENS } from "@shared/tokens/designTokens";
-import { StudioIconButton } from "@shared/ui";
+import { StudioButton, StudioConfirmDialog } from "@shared/ui";
 import { ExternalLink, LoaderCircle, Save, X } from "lucide-react";
 import { useCallback, useEffect, useRef, useState } from "react";
 
@@ -20,11 +20,15 @@ function describeError(error: unknown) {
 
 export function ProjectManualMeituAction() {
   const available = useEditorStore(
-    ({ project, activePhotoId, selectedPhotoIds, isProcessing, isUpdatingPhotos }) =>
-      Boolean(project && activePhotoId && selectedPhotoIds.includes(activePhotoId)) &&
+    ({ project, activePhotoId, photos, isProcessing, isUpdatingPhotos }) =>
+      Boolean(project && activePhotoId && photos.some((photo) => photo.id === activePhotoId)) &&
       !isProcessing &&
       !isUpdatingPhotos
   );
+  const [conflict, setConflict] = useState<{
+    existing: ProjectManualMeituRequest;
+    target: ProjectManualMeituRequest;
+  } | null>(null);
   const [session, setSession] = useState<ProjectManualMeituRequest | null>(null);
   const [operation, setOperation] = useState<"opening" | "saving" | "closing" | null>(null);
   const [error, setError] = useState("");
@@ -94,30 +98,67 @@ export function ProjectManualMeituAction() {
     };
   }, [discard, session]);
 
-  const open = async () => {
+  const open = async (replacement?: {
+    existing: ProjectManualMeituRequest;
+    target: ProjectManualMeituRequest;
+  }) => {
     if (busy.current || current.current) return;
     const state = useEditorStore.getState();
     const photoId = state.activePhotoId;
-    if (
-      !state.project ||
-      !photoId ||
-      !state.selectedPhotoIds.includes(photoId) ||
-      state.isProcessing ||
-      !state.beginPhotoUpdate([photoId])
-    )
+    if (!state.project || !photoId || state.isProcessing || !state.beginPhotoUpdate([photoId]))
       return;
 
     const request = { sessionId: crypto.randomUUID(), projectId: state.project.id, photoId };
+    if (
+      replacement &&
+      (replacement.target.projectId !== request.projectId ||
+        replacement.target.photoId !== request.photoId)
+    ) {
+      state.finishPhotoUpdate();
+      setConflict(null);
+      setError("Активное фото изменилось. Нажмите открыть ещё раз.");
+      return;
+    }
     current.current = request;
     busy.current = true;
     setError("");
     setOperation("opening");
     try {
+      let existing = await getProjectManualMeituSession();
+      if (existing && !(await projectManualMeituIsOpen(existing))) {
+        await closeProjectManualMeitu(existing);
+        existing = null;
+      }
+      if (existing) {
+        if (
+          existing.projectId === request.projectId &&
+          existing.photoId === request.photoId &&
+          !replacement
+        ) {
+          current.current = existing;
+          if (mounted.current) setSession(existing);
+          else {
+            busy.current = false;
+            void discard(existing);
+          }
+          return;
+        }
+        if (!replacement || replacement.existing.sessionId !== existing.sessionId) {
+          release(request);
+          if (mounted.current) setConflict({ existing, target: request });
+          return;
+        }
+        await closeProjectManualMeitu(existing);
+      }
+      if (mounted.current) setConflict(null);
       await openProjectManualMeitu(request);
       if (mounted.current) setSession(request);
     } catch (reason) {
       release(request);
-      if (mounted.current) setError(describeError(reason));
+      if (mounted.current) {
+        setOperation(null);
+        setError(describeError(reason));
+      }
     } finally {
       busy.current = false;
       if (mounted.current) setOperation(null);
@@ -148,44 +189,55 @@ export function ProjectManualMeituAction() {
   };
 
   return (
-    <div className="relative flex shrink-0 items-center gap-1">
-      {session ? (
-        <>
-          <StudioIconButton
-            icon={operation === "saving" ? LoaderCircle : Save}
-            label={operation === "saving" ? "Сохраняем в проект…" : "Сохранить из Meitu в проект"}
-            onClick={() => void save(session)}
-            disabled={operation !== null}
-            variant="ghost"
-          />
-          <StudioIconButton
-            icon={X}
-            label="Закрыть Meitu без сохранения в проект"
-            onClick={() => void discard(session)}
-            disabled={operation !== null}
-            variant="ghost"
-          />
-          <span className="sr-only" role="status">
-            Meitu открыт. Чтобы добавить результат в проект, сохраните его из Apricot.
-          </span>
-        </>
-      ) : (
-        <StudioIconButton
-          icon={operation === "opening" ? LoaderCircle : ExternalLink}
-          label={operation === "opening" ? "Открываем Meitu…" : "Открыть выбранное фото в Meitu"}
-          onClick={() => void open()}
-          disabled={!available || operation !== null}
-          variant="ghost"
+    <div className="flex min-w-0 flex-col gap-2">
+      {conflict && (
+        <StudioConfirmDialog
+          title="Закрыть предыдущее окно Meitu?"
+          description="Предыдущий ручной редактор будет принудительно закрыт без сохранения в проект. Несохранённые изменения могут быть потеряны."
+          confirmLabel="Закрыть и открыть фото"
+          busyLabel="Закрываем редактор..."
+          busy={operation !== null}
+          error={error || undefined}
+          onCancel={() => setConflict(null)}
+          onConfirm={() => void open(conflict)}
         />
       )}
       {error && (
-        <span
+        <p
           role="alert"
-          className="absolute right-0 bottom-full z-10 mb-2 w-max max-w-64 rounded-lg border border-red-400/20 px-3 py-2 text-xs text-red-300 shadow-lg"
-          style={{ backgroundColor: DESIGN_TOKENS.colors.panel }}
+          className="break-words rounded-lg border border-red-400/20 bg-red-400/10 px-3 py-2 text-xs text-red-300"
         >
           {error}
-        </span>
+        </p>
+      )}
+      {session ? (
+        <div className="flex items-center gap-2">
+          <StudioButton
+            icon={operation === "saving" ? LoaderCircle : Save}
+            label={operation === "saving" ? "Сохраняем..." : "Сохранить"}
+            onClick={() => void save(session)}
+            disabled={operation !== null}
+            variant="primary"
+          />
+          <StudioButton
+            icon={X}
+            label="Закрыть"
+            onClick={() => void discard(session)}
+            disabled={operation !== null}
+            variant="secondary"
+          />
+          <span className="sr-only" role="status">
+            Meitu открыт. Чтобы сохранить результат в проект, нажмите здесь в Apricot.
+          </span>
+        </div>
+      ) : (
+        <StudioButton
+          icon={operation === "opening" ? LoaderCircle : ExternalLink}
+          label={operation === "opening" ? "Открываем Meitu..." : "Открыть в Meitu"}
+          onClick={() => void open()}
+          disabled={!available || operation !== null}
+          variant="secondary"
+        />
       )}
     </div>
   );

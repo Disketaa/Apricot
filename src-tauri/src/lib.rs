@@ -67,6 +67,7 @@ pub fn run() {
             commands::bridge::set_meitu_visual_trace,
             commands::bridge::cancel_meitu_replay,
             commands::bridge::stop_meitu,
+            commands::bridge::project_manual_meitu::get_project_manual_meitu_session,
             commands::bridge::project_manual_meitu::open_project_manual_meitu,
             commands::bridge::project_manual_meitu::project_manual_meitu_is_open,
             commands::bridge::project_manual_meitu::save_project_manual_meitu,

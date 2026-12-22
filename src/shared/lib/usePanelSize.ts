@@ -1,4 +1,6 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+
+const COLLAPSE_DISTANCE = 40;
 
 export function usePanelSize(key: string, initial: number, min: number, available: number) {
   const [preferred, setPreferred] = useState(() => {
@@ -9,8 +11,26 @@ export function usePanelSize(key: string, initial: number, min: number, availabl
       return initial;
     }
   });
+  const [collapsed, setCollapsed] = useState(() => {
+    try {
+      return localStorage.getItem(`${key}:collapsed`) === "true";
+    } catch {
+      return false;
+    }
+  });
+  const [dragging, setIsDragging] = useState(false);
+  const [dragSize, setDragSize] = useState<number | null>(null);
+  const restoreSize = useRef<number | null>(null);
   const max = Math.max(min, available);
-  const size = Math.max(min, Math.min(preferred, max));
+  const expandedSize = Math.max(min, Math.min(preferred, max));
+  const previewCollapsed = dragging && dragSize !== null && dragSize <= min - COLLAPSE_DISTANCE;
+  const hidden = collapsed || previewCollapsed;
+  const size = hidden ? 0 : expandedSize;
+  const transitionDuration = dragging && (dragSize === null || dragSize > min) ? "0ms" : "220ms";
+  const setDragging = (next: boolean) => {
+    setIsDragging(next);
+    if (!next) setDragSize(null);
+  };
   const setSize = (value: number) => {
     const next = Math.max(min, Math.min(Math.round(value / 4) * 4, max));
     setPreferred(next);
@@ -20,7 +40,55 @@ export function usePanelSize(key: string, initial: number, min: number, availabl
       /* Storage is optional. */
     }
   };
-  return { size, setSize, min, max };
+  const changeCollapsed = (next: boolean) => {
+    setCollapsed(next);
+    try {
+      localStorage.setItem(`${key}:collapsed`, String(next));
+    } catch {
+      /* Storage is optional. */
+    }
+  };
+  const finishResize = (value: number, initialSize: number) => {
+    if (value <= min - COLLAPSE_DISTANCE) {
+      restoreSize.current = initialSize;
+      try {
+        localStorage.setItem(key, String(initialSize));
+      } catch {
+        /* Storage is optional. */
+      }
+      changeCollapsed(true);
+    } else {
+      setSize(value);
+    }
+    setDragging(false);
+  };
+  return {
+    size,
+    expandedSize,
+    setSize,
+    min,
+    max,
+    collapsed: hidden,
+    dragging,
+    transitionDuration,
+    previewResize: (value: number) => {
+      setDragSize(value);
+      setSize(value);
+    },
+    setDragging,
+    finishResize,
+    expand: () => {
+      if (restoreSize.current !== null) {
+        setSize(restoreSize.current);
+        restoreSize.current = null;
+      }
+      changeCollapsed(false);
+    },
+    collapse: () => {
+      restoreSize.current = expandedSize;
+      changeCollapsed(true);
+    },
+  };
 }
 
 export function useWindowSize() {

@@ -243,11 +243,14 @@ fn prepare_photo(
         format!("{}/Pictures/Apricot", worker::storage())
     };
     let remote = format!("{remote_dir}/{file}");
-    let stage = (worker_id != 0).then(|| format!("/data/local/tmp/{file}"));
+    // The WSA sync service may reject emulated storage writes even when shell can write.
+    // Manual native editing uses the same temporary transfer route without root.
+    let stage =
+        (worker_id != 0 || (!project && strict_media)).then(|| format!("/data/local/tmp/{file}"));
     // The durable media duty is recorded before push/scan can be interrupted.
     // The existing orphan sweep owns surviving backing files; normal teardown
     // removes exact staged paths in a coordinated batch. Never clean here.
-    if project && strict_media {
+    if strict_media {
         let canonical = storage_hygiene::canonical_apricot_input_path(user, &remote)
             .ok_or("Meitu: input path outside the owned staging area")?;
         record_pending_media_cleanup(&canonical, user)?;
@@ -273,16 +276,17 @@ fn prepare_photo(
         let copied = match pushed_ok {
             Err(error) => Err(error),
             Ok(()) => budget.check().and_then(|remaining| {
-                shell_success(&storage_shell(
-                    adb,
-                    &format!(
+                let script = if worker_id == 0 {
+                    format!("cp -- {stage} {remote}")
+                } else {
+                    format!(
                         "cp -- {stage} {remote} && chown 1023:1023 {remote} && chmod 664 {remote}"
-                    ),
-                    remaining,
-                ))
+                    )
+                };
+                shell_success(&storage_shell(adb, &script, remaining))
             }),
         };
-        // Always release the exact secondary-profile transfer artifact, even
+        // Always release the exact transfer artifact, even
         // after cancellation. Reuse the existing bounded removal command.
         let removed = super::remove_android_file(adb, &stage);
         copied?;
