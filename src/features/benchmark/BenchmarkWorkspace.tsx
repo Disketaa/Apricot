@@ -2,7 +2,7 @@ import {
   type BenchmarkChoice,
   BenchmarkChoicePicker,
 } from "@features/benchmark/BenchmarkChoicePicker";
-import { MAX_TEMPLATE_WORKERS, resolveBenchmarkInputs } from "@features/benchmark/benchmarkInputs";
+import { resolveBenchmarkInputs } from "@features/benchmark/benchmarkInputs";
 import {
   type BenchmarkRunResult,
   type BenchmarkTarget,
@@ -13,12 +13,10 @@ import { MACRO_ICONS, resolveMacroAppearance } from "@features/macro-appearance/
 import { loadMacros } from "@features/meitu/macroModel";
 import { Area } from "@features/meitu/WaitEditor";
 import type { MeituTemplateBinding } from "@features/meitu-templates/templateBindings";
-import { WORKER_ANIMALS } from "@features/project-macros/ProjectApplyAction";
 import {
   type BenchmarkTelemetry,
   getBenchmarkPreviewFrame,
   getMacroReferencePhoto,
-  MAX_MEITU_WORKERS,
   type MeituBenchmarkInputs,
   pickMeituBenchmarkInputs,
   pickPhotos,
@@ -41,34 +39,16 @@ import { useEffect, useRef, useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
 
-const WORKERS_STORAGE_KEY = "apricot.benchmarkWorkers";
 const MODE_ENTRY =
   "motion-safe:animate-[screen-enter_180ms_ease-out_both] motion-safe:translate-y-0 motion-safe:transition-[translate] motion-safe:duration-180 motion-safe:ease-out motion-safe:starting:translate-y-1";
 type BenchmarkMode = "scenarios" | "templates" | "templateMacro";
 const BENCHMARK_MODES: { value: BenchmarkMode; label: string }[] = [
   { value: "scenarios", label: "Сценарии" },
   { value: "templates", label: "Шаблоны" },
-  { value: "templateMacro", label: "Шаблон через сценарий (параллельно)" },
+  { value: "templateMacro", label: "Шаблон через сценарий" },
 ];
 // Actual Android frame aspect ratio of the Meitu worker display.
 const FRAME_ASPECT = "aspect-[374/806]";
-
-const loadWorkerCount = (): number => {
-  try {
-    const stored = Number(localStorage.getItem(WORKERS_STORAGE_KEY));
-    return Number.isInteger(stored) && stored >= 1 && stored <= MAX_MEITU_WORKERS ? stored : 1;
-  } catch {
-    return 1;
-  }
-};
-
-const saveWorkerCount = (value: number): void => {
-  try {
-    localStorage.setItem(WORKERS_STORAGE_KEY, String(value));
-  } catch {
-    // Storage unavailable — the value stays in memory only.
-  }
-};
 
 const referenceFileName = (path: string): string => {
   const normalized = path.split("\\").join("/");
@@ -117,17 +97,8 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
   const [referencePath, setReferencePath] = useState<string | null>(null);
   const [extraSourcePaths, setExtraSourcePaths] = useState<string[]>([]);
   const [referenceError, setReferenceError] = useState("");
-  const [scenarioWorkers, setScenarioWorkers] = useState(loadWorkerCount);
-  const [templateWorkers, setTemplateWorkers] = useState(1);
-  const [templateMacroWorkers, setTemplateMacroWorkers] = useState(1);
-  const workerCount = templateMode
-    ? templateWorkers
-    : templateMacroMode
-      ? templateMacroWorkers
-      : scenarioWorkers;
   const [photoCount, setPhotoCount] = useState(1);
   const [running, setRunning] = useState(false);
-  const [activeWorkers, setActiveWorkers] = useState(0);
   const [workerStates, setWorkerStates] = useState<BenchmarkWorkerState[]>([]);
   const [summary, setSummary] = useState("");
   const [report, setReport] = useState("");
@@ -135,7 +106,7 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
   const [monitoring, setMonitoring] = useState(true);
   const [telemetry, setTelemetry] = useState<BenchmarkTelemetry | null>(null);
   const [runKey, setRunKey] = useState(0);
-  const [enlargedWorker, setEnlargedWorker] = useState<number | null>(null);
+  const [enlarged, setEnlarged] = useState(false);
   const abortRef = useRef<AbortController | null>(null);
   // Tile canvases by worker index: the lightbox mirrors the tile's canvas so
   // each worker keeps exactly one outstanding preview request.
@@ -176,17 +147,14 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
     setReport("");
     setCopyStatus("");
     setTelemetry(null);
-    setActiveWorkers(0);
-    setWorkerStates([]);
-    setEnlargedWorker(null);
     setRunKey((key) => key + 1);
     void runBenchmark(
       target,
       inputPaths,
-      templateMode && (!applyTemplate || distinct) ? 1 : workerCount,
+      1,
       distinct ? 4 : templateMode && !applyTemplate ? 1 : photoCount,
       controller.signal,
-      setActiveWorkers,
+      () => undefined,
       setWorkerStates,
       monitoring,
       setTelemetry,
@@ -225,7 +193,6 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
           void releaseMeituBenchmarkInputs(distinct.selectionId, "").catch(() => undefined);
         }
         setRunning(false);
-        setActiveWorkers(0);
       });
   };
 
@@ -250,10 +217,6 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
       () => setReferenceError("Не удалось выбрать фото.")
     );
   };
-
-  useEffect(() => {
-    saveWorkerCount(scenarioWorkers);
-  }, [scenarioWorkers]);
 
   useEffect(() => {
     let active = true;
@@ -304,7 +267,6 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
     ) &&
     !processing &&
     !running;
-  const previewWorkerCount = workerCount;
   const controlsDisabled = processing || running;
   const referenceSrc = referencePath ? convertFileSrc(referencePath) : null;
   const modeSummary = showingRun ? summary : "";
@@ -313,22 +275,20 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
     modeSummary ||
     (templateMode
       ? running
-        ? `Фото обработано: ${workerStates.reduce((sum, state) => sum + state.completedPhotos, 0)} · активных воркеров ${activeWorkers}`
+        ? `Фото обработано: ${workerStates.reduce((sum, state) => sum + state.completedPhotos, 0)}`
         : !referencePath
           ? referenceError
             ? "Нет эталонного фото. Добавьте его в «Сценариях»."
             : "Загрузка эталонного фото…"
           : "Каждый запуск использует одно и то же эталонное фото. «Только найти» выполняется один раз."
       : running
-        ? `Фото: ${workerStates.reduce((sum, state) => sum + state.completedPhotos, 0)} / ${photoCount} · активных воркеров ${activeWorkers} из ${workerCount}`
+        ? `Фото: ${workerStates.reduce((sum, state) => sum + state.completedPhotos, 0)} / ${photoCount}`
         : "Ожидание запуска");
   const statusText =
     !templateMode && showingRun && telemetry
       ? `${shortStatus} · ${formatTelemetry(telemetry)}`
       : shortStatus;
   const copyText = fullReport || modeSummary || referenceError || (running ? statusText : "");
-  const workerAnimal = WORKER_ANIMALS[previewWorkerCount - 1] ?? WORKER_ANIMALS[0];
-  const WorkerIcon = workerAnimal.icon;
   const templateChoices: BenchmarkChoice[] = templates.map((template) => ({
     id: template.id,
     name: template.meituName,
@@ -366,10 +326,10 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
             </h1>
             <p className="mt-2 text-sm text-white/45">
               {templateMode
-                ? "Примените шаблон к серии фото в нескольких профилях Meitu."
+                ? "Примените шаблон к серии фото в профиле Meitu."
                 : templateMacroMode
                   ? "На тапе выбора шаблона задайте «До результата» и выделите область внутри фото."
-                  : "Выберите сценарий и запустите замер на эталонном фото с несколькими профилями Meitu."}
+                  : "Выберите сценарий и запустите замер на эталонном фото."}
             </p>
           </div>
         </div>
@@ -379,7 +339,7 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
             value={mode}
             disabled={controlsDisabled}
             onChange={(next) => {
-              setEnlargedWorker(null);
+              setEnlarged(false);
               setMode(next);
             }}
           />
@@ -431,7 +391,7 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
                 />
                 {distinctInputs && (
                   <StudioButton
-                    label="Тест: 4 выбранных JPEG · 1 воркер"
+                    label="Тест: 4 выбранных JPEG"
                     variant="secondary"
                     disabled={controlsDisabled || pickingDistinct || !selectedTemplate}
                     onClick={() => start(true, distinctInputs)}
@@ -447,7 +407,7 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
                   variant="text"
                   disabled={controlsDisabled}
                   onClick={() => {
-                    setEnlargedWorker(null);
+                    setEnlarged(false);
                     setMode("scenarios");
                   }}
                 />
@@ -522,39 +482,6 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
 
         <div className="flex flex-wrap items-center gap-x-3 gap-y-2 border-t border-white/[0.08] px-6 py-4">
           <div className="flex shrink-0 flex-wrap items-center gap-2">
-            <div className="flex items-center gap-2">
-              <div className="px-1">
-                <StudioKnob
-                  label="Воркеры"
-                  value={previewWorkerCount}
-                  min={1}
-                  max={
-                    templateMode ? MAX_TEMPLATE_WORKERS : templateMacroMode ? 2 : MAX_MEITU_WORKERS
-                  }
-                  step={1}
-                  disabled={controlsDisabled}
-                  inline={{
-                    icon: (
-                      <WorkerIcon
-                        size={16}
-                        strokeWidth={1.5}
-                        color={workerAnimal.color}
-                        aria-hidden="true"
-                      />
-                    ),
-                    text: String(previewWorkerCount),
-                    title: "Воркеры: тяните вверх или вниз",
-                  }}
-                  onChange={
-                    templateMode
-                      ? setTemplateWorkers
-                      : templateMacroMode
-                        ? setTemplateMacroWorkers
-                        : setScenarioWorkers
-                  }
-                />
-              </div>
-            </div>
             <div className="flex items-center gap-2">
               <div className="px-1">
                 <StudioKnob
@@ -642,7 +569,7 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
       >
         <div className="flex flex-wrap items-center justify-between gap-x-4 gap-y-2">
           <h2 id="benchmark-worker-preview" className="text-sm font-medium text-white/90">
-            Превью воркеров
+            Превью
           </h2>
           {!templateMode ? (
             <div className="w-44 max-w-full">
@@ -654,42 +581,31 @@ export function BenchmarkWorkspace({ templates }: { templates: MeituTemplateBind
             </div>
           ) : null}
         </div>
-        <div className="mt-4 grid grid-cols-[repeat(auto-fill,minmax(min(100%,11rem),1fr))] gap-3">
-          {Array.from({ length: workerCount }, (_, index) => {
-            const visible = index < previewWorkerCount;
-            const state =
-              showingRun && visible
-                ? workerStates.find((item) => item.worker === index)
-                : undefined;
-            return (
-              <div key={`${runKey}-${index}`} hidden={!visible} className="min-w-0">
-                <WorkerPreview
-                  index={index + 1}
-                  worker={index}
-                  running={visible && running}
-                  monitoring={monitoring}
-                  showFrame={showingRun && visible}
-                  state={state}
-                  registerCanvas={(canvas) => {
-                    if (canvas) previewCanvases.current.set(index, canvas);
-                    else previewCanvases.current.delete(index);
-                  }}
-                  onEnlarge={() => {
-                    if (showingRun) setEnlargedWorker(index);
-                  }}
-                />
-              </div>
-            );
-          })}
+        <div className="mt-4 flex justify-center">
+          <div key={runKey} className="w-full max-w-72">
+            <WorkerPreview
+              worker={0}
+              running={running}
+              monitoring={monitoring}
+              showFrame={showingRun}
+              state={showingRun ? workerStates.find((item) => item.worker === 0) : undefined}
+              registerCanvas={(canvas) => {
+                if (canvas) previewCanvases.current.set(0, canvas);
+                else previewCanvases.current.delete(0);
+              }}
+              onEnlarge={() => {
+                if (showingRun) setEnlarged(true);
+              }}
+            />
+          </div>
         </div>
       </section>
 
-      {enlargedWorker !== null ? (
+      {enlarged ? (
         <PreviewLightbox
-          index={enlargedWorker + 1}
-          sourceCanvas={previewCanvases.current.get(enlargedWorker) ?? null}
-          state={workerStates.find((item) => item.worker === enlargedWorker)}
-          onClose={() => setEnlargedWorker(null)}
+          sourceCanvas={previewCanvases.current.get(0) ?? null}
+          state={workerStates.find((item) => item.worker === 0)}
+          onClose={() => setEnlarged(false)}
         />
       ) : null}
     </div>
@@ -797,7 +713,6 @@ function useWorkerFramePolling(worker: number, active: boolean) {
 }
 
 function WorkerPreview({
-  index,
   worker,
   running,
   monitoring,
@@ -806,7 +721,6 @@ function WorkerPreview({
   onEnlarge,
   registerCanvas,
 }: {
-  index: number;
   worker: number;
   running: boolean;
   monitoring: boolean;
@@ -856,9 +770,6 @@ function WorkerPreview({
             <Smartphone size={28} strokeWidth={1.5} />
           </div>
         ) : null}
-        <span className="absolute top-2 left-2 rounded-full bg-black/60 px-2 py-0.5 text-[11px] font-medium text-white/80 tabular-nums">
-          {`Воркер ${index}`}
-        </span>
         {state ? (
           <span
             className={`absolute bottom-2 left-2 rounded-full bg-black/60 px-2 py-0.5 text-[11px] text-white/80 ${
@@ -901,12 +812,10 @@ function WorkerPreview({
 }
 
 function PreviewLightbox({
-  index,
   sourceCanvas,
   state,
   onClose,
 }: {
-  index: number;
   sourceCanvas: HTMLCanvasElement | null;
   state: BenchmarkWorkerState | undefined;
   onClose: () => void;
@@ -944,11 +853,11 @@ function PreviewLightbox({
     <div
       className="fixed inset-0 z-50 flex flex-col items-center justify-center gap-4 bg-black/80 p-8"
       role="dialog"
-      aria-label={`Превью воркера ${index}`}
+      aria-label="Увеличенное превью"
       onClick={onClose}
     >
       <div className="flex items-center gap-3 text-sm text-white/80">
-        <span className="font-medium tabular-nums">{`Воркер ${index}`}</span>
+        <span className="font-medium">Превью</span>
         {state ? <span>{workerStageLabel(state)}</span> : null}
         <StudioIconButton icon={X} label="Закрыть" variant="ghost" onClick={onClose} />
       </div>
