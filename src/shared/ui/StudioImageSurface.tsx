@@ -305,9 +305,7 @@ export const StudioImageSurface: React.FC<{
                   top: `${imageRect.top + point.y2 * imageRect.height}%`,
                   animationDelay: `${point.playbackState === "active" ? (point.delayMs ?? 0) + (point.durationMs ?? 0) : 0}ms`,
                 }}
-                className={`studio-gesture-point pointer-events-none absolute h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full ring-1 ring-[#FB9F3A] ${
-                  highlighted ? "bg-[#FB9F3A]" : "bg-[#FB9F3A]"
-                } ${point.disabled ? "opacity-40" : ""}`}
+                className={`studio-gesture-point pointer-events-none absolute h-2 w-2 -translate-x-1/2 -translate-y-1/2 rounded-full ring-1 ring-[#FB9F3A] bg-[#FB9F3A] ${point.disabled ? "opacity-40" : ""}`}
               />
             )}
           </React.Fragment>

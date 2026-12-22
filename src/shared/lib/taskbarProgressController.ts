@@ -10,8 +10,6 @@ import {
 
 const singletonRegistry = createActivityRegistry();
 
-export const taskbarActivities: ActivityRegistry = singletonRegistry;
-
 function toProgressBarState(state: TaskbarProgressState): ProgressBarState | null {
   switch (state.status) {
     case "none":

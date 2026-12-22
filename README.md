@@ -1,5 +1,16 @@
-# Tauri + React + Typescript
-This template should help get you started developing with Tauri, React and Typescript in Vite.
+# Apricot
 
-## Recommended IDE Setup
-- [VS Code](https://code.visualstudio.com/) + [Tauri](https://marketplace.visualstudio.com/items?itemName=tauri-apps.tauri-vscode) + [rust-analyzer](https://marketplace.visualstudio.com/items?itemName=rust-lang.rust-analyzer)
+Apricot is a non-destructive photo editor. The frontend uses React, TypeScript and Vite; the desktop backend uses Tauri and Rust. Each frame stores its edits as a JSON adjustment recipe, leaving original photos unchanged.
+
+## Development
+
+```bash
+npm install
+npm run dev
+```
+
+## Desktop app
+
+```bash
+npm run tauri dev
+```
