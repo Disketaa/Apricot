@@ -23,14 +23,10 @@ use crate::commands::{
 };
 
 const STAGE_TIMEOUT: Duration = Duration::from_secs(8);
+const MAX_BASELINE_MEASUREMENTS: usize = 3;
 const IO_TIMEOUT: Duration = Duration::from_secs(3);
 const POLL_INTERVAL: Duration = Duration::from_millis(120);
 const NAVIGATION_TAP_INTERVAL: Duration = Duration::from_millis(100);
-// Keep the existing pre-apply budget. Navigation uses its own stage budget below.
-fn hierarchy_budget(remaining: Duration) -> Option<Duration> {
-    (remaining >= IO_TIMEOUT).then_some(IO_TIMEOUT)
-}
-
 // A navigation read now uses a persistent helper. Use the existing stage's
 // remainder rather than reserving three seconds for a fresh Android process.
 fn navigation_hierarchy_budget(remaining: Duration) -> Option<Duration> {
@@ -236,28 +232,42 @@ impl Probe<'_> {
         Ok(xml)
     }
 
-    fn wait_for<T>(
+    fn resolve_card_for_baseline(
         &self,
-        stage: &str,
-        mut inspect: impl FnMut(&str) -> Result<T, MatchError>,
-    ) -> Result<T, String> {
-        let start = Instant::now();
+        title: &str,
+        deadline: Instant,
+        last_xml: &mut Option<(String, Instant)>,
+    ) -> Result<TemplateCard, String> {
         let mut last_match = None;
-        let failed = |detail: &str| format!("Meitu, {stage}, display {}: {detail}", self.target.0);
+        let failed = |detail: &str| {
+            format!(
+                "Meitu, повторная проверка перед тапом, display {}: {detail}",
+                self.target.0
+            )
+        };
         loop {
-            let remaining = STAGE_TIMEOUT.saturating_sub(start.elapsed());
-            let Some(timeout) = hierarchy_budget(remaining) else {
+            if Instant::now() >= deadline {
                 let detail = last_match.as_ref().map_or_else(
-                    || "Подтверждённый элемент не появился".into(),
+                    || "Исчерпан общий бюджет проверки до тапа".into(),
                     error_description,
                 );
                 return Err(failed(&detail));
-            };
+            }
             let xml = self
-                .hierarchy(timeout)
+                .hierarchy_with_deadline(IO_TIMEOUT, Some(deadline))
                 .map_err(|error| failed(&hierarchy_read_failure(last_match.as_ref(), &error)))?;
-            match inspect(&xml) {
-                Ok(result) => return Ok(result),
+            let card = find_template_card_for_apply(&xml, title);
+            *last_xml = Some((xml, Instant::now()));
+            match card {
+                Ok(card) if Instant::now() < deadline => {
+                    let [l, t, r, b] = card.bounds;
+                    let [fl, ft, fr, fb] = EDITOR_FRAME;
+                    if l < fl || t < ft || r > fr || b > fb {
+                        return Err(failed("Карточка выходит за границы виртуального дисплея"));
+                    }
+                    return Ok(card);
+                }
+                Ok(_) => return Err(failed("Исчерпан общий бюджет проверки до тапа")),
                 Err(error)
                     if matches!(
                         error,
@@ -271,7 +281,7 @@ impl Probe<'_> {
                 }
                 Err(error) => return Err(failed(&error_description(&error))),
             }
-            thread::sleep(POLL_INTERVAL.min(STAGE_TIMEOUT.saturating_sub(start.elapsed())));
+            thread::sleep(POLL_INTERVAL.min(deadline.saturating_duration_since(Instant::now())));
         }
     }
 
@@ -885,6 +895,16 @@ impl Probe<'_> {
         let bytes = serde_json::to_vec_pretty(&metadata).map_err(|error| error.to_string())?;
         std::fs::write(directory.join("metadata.json"), bytes).map_err(|error| error.to_string())
     }
+    fn pre_tap_failure(&self, last_xml: Option<&(String, Instant)>, error: String) -> String {
+        let Some(job) = &self.diagnostic else {
+            return error;
+        };
+        let directory = job.directory.with_extension("card-baseline.navigation");
+        match self.save_navigation_failure(job, "card-baseline", last_xml, &error) {
+            Ok(()) => format!("{error} Диагностика: {}", directory.display()),
+            Err(failure) => format!("{error} Диагностика ({}): {failure}", directory.display()),
+        }
+    }
     fn save_effect_failure(
         &self,
         job: &DiagnosticJob,
@@ -998,86 +1018,167 @@ impl Probe<'_> {
         competitors: &[SampledReference],
         frame_cursor: u64,
     ) -> Result<TemplateApplication, String> {
-        let find = |xml: &str| find_template_card_for_apply(xml, title);
         let matching = |card: &TemplateCard, candidate: &TemplateCard| {
             card.bounds == candidate.bounds && !candidate.applied && !candidate.processing
         };
-        // The carousel snapshot already passed the strict apply selector.
-        // Revalidate against a fresh hierarchy after measuring the baseline.
         if card.applied || card.processing {
-            return Err("Шаблон уже применяется или применён. Экспорт не запущен".into());
+            return Err("Шаблон уже применён или занят. Экспорт не запущен".into());
         }
         let baseline_started = Instant::now();
-        let mut cache = ObservationFrame::default();
-        let mut pre_frames = FrameEvidence::default();
-        let mut pre: Option<(FrameObservation, PhotoSample)> = None;
-        let mut roi = None;
-        let mut checked_competitors_at = None;
-        let (baseline_roi, baseline_sample, diagnostic_baseline) = loop {
-            if baseline_started.elapsed() >= STAGE_TIMEOUT {
-                return Err(format!(
-                    "Стабильный кадр эталона до тапа не подтверждён ({pre_frames:?}). Экспорт не запущен"
-                ));
+        let deadline = baseline_started + STAGE_TIMEOUT;
+        let mut last_xml = None;
+        let remaining = || deadline.saturating_duration_since(Instant::now());
+        let check_deadline = || {
+            if remaining().is_zero() {
+                Err("Исчерпан общий бюджет проверки до тапа. Экспорт не запущен".to_string())
+            } else {
+                Ok(())
             }
-            if let Some((observed, frame)) =
-                self.observe_frame(frame_cursor, &mut pre_frames, &mut cache)?
-            {
-                let area = match roi {
-                    Some(area) => area,
-                    None => {
-                        let (area, score) =
-                            reference_pose(&frame.rgba, card.bounds[1] as usize, source).map_err(
-                                |error| format!("{error} ({pre_frames:?}). Экспорт не запущен"),
-                            )?;
-                        pre_frames.score = Some(score);
-                        roi = Some(area);
-                        area
-                    }
-                };
-                if !competitors.is_empty() && checked_competitors_at != Some(observed.sequence) {
-                    reject_competing_pose(&frame.rgba, card.bounds[1] as usize, competitors)?;
-                    checked_competitors_at = Some(observed.sequence);
-                }
-                let sample = display_photo_sample(&frame.rgba, area);
-                if let Some((prior, pixels)) = &pre {
-                    let pair_delta = delta(pixels, &sample);
-                    pre_frames.last_delta = Some(pair_delta);
-                    if observed.stable_with(*prior) && pair_delta <= MAX_STABILITY_DELTA {
-                        break (
-                            area,
-                            sample,
-                            self.diagnostic
-                                .as_ref()
-                                .map(|_| frame.diagnostic(baseline_started, None)),
-                        );
-                    }
-                }
-                pre = Some((observed, sample));
-            }
-            thread::sleep(Duration::from_millis(120));
         };
-        let latest = self.wait_for("Повторная проверка перед тапом", find)?;
-        if !matching(card, &latest) {
-            return Err("Карточка изменилась во время измерения. Экспорт не запущен".into());
-        }
+        let prepared = (|| {
+            // Every candidate, including the first, comes from the exact scoped selector.
+            let mut candidate = self.resolve_card_for_baseline(title, deadline, &mut last_xml)?;
+            let mut after = frame_cursor;
+            for attempt in 1..=MAX_BASELINE_MEASUREMENTS {
+                check_deadline()?;
+                if candidate.applied || candidate.processing {
+                    return Err("Шаблон уже применён или занят. Экспорт не запущен".into());
+                }
+                let mut cache = ObservationFrame::default();
+                let mut pre_frames = FrameEvidence::default();
+                let mut pre: Option<(FrameObservation, PhotoSample)> = None;
+                let mut roi = None;
+                let mut checked_competitors_at = None;
+                let (baseline_roi, baseline_sample, diagnostic_baseline) = loop {
+                    let timeout_error = |frames| {
+                        format!(
+                            "Стабильный кадр эталона до тапа не подтверждён ({frames:?}). Экспорт не запущен"
+                        )
+                    };
+                    if remaining().is_zero() {
+                        return Err(timeout_error(&pre_frames));
+                    }
+                    let observed_frame = self.observe_frame(after, &mut pre_frames, &mut cache)?;
+                    if remaining().is_zero() {
+                        return Err(timeout_error(&pre_frames));
+                    }
+                    if let Some((observed, frame)) = observed_frame {
+                        let area = match roi {
+                            Some(area) => area,
+                            None => {
+                                let (area, score) = reference_pose(
+                                    &frame.rgba,
+                                    candidate.bounds[1] as usize,
+                                    source,
+                                )
+                                .map_err(|error| {
+                                    format!("{error} ({pre_frames:?}). Экспорт не запущен")
+                                })?;
+                                pre_frames.score = Some(score);
+                                roi = Some(area);
+                                area
+                            }
+                        };
+                        if !competitors.is_empty()
+                            && checked_competitors_at != Some(observed.sequence)
+                        {
+                            reject_competing_pose(
+                                &frame.rgba,
+                                candidate.bounds[1] as usize,
+                                competitors,
+                            )?;
+                            checked_competitors_at = Some(observed.sequence);
+                        }
+                        let sample = display_photo_sample(&frame.rgba, area);
+                        if let Some((prior, pixels)) = &pre {
+                            let pair_delta = delta(pixels, &sample);
+                            pre_frames.last_delta = Some(pair_delta);
+                            if observed.stable_with(*prior) && pair_delta <= MAX_STABILITY_DELTA {
+                                break (
+                                    area,
+                                    sample,
+                                    self.diagnostic
+                                        .as_ref()
+                                        .map(|_| frame.diagnostic(baseline_started, None)),
+                                );
+                            }
+                        }
+                        pre = Some((observed, sample));
+                    }
+                    thread::sleep(POLL_INTERVAL.min(remaining()));
+                };
+                let latest = self.resolve_card_for_baseline(title, deadline, &mut last_xml)?;
+                if matching(&candidate, &latest) {
+                    // Preserve the acquisition fence for post-tap evidence, not the timestamp
+                    // of a buffer read after the action.
+                    check_deadline()?;
+                    let before_tap = project_frame_baseline()?;
+                    check_deadline()?;
+                    return Ok((
+                        latest,
+                        baseline_roi,
+                        baseline_sample,
+                        diagnostic_baseline,
+                        before_tap,
+                        cache,
+                        pre_frames,
+                    ));
+                }
+                let reason = if latest.applied {
+                    "already-applied"
+                } else if latest.processing {
+                    "processing"
+                } else {
+                    "bounds-changed"
+                };
+                let retry = !latest.applied
+                    && !latest.processing
+                    && attempt < MAX_BASELINE_MEASUREMENTS
+                    && !remaining().is_zero();
+                eprintln!(
+                    "[template.card.retry] display_id={} reason={reason} previous_bounds={:?} new_bounds={:?} attempt={attempt} elapsed_ms={} retry={retry}",
+                    self.target.0,
+                    candidate.bounds,
+                    latest.bounds,
+                    baseline_started.elapsed().as_millis(),
+                );
+                if !retry {
+                    break;
+                }
+                candidate = latest;
+                // On retries do not measure cached pixels from before this card resolution.
+                check_deadline()?;
+                after = frame_cursor.max(project_frame_baseline()?);
+                check_deadline()?;
+            }
+            Err("Карточка изменилась во время измерения. Экспорт не запущен".into())
+        })();
+        let (
+            latest,
+            baseline_roi,
+            baseline_sample,
+            diagnostic_baseline,
+            before_tap,
+            mut cache,
+            pre_frames,
+        ) = prepared.map_err(|error: String| self.pre_tap_failure(last_xml.as_ref(), error))?;
         let [l, t, r, b] = latest.bounds;
         let baseline_ms = baseline_started.elapsed().as_millis() as u64;
-        // Compare with the ImageReader acquisition cursor before dispatch,
-        // never the host timestamp of a buffer read after the action.
-        let before_tap = project_frame_baseline()?;
         eprintln!(
             "[template.frames] display_id={} stage=pre elapsed_ms={baseline_ms} {pre_frames:?}",
             self.target.0
         );
-        let command_sent = self.tap_control(
-            "Применить шаблон",
-            Control {
-                bounds: latest.bounds,
-                tap: [l + (r - l) / 2, t + (b - t) / 2],
-            },
-            IO_TIMEOUT,
-            None,
-        )?;
+        let command_sent = self
+            .tap_control(
+                "Применить шаблон",
+                Control {
+                    bounds: latest.bounds,
+                    tap: [l + (r - l) / 2, t + (b - t) / 2],
+                },
+                IO_TIMEOUT,
+                Some(deadline),
+            )
+            .map_err(|error| self.pre_tap_failure(last_xml.as_ref(), error))?;
         // Fresh, display-scoped hierarchy: require the actual overlay inside
         // the exact re-resolved card, never selected text or an adjacent card.
         let marker_ms = self.wait_for_applied_marker(title, latest.bounds)?;
@@ -1816,13 +1917,6 @@ mod tests {
         let error = Some(&MatchError::UnsupportedLayout);
         assert_eq!(navigation_failure_state(error, Some(panel)), "retouch-panel-without-confirmed-carousel");
         assert_eq!(navigation_failure_state(error, Some("<hierarchy></hierarchy>")), "carousel-unconfirmed-and-retouch-panel-absent");
-    }
-
-    #[test]
-    fn final_partial_budget_cannot_start_another_hierarchy() {
-        assert_eq!(hierarchy_budget(Duration::from_millis(643)), None);
-        assert_eq!(hierarchy_budget(IO_TIMEOUT), Some(IO_TIMEOUT));
-        assert_eq!(hierarchy_budget(STAGE_TIMEOUT), Some(IO_TIMEOUT));
     }
 
     #[test]
