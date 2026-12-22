@@ -44,22 +44,15 @@ export const Titlebar: React.FC = () => {
     };
   }, []);
 
-  const dragSide = (children: React.ReactNode, align: "start" | "end") => (
-    <div className={`flex min-w-0 ${align === "end" ? "justify-end" : ""}`} {...dragRegionProps}>
-      {children}
-      <div className="min-w-0 flex-1" {...dragRegionProps} />
-    </div>
-  );
-
   return (
     <div
       inert={isFullscreen}
       className={`relative z-30 shrink-0 overflow-hidden transition-all duration-200 ease-in-out motion-reduce:transition-none ${
-        isFullscreen ? "h-0 px-0 pt-0 pointer-events-none" : "h-12 px-2 pt-2"
+        isFullscreen ? "h-0 px-0 pt-0 pointer-events-none" : "h-11 px-1 pt-1"
       }`}
     >
       <header
-        className={`grid h-10 select-none grid-cols-[minmax(max-content,1fr)_auto_minmax(max-content,1fr)] items-center rounded-xl border border-white/[0.08] bg-[#1C1C1E]/45 backdrop-blur-2xl backdrop-saturate-180 transition-[transform,opacity] duration-200 ease-in-out motion-reduce:transition-none ${
+        className={`flex h-10 select-none items-center transition-[transform,opacity] duration-200 ease-in-out motion-reduce:transition-none ${
           isFullscreen ? "-translate-y-full opacity-0" : "translate-y-0 opacity-100"
         }`}
         {...dragRegionProps}
@@ -68,13 +61,12 @@ export const Titlebar: React.FC = () => {
           void appWindow.toggleMaximize();
         }}
       >
-        {dragSide(
-          <div className="flex shrink-0 items-center gap-2 px-2">
-            <img src={logoUrl} alt="" className="h-4 w-4" draggable={false} />
-            <span className="text-xs font-medium text-white/80">Apricot</span>
-          </div>,
-          "start"
-        )}
+        <div className="flex shrink-0 items-center gap-2 px-2">
+          <img src={logoUrl} alt="" className="h-4 w-4" draggable={false} />
+          <span className="text-xs font-medium text-white/80">Apricot</span>
+        </div>
+
+        <div className="min-w-0 flex-1 self-stretch" {...dragRegionProps} />
 
         <div className="flex items-center gap-1 px-1">
           <StudioIconButton
@@ -105,8 +97,6 @@ export const Titlebar: React.FC = () => {
             }}
           />
         </div>
-
-        {dragSide(null, "end")}
       </header>
     </div>
   );
