@@ -3,9 +3,9 @@ mod models;
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    commands::processing_notification::set_process_identity();
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
-        .plugin(tauri_plugin_notification::init())
         .setup(|app| {
             use tauri::Manager;
 
@@ -29,7 +29,6 @@ pub fn run() {
                 }
             });
 
-            commands::processing_notification::register_activation(app.handle());
             Ok(())
         })
         .invoke_handler(tauri::generate_handler![
@@ -67,6 +66,7 @@ pub fn run() {
             commands::bridge::recover_meitu_project_open,
             commands::bridge::finish_meitu_project_batch,
             commands::processing_notification::notify_processing_terminal,
+            commands::processing_notification::test_processing_notification,
             commands::bridge::cleanup_meitu_project_storage,
             commands::bridge::check_bridge_status,
             commands::bridge::ensure_meitu_launched,

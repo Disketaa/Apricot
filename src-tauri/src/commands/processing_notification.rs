@@ -1,14 +1,15 @@
 use std::{collections::VecDeque, sync::Mutex};
 
 use serde::Deserialize;
-use tauri::{AppHandle, Manager};
-use tauri_plugin_notification::NotificationExt;
+use tauri::AppHandle;
 use unicode_segmentation::UnicodeSegmentation;
 
 const MAX_REMEMBERED_RUNS: usize = 256;
 const MAX_LABEL_GRAPHEMES: usize = 26;
 const MAX_LABEL_BYTES: usize = 1024;
-const ACTIVATION_MARKER: &str = "apricotProcessingResult";
+#[cfg(windows)]
+#[path = "processing_notification_windows.rs"]
+mod windows;
 
 #[derive(Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -237,7 +238,7 @@ impl SentRuns {
 static SENT_RUNS: Mutex<SentRuns> = Mutex::new(SentRuns(VecDeque::new()));
 
 #[tauri::command]
-pub fn notify_processing_terminal(app: AppHandle, summary: TerminalProcessingSummary) {
+pub async fn notify_processing_terminal(app: AppHandle, summary: TerminalProcessingSummary) {
     if !cfg!(target_os = "windows") {
         return;
     }
@@ -252,52 +253,52 @@ pub fn notify_processing_terminal(app: AppHandle, summary: TerminalProcessingSum
     let Some(toast) = format_toast(&summary) else {
         return;
     };
-    if app
-        .notification()
-        .builder()
-        .title(toast.title)
-        .body(toast.body)
-        .extra(ACTIVATION_MARKER, true)
-        .show()
-        .is_err()
-    {
-        eprintln!("[processing.notification] could not dispatch native toast");
+    if let Err(error) = send_toast(app, toast).await {
+        eprintln!("[processing.notification] could not dispatch native toast: {error}");
     }
 }
 
-pub(crate) fn register_activation(app: &AppHandle) {
-    if !cfg!(target_os = "windows") {
-        return;
-    }
-    let handle = app.clone();
-    if app
-        .notification()
-        .on_action(move |event| {
-            if event.action_id() != "tap"
-                || !event.notification().is_some_and(|notification| {
-                    notification
-                        .extra()
-                        .get(ACTIVATION_MARKER)
-                        .and_then(serde_json::Value::as_bool)
-                        == Some(true)
-                })
-            {
-                return;
-            }
-            // Only a reported user click may activate the existing main window.
-            let active = handle.clone();
-            let _ = handle.run_on_main_thread(move || {
-                if let Some(window) = active.get_webview_window("main") {
-                    let _ = window.show();
-                    let _ = window.unminimize();
-                    let _ = window.set_focus();
-                }
-            });
-        })
-        .is_err()
+pub(crate) fn set_process_identity() {
+    #[cfg(windows)]
+    windows::set_process_identity();
+}
+
+async fn send_toast(app: AppHandle, toast: Toast) -> Result<(), String> {
+    #[cfg(windows)]
     {
-        eprintln!("[processing.notification] toast activation not available");
+        tauri::async_runtime::spawn_blocking(move || {
+            // Keep Shell/WinRT apartment setup off Tauri's WebView/window thread.
+            std::thread::Builder::new()
+                .name("apricot-toast".into())
+                .spawn(move || windows::show(app, toast.title, toast.body))
+                .map_err(|error| error.to_string())?
+                .join()
+                .map_err(|_| "Windows notification task failed".to_owned())?
+        })
+        .await
+        .map_err(|error| error.to_string())?
     }
+    #[cfg(not(windows))]
+    {
+        let _ = (app, toast);
+        Err("Нативные уведомления доступны только в Windows".into())
+    }
+}
+
+#[tauri::command]
+pub async fn test_processing_notification(app: AppHandle) -> Result<(), String> {
+    if !tauri::is_dev() {
+        return Err("Тест уведомления доступен только в режиме разработки".into());
+    }
+    // A user-triggered test is not a processing result and has no run ID.
+    send_toast(
+        app,
+        Toast {
+            title: "Тест уведомления",
+            body: "Уведомления Apricot работают".into(),
+        },
+    )
+    .await
 }
 
 #[cfg(test)]

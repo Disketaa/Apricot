@@ -22,6 +22,8 @@ export interface TerminalProcessingSummary {
 export const notifyProcessingTerminal = (summary: TerminalProcessingSummary) =>
   invoke<void>("notify_processing_terminal", { summary }).catch(() => undefined);
 
+export const testProcessingNotification = () => loggedInvoke<void>("test_processing_notification");
+
 export interface MeituProgress {
   stage: string;
   percent: number;
