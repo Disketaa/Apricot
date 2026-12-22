@@ -2,6 +2,26 @@ import type { PhotoItem, Project } from "@shared/types";
 import { Channel, invoke } from "@tauri-apps/api/core";
 import { listen, type UnlistenFn } from "@tauri-apps/api/event";
 
+export type ProcessingNotificationReason =
+  "androidDisconnected" | "sessionFinalizeFailed" | "unconfirmedExports" | "queueFailed";
+
+export interface TerminalProcessingSummary {
+  runId: string;
+  kind: "benchmark" | "project";
+  label?: string;
+  successful: number;
+  failed: number;
+  total: number;
+  elapsedMs: number;
+  outcome: "finished" | "critical" | "cancelled";
+  reason?: ProcessingNotificationReason;
+  restoreFailed: boolean;
+}
+
+// Native delivery is best-effort and must not affect a completed queue.
+export const notifyProcessingTerminal = (summary: TerminalProcessingSummary) =>
+  invoke<void>("notify_processing_terminal", { summary }).catch(() => undefined);
+
 export interface MeituProgress {
   stage: string;
   percent: number;

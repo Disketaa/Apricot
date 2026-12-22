@@ -18,8 +18,10 @@ import {
   type MeituMacroStep,
   type MeituTemplateNavigationStage,
   type MeituTemplateProbe,
+  notifyProcessingTerminal,
   openMeituBenchmarkPhoto,
   prepareMeituProjectBatch,
+  type ProcessingNotificationReason,
   releaseMeituBenchmarkInputs,
   reserveAndroidAnimationBatch,
   type ReplayInputDispatch,
@@ -202,6 +204,10 @@ export async function runBenchmark(
   const startedWorkers: number[] = [];
   let animationReserved = false;
   let restoreFailed = false;
+  let confirmedExports = 0;
+  let queueCrashed = false;
+  let deferredCleanupFailed = false;
+  const finishFailures = new Set<number>();
   // Hoisted for the global run boundary in the finally block.
   let preparedWorkers: number[] = [];
   const globalWorkerIds = Array.from({ length: workerLimit }, (_, worker) => worker);
@@ -276,7 +282,9 @@ export async function runBenchmark(
     const cleanupStarted = performance.now();
     try {
       addLog(`Обработчик ${worker + 1} завершён: ${await finishMeituProjectBatch(worker)}`);
+      finishFailures.delete(worker);
     } catch (error) {
+      finishFailures.add(worker);
       failures.push(`Не удалось завершить сессию Meitu: ${errorMessage(error)}`);
     } finally {
       record(worker, "cleanup", performance.now() - cleanupStarted);
@@ -625,6 +633,7 @@ export async function runBenchmark(
         // successful cleanup after ADB reconnection; hostPath lets the
         // backend verify the stored copy against the recovery journal.
         await confirmMeituProjectExport(worker, true, stored);
+        confirmedExports++;
         phase("export confirmation", performance.now() - activeStageStarted);
         setWorkerState(worker, { stage: "completed", finishedAt: Date.now(), error: null });
         return true;
@@ -749,6 +758,9 @@ export async function runBenchmark(
           markCancelled(worker);
       }
     }
+  } catch (error) {
+    queueCrashed = true;
+    throw error;
   } finally {
     signal.removeEventListener("abort", onAbort);
     if (distinct) {
@@ -780,6 +792,7 @@ export async function runBenchmark(
             );
           }
         } catch (error) {
+          deferredCleanupFailed = true;
           warnings.push(`Отложенная очистка Android не выполнена: ${errorMessage(error)}`);
           addLog(`Отложенная очистка Android не выполнена: ${errorMessage(error)}`);
         }
@@ -815,6 +828,40 @@ export async function runBenchmark(
       warnings.push("Итоговая телеметрия недоступна");
     }
     const elapsed = (performance.now() - runStarted) / 1000;
+    const queueReason: ProcessingNotificationReason | undefined =
+      runtimeFailed ||
+      (preparedWorkers.length === 0 &&
+        failures.some((failure) => failure.includes("Meitu Android runtime lost:")))
+        ? "androidDisconnected"
+        : finishFailures.size > 0 || deferredCleanupFailed
+          ? "sessionFinalizeFailed"
+          : completed > confirmedExports
+            ? "unconfirmedExports"
+            : queueCrashed ||
+                (!signal.aborted &&
+                  (preparedWorkers.length === 0 ||
+                    ((!isTemplateProbe || applyTemplate) && pendingRuntimeJobs.size > 0)))
+              ? "queueFailed"
+              : undefined;
+    // Search-only benchmarks do not export; report only critical or restore errors.
+    if (!isTemplateProbe || applyTemplate || queueReason || restoreFailed) {
+      void notifyProcessingTerminal({
+        runId,
+        kind: "benchmark",
+        label: templateName ?? scenario?.name,
+        successful: confirmedExports,
+        failed: failedPhotos,
+        total: totalPhotos,
+        elapsedMs: Math.round(elapsed * 1000),
+        outcome: queueReason
+          ? "critical"
+          : signal.aborted && confirmedExports < totalPhotos
+            ? "cancelled"
+            : "finished",
+        reason: queueReason,
+        restoreFailed,
+      });
+    }
     const telemetry = finalTelemetry as BenchmarkTelemetry | null;
     const openingSummary = ["cold opening", "cold readiness", "warm opening", "warm readiness"].map(
       (stage) => {

@@ -5,7 +5,9 @@ import {
   finishAndroidAnimationBatch,
   finishMeituProjectBatch,
   MAX_MEITU_WORKERS,
+  notifyProcessingTerminal,
   prepareMeituProjectBatch,
+  type ProcessingNotificationReason,
   replayMeituMacro,
   reserveAndroidAnimationBatch,
   saveMeituPhoto,
@@ -135,6 +137,11 @@ export async function runProjectScenarios(
   const animationRunId = `project-${crypto.randomUUID()}`;
   let animationReserved = false;
   let restoreFailed = false;
+  let confirmedExports = 0;
+  let failedPhotos = 0;
+  let queueCrashed = false;
+  let workerCrashed = false;
+  let sessionFinalizeFailed = false;
   // Hoisted for the global run boundary in the finally block.
   let preparedWorkers: number[] = [];
   const globalWorkerIds = Array.from({ length: workerLimit }, (_, worker) => worker);
@@ -258,6 +265,7 @@ export async function runProjectScenarios(
     context.stage = "export confirmation";
     if (!context.persistedPath) throw new Error("Проект не вернул путь сохранённого фото.");
     await confirmMeituProjectExport(worker, true, context.persistedPath);
+    confirmedExports++;
     if (diagnostics) diagnostics.workers[worker].confirmed++;
     return true;
   };
@@ -351,6 +359,7 @@ export async function runProjectScenarios(
       const workerContext =
         workerContexts.get(worker) ?? `worker_id=${worker} user_id=unknown display_id=unknown`;
       const outcome = classifyExportJobFailure(context.stage, context.hostStored, signal.aborted);
+      if (outcome.countedFailed) failedPhotos++;
       if (outcome.pendingCleanup) {
         diagnostics?.note(
           `worker_id=${worker} photo=${photo.name} saved=true cleanup_pending=true`
@@ -399,6 +408,7 @@ export async function runProjectScenarios(
       diagnostics?.outcomes.push(`worker_id=${worker} finish=ok`);
       addLog(`Обработчик ${worker + 1} завершён: ${detail}`);
     } catch (error) {
+      sessionFinalizeFailed = true;
       diagnostics?.outcomes.push(`worker_id=${worker} finish=failed`);
       recordFailure(`Не удалось завершить сессию Meitu: ${errorMessage(error)}`);
     }
@@ -465,9 +475,13 @@ export async function runProjectScenarios(
     );
     for (const result of workerResults) {
       if (result.status === "rejected") {
+        workerCrashed = true;
         recordFailure(`Ошибка обработчика: ${errorMessage(result.reason)}`);
       }
     }
+  } catch (error) {
+    queueCrashed = true;
+    throw error;
   } finally {
     try {
       if (animationReserved) {
@@ -483,7 +497,9 @@ export async function runProjectScenarios(
         try {
           const participants = preparedWorkers.length ? preparedWorkers : globalWorkerIds;
           const reports = await cleanupMeituProjectStorage(participants);
-          diagnostics?.outcomes.push(...reports.map((report) => `cleanup ${JSON.stringify(report)}`));
+          diagnostics?.outcomes.push(
+            ...reports.map((report) => `cleanup ${JSON.stringify(report)}`)
+          );
           const scheduled = reports.reduce((sum, report) => sum + report.scheduled, 0);
           const deleted = reports.reduce((sum, report) => sum + report.deleted, 0);
           const failed = reports.reduce((sum, report) => sum + report.failed, 0);
@@ -499,6 +515,7 @@ export async function runProjectScenarios(
               "Отложенная очистка Android: есть неудачные удаления — они сохранены в журнале восстановления"
             );
         } catch (error) {
+          sessionFinalizeFailed = true;
           diagnostics?.outcomes.push(`cleanup failed: ${errorMessage(error)}`);
           addLog(`Отложенная очистка Android не выполнена: ${errorMessage(error)}`);
         }
@@ -521,6 +538,33 @@ export async function runProjectScenarios(
       performance.now() - startedAt
     );
     setProcessing(false);
+    const queueReason: ProcessingNotificationReason | undefined = runtimeFailed
+      ? "androidDisconnected"
+      : sessionFinalizeFailed
+        ? "sessionFinalizeFailed"
+        : saved > confirmedExports
+          ? "unconfirmedExports"
+          : queueCrashed ||
+              (!signal.aborted &&
+                (preparedWorkers.length === 0 || pendingIds.size > 0 || workerCrashed))
+            ? "queueFailed"
+            : undefined;
+    void notifyProcessingTerminal({
+      runId: animationRunId,
+      kind: "project",
+      label: project.name,
+      successful: confirmedExports,
+      failed: failedPhotos,
+      total,
+      elapsedMs: Math.round(performance.now() - startedAt),
+      outcome: queueReason
+        ? "critical"
+        : signal.aborted && confirmedExports < total
+          ? "cancelled"
+          : "finished",
+      reason: queueReason,
+      restoreFailed,
+    });
   }
   return { total, saved, failures, restoreFailed, cancelled: signal.aborted && saved < total };
 }
