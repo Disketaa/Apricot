@@ -194,6 +194,22 @@ impl ProjectTemplateBinding {
         Ok(())
     }
 
+    pub(super) fn retry_identity(
+        &self,
+        run: &str,
+        display: &Display,
+        input_path: Option<&str>,
+    ) -> Option<ProjectTemplatePhotoIdentity> {
+        (!self.cancelled
+            && self.in_flight
+            && self.request.run_id == run
+            && self.same_editor(display, input_path))
+        .then(|| ProjectTemplatePhotoIdentity {
+            project_id: self.request.project_id.clone(),
+            photo_id: self.request.photo_id.clone(),
+        })
+    }
+
     pub(super) fn cancel(&mut self, run: Option<&str>) {
         if run.is_none_or(|run| run == self.request.run_id) {
             self.cancelled = true;

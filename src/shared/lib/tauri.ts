@@ -199,11 +199,16 @@ export const recoverMeituProjectRuntime = (
   });
 export const recoverMeituProjectOpen = (projectWorker: number) =>
   loggedInvoke<string>("recover_meitu_project_open", { projectWorker });
-export const recoverMeituProjectPhoto = (projectWorker: number, resetRecovery = false) =>
+export const recoverMeituProjectPhoto = (
+  projectWorker: number,
+  resetRecovery = false,
+  templateRunId?: string
+) =>
   loggedInvoke<string>("recover_meitu_project_open", {
     projectWorker,
     photoRetry: true,
     resetRecovery,
+    templateRunId,
   });
 export const finishMeituProjectBatch = (projectWorker: number) =>
   loggedInvoke<string>("finish_meitu_project_batch", { projectWorker });

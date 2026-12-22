@@ -45,6 +45,10 @@ export async function openProjectPhotoWithRecovery(
   );
 }
 
-export function recoverProjectPhotoSession(worker: number, resetRecovery = false) {
-  return recoverMeituProjectPhoto(worker, resetRecovery);
+export function recoverProjectPhotoSession(
+  worker: number,
+  resetRecovery = false,
+  templateRunId?: string
+) {
+  return recoverMeituProjectPhoto(worker, resetRecovery, templateRunId);
 }

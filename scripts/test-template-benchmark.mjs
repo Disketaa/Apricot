@@ -8,7 +8,7 @@ import {
   uniquePrefetchResultStep,
 } from "../src/features/project-macros/prefetchPipeline.ts";
 
-const ops = {};
+const ops = { recoverPhoto: () => assert.fail("Unexpected ordinary worker recovery") };
 const exports = {
   cancelMeituReplay: (options) => ops.cancel(options),
   cleanupMeituProjectStorage: async () => [],
@@ -40,7 +40,7 @@ globalThis[mockKey] = {
   store: { useEditorStore: { getState: () => ops.getStore() } },
   opening: {
     openProjectPhotoWithRecovery: (...args) => ops.open(...args),
-    recoverProjectPhotoSession: () => assert.fail("Unexpected ordinary worker recovery"),
+    recoverProjectPhotoSession: (...args) => ops.recoverPhoto(...args),
   },
   appearance: { resolveMacroAppearance: () => undefined, MACRO_ICONS: {} },
 };
@@ -747,6 +747,7 @@ function setupProject() {
 }
 
 function setupNativeProject() {
+  ops.recoverPhoto = () => assert.fail("Unexpected native worker recovery");
   const { sources, opened, saved, notifications } = setupProject();
   const original = sources[0];
   const chain = [
@@ -876,6 +877,68 @@ function setupNativeProject() {
   globalThis.localStorage = { getItem: () => null };
   await assert.rejects(runNative());
   assert.deepEqual(opened, []);
+  assert.equal(androidSaves(), 0);
+}
+
+{
+  const { original, names, opened, editorScopes, saved, androidSaves, runNative } =
+    setupNativeProject();
+  const applied = [];
+  let restarts = 0;
+  ops.applyProject = async (name) => {
+    applied.push(name);
+    if (applied.length === 2)
+      throw new Error("[project-template-retry:effect-unconfirmed] delta=0.45");
+    return verifiedTemplate;
+  };
+  ops.recoverPhoto = async (worker, resetRecovery, runId) => {
+    assert.equal(worker, 0);
+    assert.equal(resetRecovery, false);
+    assert.equal(runId, editorScopes[0]);
+    assert.equal(androidSaves(), 0);
+    restarts++;
+    return "old_pid=26000 cold recovery_ms=20";
+  };
+  const result = await runNative();
+  assert.deepEqual(result.failures, []);
+  assert.deepEqual(opened, [original, original]);
+  assert.deepEqual(applied, [...names, ...names]);
+  assert.equal(restarts, 1);
+  assert.deepEqual(saved, [original]);
+  assert.equal(androidSaves(), 1);
+}
+
+{
+  const { original, opened, saved, androidSaves, runNative } = setupNativeProject();
+  let restarts = 0;
+  ops.applyProject = async () => {
+    throw new Error("[project-template-retry:empty-catalog] panel still empty");
+  };
+  ops.recoverPhoto = async () => {
+    restarts++;
+    return "old_pid=26000";
+  };
+  const result = await runNative();
+  assert.equal(result.failures.length, 1);
+  assert.deepEqual(opened, [original, original]);
+  assert.equal(restarts, 1, "Do not reset for a third attempt or a next photo");
+  assert.deepEqual(saved, []);
+  assert.equal(androidSaves(), 0);
+}
+
+{
+  const { original, opened, androidSaves, runNative } = setupNativeProject();
+  const controller = new AbortController();
+  ops.applyProject = async () => {
+    throw new Error("[project-template-retry:effect-unconfirmed] delta=0.45");
+  };
+  ops.recoverPhoto = async () => {
+    controller.abort();
+    return "old_pid=26000";
+  };
+  const result = await runNative(controller.signal);
+  assert.equal(result.cancelled, true);
+  assert.deepEqual(opened, [original]);
   assert.equal(androidSaves(), 0);
 }
 

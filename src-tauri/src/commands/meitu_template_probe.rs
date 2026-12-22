@@ -195,6 +195,7 @@ struct Probe<'a> {
     target: (u32, u32, String),
     replay: &'a ActiveReplay,
     diagnostic: Option<DiagnosticJob>,
+    project_native: bool,
 }
 
 impl Probe<'_> {
@@ -306,7 +307,14 @@ impl Probe<'_> {
                     || "Подтверждённое состояние не достигнуто".into(),
                     error_description,
                 );
-                break Err(failed(&detail));
+                let error = failed(&detail);
+                if self.project_native
+                    && matches!(evidence.last_match, Some(MatchError::TemplatePanelEmpty))
+                {
+                    self.check()?;
+                    break Err(format!("[project-template-retry:empty-catalog] {error}"));
+                }
+                break Err(error);
             };
             evidence.reads += 1;
             let xml = match self.hierarchy_with_deadline(timeout, Some(deadline)) {
@@ -1235,6 +1243,12 @@ impl Probe<'_> {
                 let error = format!(
                     "Маркер подтверждён ({marker_ms} мс), но стабильное изменение эталона не подтверждено (cursor={before_tap}; {post_frames:?}). Экспорт не запущен"
                 );
+                let error = if self.project_native {
+                    self.check()?;
+                    format!("[project-template-retry:effect-unconfirmed] {error}")
+                } else {
+                    error
+                };
                 return Err(match (&self.diagnostic, evidence) {
                     (Some(job), Some(evidence)) => {
                         let path = job.directory.display();
@@ -1517,7 +1531,7 @@ pub async fn inspect_meitu_template(
                 std::sync::LazyLock::force(&REFERENCE);
             }));
         }
-        let probe = Probe { adb: &adb, target, replay: &replay, diagnostic };
+        let probe = Probe { adb: &adb, target, replay: &replay, diagnostic, project_native: project_step.is_some() };
         let _observation = if apply {
             let guard = ProjectObservation::start(&probe.target)?;
             eprintln!("[template.frames] display_id={} observation_started acquired={}", probe.target.0, guard.cursor);

@@ -1165,6 +1165,8 @@ struct ProjectBatch {
     project_template_photo: Option<ProjectTemplateBinding>,
     // Prior Project native export was durably confirmed for this display lease.
     project_confirmed_display: Option<(u32, u32, String)>,
+    // One-use lease for the failed original and the process that must be replaced.
+    project_template_retry: Option<(String, project_templates::ProjectTemplatePhotoIdentity, u32)>,
     prefetch_editor: Option<PrefetchPhotoRequest>,
     // One-use evidence for an experimentally retained Album task, never durable.
     benchmark_confirmed: Option<meitu_benchmark_inputs::BenchmarkPhotoKey>,
@@ -1256,6 +1258,7 @@ impl ProjectBatch {
         self.prefetch_editor = None;
         self.project_template_photo = None;
         self.project_confirmed_display = None;
+        self.project_template_retry = None;
         self.runtime_save_proof = None;
         self.phase = ProjectEditorPhase::NewEditorOpening;
         Ok(())
@@ -1321,6 +1324,7 @@ const fn empty_batch() -> std::sync::Mutex<ProjectBatch> {
         benchmark_photo: None,
         project_template_photo: None,
         project_confirmed_display: None,
+        project_template_retry: None,
         prefetch_editor: None,
         benchmark_confirmed: None,
         benchmark_initial_display: None,
@@ -2151,6 +2155,7 @@ pub async fn recover_meitu_project_open(
     project_worker: Option<usize>,
     photo_retry: Option<bool>,
     reset_recovery: Option<bool>,
+    template_run_id: Option<String>,
 ) -> Result<String, String> {
     let photo_retry = photo_retry.unwrap_or(false);
     let reset_recovery = reset_recovery.unwrap_or(false);
@@ -2167,6 +2172,32 @@ pub async fn recover_meitu_project_open(
         if keep_meitu_open() {
             return Err("Meitu: cold recovery is disabled while keeping Meitu open".into());
         }
+        let started = Instant::now();
+        let retry = if let Some(run) = template_run_id {
+            if !photo_retry || reset_recovery || worker::index() != 0 || worker::user() != 0 {
+                return Err("Meitu: invalid native Project retry".into());
+            }
+            android_animations::ensure_owner(&run)?;
+            let old_pid = sample_meitu_primary_pid(&adb)
+                .parse::<u32>()
+                .map_err(|_| "Meitu: cannot prove the previous process for native Project retry")?;
+            let owner =
+                hierarchy_target().ok_or("Meitu: native Project retry lost its display owner")?;
+            let batch = project_batch().lock().map_err(|e| e.to_string())?;
+            if batch.export_blocked() || batch.phase != ProjectEditorPhase::EditorActive {
+                return Err("Meitu: native Project retry is only safe before export".into());
+            }
+            let identity = batch
+                .project_template_photo
+                .as_ref()
+                .and_then(|binding| {
+                    binding.retry_identity(&run, &owner, batch.inputs.last().map(String::as_str))
+                })
+                .ok_or("Meitu: native Project retry lost the original binding")?;
+            Some((run, identity, old_pid))
+        } else {
+            None
+        };
         {
             let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
             if batch.benchmark_photo.is_some() {
@@ -2184,7 +2215,6 @@ pub async fn recover_meitu_project_open(
                 binding.cancel(None);
             }
         }
-        let started = Instant::now();
         force_stop_meitu().map_err(project_command_error)?;
         // Cold recovery is the only path that clears session working data:
         // Meitu is stopped first, and only the three validated temp dirs are
@@ -2196,6 +2226,7 @@ pub async fn recover_meitu_project_open(
             let mut batch = project_batch().lock().map_err(|e| e.to_string())?;
             batch.phase = ProjectEditorPhase::Home;
             batch.project_template_photo = None;
+            batch.project_template_retry = retry.clone();
             if photo_retry {
                 // The post-retry recovery prepares the next photo; the
                 // initial photo recovery keeps its one-restart guard set.
@@ -2203,10 +2234,11 @@ pub async fn recover_meitu_project_open(
             }
         }
         Ok(format!(
-            "worker_id={} user_id={} display_id={display} cold recovery_ms={}",
+            "worker_id={} user_id={} display_id={display} cold recovery_ms={}{}",
             worker::index(),
             worker::user(),
-            started.elapsed().as_millis()
+            started.elapsed().as_millis(),
+            retry.map_or_else(String::new, |(_, _, pid)| format!(" old_pid={pid}")),
         ))
     })
     .await
@@ -5494,6 +5526,11 @@ fn meitu_primary_pid(output: &str) -> Option<u32> {
     })
 }
 
+fn verified_template_retry_pid(old_pid: u32, new_pid: &str) -> Result<u32, String> {
+    new_pid.parse::<u32>().ok().filter(|pid| *pid != 0 && *pid != old_pid)
+        .ok_or_else(|| format!("Meitu: native Project retry process was not replaced old_pid={old_pid} new_pid={new_pid}"))
+}
+
 fn sample_meitu_primary_pid(adb: &Path) -> String {
     let result = run_command(
         adb_cmd(adb).args(["shell", "ps", "-A", "-o", "USER,PID,NAME"]),
@@ -5570,6 +5607,7 @@ pub async fn open_photo_in_meitu(
             android_animations::ensure_owner(&request.queue_id)?;
             photo_prefetch::ensure_not_cancelled(request)?;
         }
+        let mut template_retry_pid = None;
         let (project_native, source_pin) = if let Some(request) = project_template {
             if !project_scenario || worker::index() != 0 || worker::user() != 0
                 || benchmark_input.is_some() || prefetch_job.is_some() || benchmark_job_id.is_some()
@@ -5579,6 +5617,12 @@ pub async fn open_photo_in_meitu(
             }
             request.validate()?;
             android_animations::ensure_owner(&request.run_id)?;
+            if let Some((run, identity, pid)) = project_batch().lock().map_err(|e| e.to_string())?.project_template_retry.take() {
+                if request.run_id != run || request.project_id != identity.project_id || request.photo_id != identity.photo_id {
+                    return Err("Meitu: native Project retry original changed".into());
+                }
+                template_retry_pid = Some(pid);
+            }
             let (path, file) = crate::commands::projects::pin_project_original(
                 &request.project_id, &request.photo_id,
             )?;
@@ -6518,6 +6562,11 @@ pub async fn open_photo_in_meitu(
             );
             if let Some((id, checkpoint)) = capture_session_id.as_deref().zip(preview_checkpoint) {
                 meitu_live_capture::publish_preview(id, checkpoint, sequence)?;
+            }
+            if let Some(old_pid) = template_retry_pid {
+                let new_pid = sample_meitu_primary_pid(&adb);
+                let new_pid = verified_template_retry_pid(old_pid, &new_pid)?;
+                logs.push(format!("[project.template-retry] old_pid={old_pid} new_pid={new_pid} readiness_ms={readiness_ms}"));
             }
             if project_scenario {
                 // The new editor has rendered its photo: the opening is
@@ -9297,6 +9346,14 @@ mod meitu_window_tests {
             template_benchmark_edit_plan(true, &recovery, Some(392)),
             (LEGACY_EDIT_FLAGS, "cold_recovery")
         );
+    }
+
+    #[test]
+    fn native_template_retry_requires_a_positive_different_pid() {
+        assert_eq!(verified_template_retry_pid(42, "43").unwrap(), 43);
+        for pid in ["42", "absent", "unavailable", "0"] {
+            assert!(verified_template_retry_pid(42, pid).is_err());
+        }
     }
 
     #[test]

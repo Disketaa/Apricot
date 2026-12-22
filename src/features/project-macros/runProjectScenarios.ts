@@ -311,7 +311,10 @@ async function runProjectChain(
     addLog(
       `[worker] worker_id=${worker} photo=${photo.name} opening_attempt=${previousOpens === 0 ? "cold" : "warm"} opening_ms=${Math.round(performance.now() - openingStarted)} readiness_ms=${opened.readinessMs ?? "unavailable"} reuse_count=${previousOpens}`
     );
-    opened.logs.forEach(addLog);
+    opened.logs.forEach((line) => {
+      addLog(line);
+      if (line.startsWith("[project.template-retry]")) diagnostics.note(line);
+    });
     if (opened.prefetch) addLog(prefetchLog(opened.prefetch));
     if (signal.aborted || runtimeFailed) return false;
 
@@ -333,6 +336,11 @@ async function runProjectChain(
         if (signal.aborted) return false;
         if (!proof.application)
           throw new Error(`Meitu не подтвердил применение шаблона «${template.meituName}».`);
+        if (opened.logs.some((line) => line.startsWith("[project.template-retry]"))) {
+          diagnostics.note(
+            `worker=${worker} job=${job + 1} template_retry_verified delta=${proof.application.meanDelta}`
+          );
+        }
         addLog(
           `[template] photo=${photo.name} index=${index + 1}/${templates.length} display_id=${proof.displayId} marker_ms=${proof.application.markerMs}`
         );
@@ -415,6 +423,7 @@ async function runProjectChain(
     let context: PhotoAttemptContext = { stage: "open", hostStored: false };
     let attemptNumber = 0;
     let lastAttemptError: unknown;
+    let templateRecoveryCause: string | undefined;
     reportActiveWorkers(++activeWorkers);
     assignWorkerPhoto(worker, photo);
     try {
@@ -457,7 +466,13 @@ async function runProjectChain(
             `[worker] worker_id=${worker} photo=${photo.name} recovery_reset=${resetRecovery} original_error=${errorMessage(lastAttemptError)}`
           );
           try {
-            const detail = await recoverProjectPhotoSession(worker, resetRecovery);
+            const detail = await recoverProjectPhotoSession(
+              worker,
+              resetRecovery,
+              templateRecoveryCause ? animationRunId : undefined
+            );
+            if (templateRecoveryCause)
+              diagnostics.note(`template_retry cause=${templateRecoveryCause} ${detail}`);
             if (diagnostics) diagnostics.workers[worker].recovery++;
             diagnostics.note(
               `worker=${worker} job=${job + 1} local_recovery=ok reset=${resetRecovery}`
@@ -480,6 +495,29 @@ async function runProjectChain(
         },
         (error) => {
           const message = errorMessage(error);
+          if (templateRecoveryCause) return false;
+          if (
+            templates &&
+            context.stage === "template application" &&
+            attemptNumber === 1 &&
+            !runtimeFailed &&
+            !signal.aborted &&
+            !context.hostStored &&
+            !shouldStopProjectRuntime(message)
+          ) {
+            const kind = message.startsWith("[project-template-retry:empty-catalog] ")
+              ? "empty-catalog"
+              : message.startsWith("[project-template-retry:effect-unconfirmed] ")
+                ? "effect-unconfirmed"
+                : undefined;
+            if (kind) {
+              templateRecoveryCause = kind;
+              diagnostics.note(
+                `worker=${worker} job=${job + 1} template_retry_started cause=${kind}`
+              );
+              return true;
+            }
+          }
           return (
             !runtimeFailed &&
             !signal.aborted &&
@@ -491,6 +529,12 @@ async function runProjectChain(
         },
         () => signal.aborted || runtimeFailed
       );
+      if (templateRecoveryCause) {
+        diagnostics.note(
+          `worker=${worker} job=${job + 1} template_retry_result=${result.status} confirmed_export=${result.status === "success" && result.value}`
+        );
+        if (result.status === "failed") runtimeResumeBlocked = true;
+      }
       if (result.status === "cancelled") {
         pendingIds.delete(photo.id);
         return false;
@@ -503,7 +547,8 @@ async function runProjectChain(
       // or whether cleanup is pending. Check both error channels before the
       // export outcome can classify the photo as a local cleanup failure.
       const lostRuntime =
-        isProjectRuntimeLoss(result.photoError) || isProjectRuntimeLoss(result.error);
+        !templateRecoveryCause &&
+        (isProjectRuntimeLoss(result.photoError) || isProjectRuntimeLoss(result.error));
       const beforeExport =
         !context.hostStored &&
         (context.stage === "open" ||
