@@ -1,6 +1,7 @@
 import { generateProjectThumbnail } from "@shared/lib/tauri";
-import { StudioLoadingGradient } from "@shared/ui";
-import { useEffect, useState } from "react";
+import { memo, useEffect, useRef, useState } from "react";
+
+import { createThumbnailQueue } from "./thumbnailQueue";
 
 interface Props {
   src: string | null;
@@ -8,83 +9,73 @@ interface Props {
   photoId: string;
   processedPath?: string;
   alt: string;
-  processing: boolean;
-  queued: boolean;
+  priority: number;
 }
 
-const thumbnailCache = new Map<string, Promise<ArrayBuffer>>();
-const THUMBNAIL_CACHE_LIMIT = 32;
+const subscribe = createThumbnailQueue({
+  concurrency: 3,
+  entryLimit: 160,
+  byteLimit: 12 * 1024 * 1024,
+  createUrl: (bytes) => URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" })),
+  revokeUrl: (url) => URL.revokeObjectURL(url),
+});
 
-function getProcessedThumbnail(projectId: string, photoId: string, path: string) {
-  const key = JSON.stringify([projectId, photoId, path]);
-  const cached = thumbnailCache.get(key);
-  if (cached) {
-    thumbnailCache.delete(key);
-    thumbnailCache.set(key, cached);
-    return cached;
-  }
-  const request = generateProjectThumbnail(projectId, photoId, path).catch((error: unknown) => {
-    if (thumbnailCache.get(key) === request) thumbnailCache.delete(key);
-    throw error;
-  });
-  thumbnailCache.set(key, request);
-  while (thumbnailCache.size > THUMBNAIL_CACHE_LIMIT) {
-    const first = thumbnailCache.keys().next().value;
-    if (first === undefined) break;
-    thumbnailCache.delete(first);
-  }
-  return request;
-}
+const imageClass = "absolute inset-0 h-full w-full object-cover";
 
-export function FilmstripThumbnail({
+export const FilmstripThumbnail = memo(function FilmstripThumbnail({
   src,
   projectId,
   photoId,
   processedPath,
   alt,
-  processing,
-  queued,
+  priority,
 }: Props) {
-  const [status, setStatus] = useState<"loading" | "ready" | "error">("loading");
-
+  const latestPriority = useRef(priority);
+  latestPriority.current = priority;
   const [processedSrc, setProcessedSrc] = useState<string | null>(null);
+  const [processedStatus, setProcessedStatus] = useState<"loading" | "ready" | "error">("loading");
+
   useEffect(() => {
     if (!processedPath) return;
-    let disposed = false;
-    let url: string | undefined;
-    void getProcessedThumbnail(projectId, photoId, processedPath)
-      .then((bytes) => {
-        if (disposed) return;
-        url = URL.createObjectURL(new Blob([bytes], { type: "image/jpeg" }));
-        setProcessedSrc(url);
-      })
-      .catch(() => {
-        if (!disposed) setStatus("error");
-      });
-    return () => {
-      disposed = true;
-      if (url) URL.revokeObjectURL(url);
-    };
+    return subscribe(
+      JSON.stringify([projectId, photoId, processedPath]),
+      () => generateProjectThumbnail(projectId, photoId, processedPath),
+      (url) => {
+        if (url) setProcessedSrc(url);
+        else setProcessedStatus("error");
+      },
+      () => latestPriority.current
+    );
   }, [projectId, photoId, processedPath]);
-  const visibleSrc = processedPath ? processedSrc : src;
+
+  const hasProcessedImage = processedStatus === "ready";
+  const showOriginal = src && (!processedPath || processedStatus === "loading");
   return (
     <>
-      {status === "loading" && !processing && (
-        <StudioLoadingGradient bandClassName="w-[140%] via-white/[0.12]" />
-      )}
-      {visibleSrc && (
+      {showOriginal && (
         <img
-          src={visibleSrc}
+          src={src}
           alt={alt}
           decoding="async"
           draggable={false}
-          onLoad={() => setStatus("ready")}
-          onError={() => setStatus("error")}
-          className={`absolute inset-0 h-full w-full object-cover transition-[opacity,filter,transform] duration-200 motion-reduce:transition-none ${
-            status === "ready" ? "opacity-100" : "opacity-0"
-          } ${processing || queued ? "scale-105 blur-[12px] brightness-[0.72]" : ""} ${processing ? "motion-safe:animate-pulse" : ""}`}
+          onError={(event) => {
+            event.currentTarget.hidden = true;
+          }}
+          className={`${imageClass} ${processedPath ? "opacity-55" : ""}`}
+        />
+      )}
+      {processedSrc && processedStatus !== "error" && (
+        <img
+          src={processedSrc}
+          alt={hasProcessedImage ? alt : ""}
+          aria-hidden={!hasProcessedImage}
+          decoding="async"
+          draggable={false}
+          onLoad={() => setProcessedStatus("ready")}
+          onError={() => setProcessedStatus("error")}
+          className={`${imageClass} ${hasProcessedImage ? "" : "invisible"}`}
         />
       )}
     </>
   );
-}
+});

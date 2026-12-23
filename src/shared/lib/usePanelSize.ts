@@ -21,18 +21,31 @@ export function usePanelSize(key: string, initial: number, min: number, availabl
   const [dragging, setIsDragging] = useState(false);
   const [dragSize, setDragSize] = useState<number | null>(null);
   const restoreSize = useRef<number | null>(null);
+  const pendingSize = useRef<number | null>(null);
+  const resizeFrame = useRef(0);
   const max = Math.max(min, available);
-  const expandedSize = Math.max(min, Math.min(preferred, max));
+  const clampSize = (value: number) => Math.max(min, Math.min(Math.round(value / 4) * 4, max));
+  const expandedSize =
+    dragging && dragSize !== null ? clampSize(dragSize) : Math.max(min, Math.min(preferred, max));
   const previewCollapsed = dragging && dragSize !== null && dragSize <= min - COLLAPSE_DISTANCE;
   const hidden = collapsed || previewCollapsed;
   const size = hidden ? 0 : expandedSize;
   const transitionDuration = dragging && (dragSize === null || dragSize > min) ? "0ms" : "220ms";
+  const cancelPreviewFrame = () => {
+    cancelAnimationFrame(resizeFrame.current);
+    resizeFrame.current = 0;
+    pendingSize.current = null;
+  };
+  useEffect(() => () => cancelAnimationFrame(resizeFrame.current), []);
   const setDragging = (next: boolean) => {
     setIsDragging(next);
-    if (!next) setDragSize(null);
+    if (!next) {
+      cancelPreviewFrame();
+      setDragSize(null);
+    }
   };
   const setSize = (value: number) => {
-    const next = Math.max(min, Math.min(Math.round(value / 4) * 4, max));
+    const next = clampSize(value);
     setPreferred(next);
     try {
       localStorage.setItem(key, String(next));
@@ -79,8 +92,12 @@ export function usePanelSize(key: string, initial: number, min: number, availabl
     dragging,
     transitionDuration,
     previewResize: (value: number) => {
-      setDragSize(value);
-      setSize(value);
+      pendingSize.current = value;
+      if (resizeFrame.current) return;
+      resizeFrame.current = requestAnimationFrame(() => {
+        resizeFrame.current = 0;
+        setDragSize(pendingSize.current);
+      });
     },
     setDragging,
     finishResize,

@@ -3,6 +3,7 @@ import { StudioTab } from "@shared/ui";
 import { Folder, FolderHeart, Image, Wand2 } from "lucide-react";
 import {
   type KeyboardEvent,
+  memo,
   type PointerEvent,
   useEffect,
   useLayoutEffect,
@@ -44,7 +45,7 @@ interface Drag {
   gap: number;
 }
 
-export function GalleryTabs() {
+export const GalleryTabs = memo(function GalleryTabs() {
   const folder = useEditorStore((state) => state.galleryFolder);
   const setFolder = useEditorStore((state) => state.setGalleryFolder);
   const photos = useEditorStore((state) => state.photos);
@@ -244,4 +245,4 @@ export function GalleryTabs() {
       })}
     </div>
   );
-}
+});

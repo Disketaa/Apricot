@@ -14,7 +14,7 @@ const MIN_ZOOM = 0.25;
 const MAX_ZOOM = 5;
 const WHEEL_ZOOM_SENSITIVITY = 0.0015;
 
-export const Viewport: React.FC = () => {
+export const Viewport = React.memo(function Viewport() {
   const photos = useEditorStore((state) => state.photos);
   const activePhotoId = useEditorStore((state) => state.activePhotoId);
   const viewMode = useEditorStore((state) => state.viewMode);
@@ -326,4 +326,4 @@ export const Viewport: React.FC = () => {
       )}
     </main>
   );
-};
+});

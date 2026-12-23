@@ -6,11 +6,14 @@ import {
   type ReactNode,
   type RefObject,
   useContext,
+  useMemo,
   useRef,
   useState,
 } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
+
+import { galleryTilesInArea } from "./galleryGridLayout";
 
 interface Area {
   left: number;
@@ -27,8 +30,6 @@ interface Gallery {
 }
 
 const GalleryContext = createContext<Gallery | null>(null);
-export const FILMSTRIP_PHOTO_SIZE = 72;
-export const FILMSTRIP_PHOTO_GAP = 8;
 
 export function usePhotoSelectionGallery() {
   const gallery = useContext(GalleryContext);
@@ -72,23 +73,24 @@ export function PhotoSelectionSurface({
     const bounds = surface.getBoundingClientRect();
     const gallery = scroll.getBoundingClientRect();
     const content = row.getBoundingClientRect();
-    const stride = FILMSTRIP_PHOTO_SIZE + FILMSTRIP_PHOTO_GAP;
+
     const clipLeft = Math.max(box.left, gallery.left - bounds.left);
     const clipRight = Math.min(box.right, gallery.left + scroll.clientWidth - bounds.left);
     const clipTop = Math.max(box.top, gallery.top - bounds.top);
     const clipBottom = Math.min(box.bottom, gallery.top + scroll.clientHeight - bounds.top);
     if (clipLeft >= clipRight || clipTop >= clipBottom) return [];
     const { photos, galleryFolder } = useEditorStore.getState();
-    return galleryPhotos(photos, galleryFolder).flatMap((photo, index) => {
-      const left = content.left - bounds.left + index * stride;
-      const top = content.top - bounds.top;
-      return left < clipRight &&
-        left + FILMSTRIP_PHOTO_SIZE > clipLeft &&
-        top < clipBottom &&
-        top + FILMSTRIP_PHOTO_SIZE > clipTop
-        ? [photo.id]
-        : [];
-    });
+    const visiblePhotos = galleryPhotos(photos, galleryFolder);
+    const x = content.left - bounds.left;
+    const y = content.top - bounds.top;
+    return galleryTilesInArea(
+      visiblePhotos.length,
+      Number(scroll.dataset.galleryColumns ?? 0),
+      clipLeft - x,
+      clipTop - y,
+      clipRight - x,
+      clipBottom - y
+    ).map((index) => visiblePhotos[index].id);
   }
 
   function clear(event: PointerEvent<HTMLDivElement>) {
@@ -164,8 +166,12 @@ export function PhotoSelectionSurface({
     }
   }
 
+  const context = useMemo(
+    () => ({ footerRef, scrollRef, rowRef, previewSelection }),
+    [previewSelection]
+  );
   return (
-    <GalleryContext.Provider value={{ footerRef, scrollRef, rowRef, previewSelection }}>
+    <GalleryContext.Provider value={context}>
       <div
         className={`${className} [&_[role=separator][aria-orientation=horizontal]]:top-7`}
         onPointerDownCapture={handlePointerDown}

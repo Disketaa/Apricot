@@ -1,9 +1,10 @@
 import {
   getProcessingPhotoView,
+  type ProcessingPhotoView,
   type ProcessingStage,
 } from "@features/project-macros/processingProgress";
 import { useProcessingProgress } from "@features/project-macros/useProcessingProgress";
-import { StudioLoadingGradient } from "@shared/ui";
+import type { PhotoItem } from "@shared/types";
 
 const STAGE_LABELS: Record<ProcessingStage, string> = {
   queued: "В очереди",
@@ -15,34 +16,33 @@ const STAGE_LABELS: Record<ProcessingStage, string> = {
   failed: "Ошибка",
 };
 
-function CompletedOutline() {
-  return <span className="processed-indicator" aria-label="Обработано" role="img" />;
+export function ActiveProcessedIndicator({ photo }: { photo: PhotoItem }) {
+  const { snapshot } = useProcessingProgress();
+  return <ProcessedIndicator photo={photo} view={getProcessingPhotoView(snapshot, photo.id)} />;
 }
 
-export function ProcessedIndicator({ photoId }: { photoId: string }) {
-  const { isProcessing, snapshot } = useProcessingProgress();
-  const view = isProcessing ? getProcessingPhotoView(snapshot, photoId) : null;
-  const photo = snapshot.photos.find((item) => item.id === photoId);
-
-  if (!view) return photo?.processedPath ? <CompletedOutline /> : null;
-  if (view.stage === "completed") return <CompletedOutline />;
-
-  const showLoading = view.stage !== "failed";
+export function ProcessedIndicator({
+  photo,
+  view,
+}: {
+  photo: PhotoItem;
+  view: ProcessingPhotoView | null;
+}) {
+  if (!view && !photo.processedPath) return null;
+  if (!view || view.stage === "completed") {
+    return <span className="processed-indicator" aria-label="Обработано" role="img" />;
+  }
   const label = view.stageLabel ?? STAGE_LABELS[view.stage];
-
   return (
     <div
-      className="pointer-events-none absolute inset-0 z-10 overflow-hidden rounded-lg"
+      className="pointer-events-none absolute inset-0 z-10 grid place-items-center overflow-hidden rounded-lg"
       role="status"
-      aria-label={`${label}: ${photo?.name ?? photoId}`}
+      aria-label={`${label}: ${photo.name}`}
     >
-      {showLoading && <StudioLoadingGradient bandClassName="w-[140%] via-white/[0.12]" />}
-      {(view.percent !== undefined || view.stage !== "failed") && (
-        <div className="absolute inset-0 flex flex-col items-center justify-center gap-1">
-          <span className="rounded bg-[#1C1C1E]/80 px-1.5 py-0.5 text-[10px] text-white/90 backdrop-blur-xl tabular-nums">
-            {view.percent !== undefined ? `${Math.round(view.percent)}%` : "Ждём"}
-          </span>
-        </div>
+      {view.stage !== "failed" && (
+        <span className="rounded bg-[#1C1C1E]/90 px-1.5 py-0.5 text-[10px] text-white/90 tabular-nums">
+          {view.percent !== undefined ? `${Math.round(view.percent)}%` : "…"}
+        </span>
       )}
     </div>
   );
