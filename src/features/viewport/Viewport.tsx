@@ -281,6 +281,7 @@ export const Viewport = React.memo(function Viewport() {
             >
               <ViewportPhoto
                 photo={activePhoto}
+                targetLocked={isActivePhotoLocked}
                 viewMode={viewMode}
                 onSplitStart={handleSplitStart}
               />
