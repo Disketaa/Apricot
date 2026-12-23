@@ -99,7 +99,7 @@ export const Filmstrip = React.memo(function Filmstrip() {
   );
   const itemCount = photos.length + pendingImportCount;
 
-  const { areaRef, columns, horizontal, range, virtualizer } = useGalleryGrid(
+  const { areaRef, columns, columnStep, horizontal, range, virtualizer } = useGalleryGrid(
     scrollRef,
     itemCount,
     activeIndex,
@@ -391,7 +391,7 @@ export const Filmstrip = React.memo(function Filmstrip() {
         ) : (
           <div
             ref={areaRef}
-            className="group/filmstrip relative flex min-h-[88px] flex-1 items-start overflow-hidden rounded-tl-lg bg-[#1C1C1E]/90 p-2 "
+            className={`group/filmstrip relative flex min-h-[88px] flex-1 overflow-hidden rounded-tl-lg bg-[#1C1C1E]/90 p-2 ${horizontal ? "flex-col justify-center" : "flex-row"}`}
           >
             {pendingImportCount > 0 && (
               <span role="status" className="sr-only">
@@ -405,6 +405,7 @@ export const Filmstrip = React.memo(function Filmstrip() {
               aria-multiselectable="true"
               aria-busy={pendingImportCount > 0}
               data-gallery-columns={columns}
+              data-gallery-column-step={columnStep}
               tabIndex={0}
               onPointerDown={() => setShowFocusOutline(false)}
               onBlur={() => setShowFocusOutline(true)}
@@ -426,7 +427,7 @@ export const Filmstrip = React.memo(function Filmstrip() {
                   requestDelete();
                 }
               }}
-              className={`min-h-0 min-w-0 flex-1 [overflow-anchor:none] [scrollbar-width:none] ${horizontal ? "h-[72px] overflow-x-auto overflow-y-hidden" : "self-stretch overflow-x-hidden overflow-y-auto"} ${showFocusOutline ? "focus-visible:outline focus-visible:outline-white/40" : "outline-none"}`}
+              className={`min-h-0 min-w-0 [overflow-anchor:none] [scrollbar-width:none] ${horizontal ? "h-[72px] shrink-0 overflow-x-auto overflow-y-hidden" : "flex-1 self-stretch overflow-x-hidden overflow-y-auto"} ${showFocusOutline ? "focus-visible:outline focus-visible:outline-white/40" : "outline-none"}`}
             >
               <div
                 ref={rowRef}
@@ -438,7 +439,7 @@ export const Filmstrip = React.memo(function Filmstrip() {
               >
                 {virtualIndices.map((index) => {
                   const photo = photos[index];
-                  const { x, y } = galleryTilePosition(index, columns);
+                  const { x, y } = galleryTilePosition(index, columns, columnStep);
                   if (!photo) {
                     return (
                       <div

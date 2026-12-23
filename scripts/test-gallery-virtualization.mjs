@@ -4,6 +4,7 @@ import {
   galleryAnchor,
   galleryAnchoredOffset,
   galleryColumns,
+  galleryGeometry,
   galleryLine,
   galleryLineCount,
   galleryScrollThumb,
@@ -38,6 +39,30 @@ for (const index of [0, 11, 12, 123, 599, 999]) {
   const newAnchor = galleryAnchor(columns, verticalOffset, verticalSize, index);
   const restored = galleryAnchoredOffset(newAnchor, 0, 1000, horizontalSize);
   assert.ok(index * 80 >= restored && index * 80 + GALLERY_TILE <= restored + horizontalSize);
+}
+
+for (const width of [544, 944, 952, 1424]) {
+  const horizontal = galleryGeometry(width, 96, 1000);
+  const slots = galleryColumns(width, 152);
+  assert.equal(horizontal.columns, 0);
+  const end = galleryTilePosition(slots - 1, 0, horizontal.columnStep).x + GALLERY_TILE;
+  assert.ok(Math.abs(end - width) < 0.001);
+  const multi = galleryGeometry(width, 352, 1000);
+  const last = galleryTilePosition(multi.columns - 1, multi.columns, multi.columnStep);
+  assert.ok(Math.abs(width - last.x - GALLERY_TILE - 12) < 0.001);
+  assert.deepEqual(
+    galleryTilesInArea(1000, multi.columns, last.x + 1, 1, last.x + 2, 2, multi.columnStep),
+    [multi.columns - 1]
+  );
+  assert.equal(galleryGeometry(width, 352, 2).columnStep, 80);
+  const offset = galleryAnchoredOffset(
+    { index: 999, delta: 0 },
+    0,
+    1000,
+    width,
+    horizontal.columnStep
+  );
+  assert.ok(Math.abs(999 * horizontal.columnStep + GALLERY_TILE - offset - width) < 0.001);
 }
 
 const flush = () => new Promise((resolve) => setImmediate(resolve));

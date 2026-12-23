@@ -89,7 +89,8 @@ export function PhotoSelectionSurface({
       clipLeft - x,
       clipTop - y,
       clipRight - x,
-      clipBottom - y
+      clipBottom - y,
+      Number(scroll.dataset.galleryColumnStep) || undefined
     ).map((index) => visiblePhotos[index].id);
   }
 

@@ -10,12 +10,11 @@ import {
 import { type RefObject, useCallback, useLayoutEffect, useRef, useState } from "react";
 
 import {
-  GALLERY_GAP,
   GALLERY_STRIDE,
   GALLERY_TILE,
   galleryAnchor,
   galleryAnchoredOffset,
-  galleryColumns,
+  galleryGeometry,
   galleryLine,
   galleryLineCount,
 } from "./galleryGridLayout";
@@ -27,10 +26,14 @@ export function useGalleryGrid(
   scope: string
 ) {
   const areaRef = useRef<HTMLDivElement>(null);
-  const [columns, setColumns] = useState(0);
+  const [{ columns, columnStep }, setGeometry] = useState({
+    columns: 0,
+    columnStep: GALLERY_STRIDE,
+  });
   const horizontal = columns === 0;
-  const latest = useRef({ columns, count, activeIndex });
-  latest.current = { columns, count, activeIndex };
+  const lineStep = horizontal ? columnStep : GALLERY_STRIDE;
+  const latest = useRef({ columns, columnStep, count, activeIndex });
+  latest.current = { columns, columnStep, count, activeIndex };
   const pending = useRef<{
     columns: number;
     anchor: ReturnType<typeof galleryAnchor>;
@@ -67,14 +70,14 @@ export function useGalleryGrid(
   const extractRange = useCallback(
     (range: Range) =>
       defaultRangeExtractor(pending.current?.columns === columns ? pending.current.range : range),
-    [columns]
+    [columns, columnStep]
   );
 
   const virtualizer = useVirtualizer<HTMLDivElement, HTMLDivElement>({
     count: galleryLineCount(count, columns),
     getScrollElement: () => scrollRef.current,
     estimateSize: () => GALLERY_TILE,
-    gap: GALLERY_GAP,
+    gap: lineStep - GALLERY_TILE,
     horizontal,
     overscan: horizontal ? 2 : 1,
     observeElementRect: observeRect,
@@ -102,9 +105,14 @@ export function useGalleryGrid(
       const original = latest.current;
       const width = area.clientWidth - paddingX;
       const height = area.clientHeight - paddingY;
-      const next = galleryColumns(width, height);
+      const geometry = galleryGeometry(width, height, original.count);
+      const next = geometry.columns;
       const size = next ? height : width;
-      if (next === original.columns) {
+      if (
+        next === original.columns &&
+        (next !== 0 || geometry.columnStep === original.columnStep)
+      ) {
+        if (geometry.columnStep !== original.columnStep) setGeometry(geometry);
         previousSize = size;
         return;
       }
@@ -113,10 +121,12 @@ export function useGalleryGrid(
         original.columns,
         oldHorizontal ? scroll.scrollLeft : scroll.scrollTop,
         previousSize ?? (oldHorizontal ? scroll.clientWidth : scroll.clientHeight),
-        original.activeIndex
+        original.activeIndex,
+        oldHorizontal ? original.columnStep : GALLERY_STRIDE
       );
       previousSize = size;
-      const offset = galleryAnchoredOffset(anchor, next, original.count, size);
+      const nextStep = next ? GALLERY_STRIDE : geometry.columnStep;
+      const offset = galleryAnchoredOffset(anchor, next, original.count, size, nextStep);
       const lines = galleryLineCount(original.count, next);
       pending.current = {
         columns: next,
@@ -124,13 +134,13 @@ export function useGalleryGrid(
         // Render the upcoming axis at its anchored offset on the first commit.
         // Otherwise the old scroll offset can briefly unmount all visible cards.
         range: {
-          startIndex: Math.floor(offset / GALLERY_STRIDE),
-          endIndex: Math.min(lines - 1, Math.floor((offset + size - 1) / GALLERY_STRIDE)),
+          startIndex: Math.floor(offset / nextStep),
+          endIndex: Math.min(lines - 1, Math.floor((offset + size - 1) / nextStep)),
           count: lines,
           overscan: next ? 1 : 2,
         },
       };
-      setColumns(next);
+      setGeometry(geometry);
     };
     measure();
     const observer = new ResizeObserver(() => {
@@ -141,7 +151,7 @@ export function useGalleryGrid(
       observer.disconnect();
       if (frame) cancelAnimationFrame(frame);
     };
-  }, [hasItems, scrollRef]);
+  }, [count, hasItems, scrollRef]);
 
   useLayoutEffect(() => {
     const scroll = scrollRef.current;
@@ -151,7 +161,8 @@ export function useGalleryGrid(
       transition.anchor,
       columns,
       count,
-      horizontal ? scroll.clientWidth : scroll.clientHeight
+      horizontal ? scroll.clientWidth : scroll.clientHeight,
+      lineStep
     );
     scroll.scrollLeft = horizontal ? offset : 0;
     scroll.scrollTop = horizontal ? 0 : offset;
@@ -160,26 +171,30 @@ export function useGalleryGrid(
     notifyRect.current?.({ width: scroll.clientWidth, height: scroll.clientHeight });
     notifyOffset.current?.(horizontal ? scroll.scrollLeft : scroll.scrollTop, false);
     pending.current = null;
-  }, [columns, count, horizontal, scrollRef]);
+  }, [columns, count, horizontal, lineStep, scrollRef]);
 
   useLayoutEffect(() => {
     const scroll = scrollRef.current;
-    if (!scroll || !horizontal) return;
+    const area = areaRef.current;
+    if (!scroll || !area) return;
     const onWheel = (event: WheelEvent) => {
-      if (
-        event.ctrlKey ||
-        event.metaKey ||
-        event.shiftKey ||
-        Math.abs(event.deltaY) <= Math.abs(event.deltaX) ||
-        scroll.scrollWidth <= scroll.clientWidth
-      )
-        return;
-      const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? scroll.clientWidth : 1;
+      if (event.ctrlKey || event.metaKey || event.defaultPrevented) return;
+      if (!horizontal && event.target instanceof Node && scroll.contains(event.target)) return;
+      const viewport = horizontal ? scroll.clientWidth : scroll.clientHeight;
+      if ((horizontal ? scroll.scrollWidth : scroll.scrollHeight) <= viewport) return;
+      const delta =
+        horizontal && Math.abs(event.deltaX) >= Math.abs(event.deltaY)
+          ? event.deltaX
+          : event.deltaY;
+      if (!delta) return;
+      const scale = event.deltaMode === 1 ? 16 : event.deltaMode === 2 ? viewport : 1;
       event.preventDefault();
-      scroll.scrollLeft += event.deltaY * scale;
+      event.stopPropagation();
+      if (horizontal) scroll.scrollLeft += delta * scale;
+      else scroll.scrollTop += delta * scale;
     };
-    scroll.addEventListener("wheel", onWheel, { passive: false });
-    return () => scroll.removeEventListener("wheel", onWheel);
+    area.addEventListener("wheel", onWheel, { passive: false });
+    return () => area.removeEventListener("wheel", onWheel);
   }, [horizontal, hasItems, scrollRef]);
 
   const lastActive = useRef<{ index: number; scope: string } | null>(null);
@@ -197,5 +212,5 @@ export function useGalleryGrid(
   }, [activeIndex, columns, scope, scrollRef, virtualizer]);
 
   const range = pending.current?.columns === columns ? pending.current.range : virtualizer.range;
-  return { areaRef, columns, horizontal, range, virtualizer };
+  return { areaRef, columns, columnStep, horizontal, range, virtualizer };
 }

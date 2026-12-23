@@ -59,7 +59,7 @@ export function GalleryScrollIndicator({
     <div
       ref={trackRef}
       aria-hidden="true"
-      className={`pointer-events-none absolute z-10 opacity-0 transition-opacity duration-200 group-hover/filmstrip:opacity-100 group-focus-within/filmstrip:opacity-100 data-[scrolling=true]:opacity-100 motion-reduce:transition-none ${horizontal ? "inset-x-2 top-20 h-1" : "inset-y-2 right-1 w-1"}`}
+      className={`pointer-events-none relative shrink-0 opacity-0 transition-opacity duration-200 group-hover/filmstrip:opacity-100 group-focus-within/filmstrip:opacity-100 data-[scrolling=true]:opacity-100 motion-reduce:transition-none ${horizontal ? "mt-2 h-1" : "ml-2 w-1"}`}
     >
       <div
         key={horizontal ? "x" : "y"}
