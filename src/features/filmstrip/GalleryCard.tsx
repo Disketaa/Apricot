@@ -49,7 +49,8 @@ export const GalleryCard = memo(function GalleryCard({
         )
       }
       title={`${photo.name}${photo.processedPath ? " - обработано" : ""}${photo.liked ? " - избранное" : ""}`}
-      className="group absolute top-0 left-0 h-[72px] w-[72px] cursor-pointer overflow-hidden rounded-lg bg-[#2C2C2E] [contain:paint]"
+      data-processing={processing || undefined}
+      className="filmstrip-photo-surface group absolute top-0 left-0 h-[72px] w-[72px] cursor-pointer overflow-hidden rounded-lg [contain:paint]"
       style={{ transform: `translate(${x}px, ${y}px)` }}
     >
       {projectId && (src || photo.processedPath) && (

@@ -444,7 +444,7 @@ export const Filmstrip = React.memo(function Filmstrip() {
                       <div
                         key={`pending-${index}`}
                         aria-hidden
-                        className="pointer-events-none absolute top-0 left-0 h-[72px] w-[72px] rounded-lg bg-[#2C2C2E]"
+                        className="filmstrip-photo-surface pointer-events-none absolute top-0 left-0 h-[72px] w-[72px] rounded-lg"
                         style={{ transform: `translate(${x}px, ${y}px)` }}
                       />
                     );

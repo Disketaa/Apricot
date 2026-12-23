@@ -789,15 +789,28 @@
   }
 }
 
-/* A static tint keeps the processed marker without painting a glow on every frame. */
+/* A still placeholder gives unloaded thumbnails a visible state without a shimmer per tile. */
+.filmstrip-photo-surface {
+  background: linear-gradient(135deg, #39393c, #2c2c2e 75%);
+}
+
+/* Only photos being processed blur their small, already loaded thumbnail. */
+.filmstrip-photo-surface[data-processing="true"] > img {
+  filter: blur(7px);
+  transform: scale(1.16);
+}
+
+/* Paint the processed glow once instead of animating the shadow. */
 .processed-indicator {
   position: absolute;
   inset: 0;
   z-index: 1;
-  border: 1px solid rgba(177, 205, 255, 0.62);
+  border: 1px solid rgba(177, 205, 255, 0.78);
   border-radius: inherit;
   pointer-events: none;
-  background: linear-gradient(135deg, rgba(177, 205, 255, 0.12), transparent 42%);
+  box-shadow:
+    inset 0 0 5px rgba(177, 205, 255, 0.48),
+    inset 0 0 15px rgba(189, 176, 255, 0.36);
 }
 
 .processed-photo-glow {

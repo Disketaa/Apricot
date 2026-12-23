@@ -5,6 +5,7 @@ import {
 } from "@features/project-macros/processingProgress";
 import { useProcessingProgress } from "@features/project-macros/useProcessingProgress";
 import type { PhotoItem } from "@shared/types";
+import { LoaderCircle } from "lucide-react";
 
 const STAGE_LABELS: Record<ProcessingStage, string> = {
   queued: "В очереди",
@@ -18,15 +19,19 @@ const STAGE_LABELS: Record<ProcessingStage, string> = {
 
 export function ActiveProcessedIndicator({ photo }: { photo: PhotoItem }) {
   const { snapshot } = useProcessingProgress();
-  return <ProcessedIndicator photo={photo} view={getProcessingPhotoView(snapshot, photo.id)} />;
+  return (
+    <ProcessedIndicator photo={photo} view={getProcessingPhotoView(snapshot, photo.id)} running />
+  );
 }
 
 export function ProcessedIndicator({
   photo,
   view,
+  running = false,
 }: {
   photo: PhotoItem;
   view: ProcessingPhotoView | null;
+  running?: boolean;
 }) {
   if (!view && !photo.processedPath) return null;
   if (!view || view.stage === "completed") {
@@ -40,8 +45,15 @@ export function ProcessedIndicator({
       aria-label={`${label}: ${photo.name}`}
     >
       {view.stage !== "failed" && (
-        <span className="rounded bg-[#1C1C1E]/90 px-1.5 py-0.5 text-[10px] text-white/90 tabular-nums">
-          {view.percent !== undefined ? `${Math.round(view.percent)}%` : "…"}
+        <span className="flex items-center gap-1 rounded bg-[#1C1C1E]/90 px-1.5 py-0.5 text-[10px] text-white/90 tabular-nums">
+          {running && view.percent === undefined && (
+            <LoaderCircle
+              aria-hidden="true"
+              className="size-3 motion-safe:animate-spin"
+              strokeWidth={1.5}
+            />
+          )}
+          {view.percent !== undefined ? `${Math.round(view.percent)}%` : running ? null : "…"}
         </span>
       )}
     </div>
