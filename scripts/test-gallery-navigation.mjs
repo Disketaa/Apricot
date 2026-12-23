@@ -269,10 +269,26 @@ const moving = 2;
 const minX = measuredLeft[0] - measuredLeft[moving];
 const maxX =
   measuredLeft.at(-1) + measuredWidths.at(-1) - measuredWidths[moving] - measuredLeft[moving];
-assert.equal(galleryTabMagneticOffset(-500, -500, minX, maxX), minX);
-assert.equal(galleryTabMagneticOffset(500, 500, minX, maxX), maxX);
-assert.ok(galleryTabMagneticOffset(500, maxX - 10, minX, maxX) <= maxX);
-assert.ok(galleryTabMagneticOffset(-500, minX + 10, minX, maxX) >= minX);
+const farLeft = galleryTabMagneticOffset(-10000, minX, minX, maxX);
+const farRight = galleryTabMagneticOffset(10000, maxX, minX, maxX);
+const nearRight = galleryTabMagneticOffset(maxX + 4, maxX, minX, maxX);
+const middleRight = galleryTabMagneticOffset(maxX + 8, maxX, minX, maxX);
+assert.ok(farLeft < minX && farLeft >= minX - 10);
+assert.ok(farRight > maxX && farRight <= maxX + 10);
+assert.ok(galleryTabMagneticOffset(10000, maxX - 10, minX, maxX) <= maxX + 10);
+assert.ok(galleryTabMagneticOffset(-10000, minX + 10, minX, maxX) >= minX - 10);
+assert.ok(middleRight - nearRight < nearRight - maxX);
+assert.equal(galleryTabDropIndex([30, 95, 188, 276], -10000, 2), 0);
+assert.equal(galleryTabDropIndex([30, 95, 188, 276], 10000, 2), 3);
+const released = galleryTabSpring(farRight, maxX).map(({ transform }) =>
+  Number(transform.slice("translateX(".length, -"px)".length))
+);
+assert.equal(released.at(-1), maxX);
+assert.ok(
+  released.every(
+    (sample, index) => sample >= maxX && (index === 0 || sample <= released[index - 1])
+  )
+);
 assert.ok(
   galleryTabSpring(maxX, minX).every(({ transform }) => {
     const value = Number(transform.slice("translateX(".length, -"px)".length));

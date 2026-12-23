@@ -8,6 +8,8 @@ export const GALLERY_TAB_ORDER: readonly GalleryFolder[] = [
 ];
 const STORAGE_KEY = "apricot:gallery-tab-order";
 const DRAG_THRESHOLD = 5;
+const TAB_EDGE_TRAVEL = 10;
+const TAB_EDGE_RESISTANCE = 18;
 
 type TabStorage = Pick<Storage, "getItem" | "setItem">;
 
@@ -78,7 +80,10 @@ export function galleryTabMagneticOffset(
   const clamp = (value: number) => Math.min(max, Math.max(min, value));
   const position = clamp(pointer);
   const difference = clamp(target) - position;
-  return clamp(position + difference * 0.3 * Math.max(0, 1 - Math.abs(difference) / 30));
+  const magnetic = clamp(position + difference * 0.3 * Math.max(0, 1 - Math.abs(difference) / 30));
+  const beyond = pointer - position;
+  // Resistance increases away from the nominal edge; visual travel is strictly bounded.
+  return magnetic + TAB_EDGE_TRAVEL * (beyond / (TAB_EDGE_RESISTANCE + Math.abs(beyond)));
 }
 
 // Critically damped spring, sampled for Web Animations without overshoot.
