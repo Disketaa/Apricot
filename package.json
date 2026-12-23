@@ -1,7 +1,7 @@
 {
   "name": "_tauri_init",
   "private": true,
-  "version": "0.2.1",
+  "version": "0.2.2",
   "type": "module",
   "scripts": {
     "predev": "powershell -NoProfile -Command \"$c = Get-NetTCPConnection -LocalPort 1420 -ErrorAction SilentlyContinue; if ($c) { $c.OwningProcess | Select-Object -Unique | ForEach-Object { Stop-Process -Id $_ -Force -ErrorAction SilentlyContinue } }; exit 0\"",
