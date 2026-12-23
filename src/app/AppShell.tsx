@@ -199,7 +199,7 @@ export const AppShell: React.FC = () => {
                 <StudioIconButton
                   icon={ChevronUp}
                   label="Показать галерею"
-                  onClick={gallery.expand}
+                  onClick={gallery.expandToMinimum}
                 />
               </div>
             ) : null}

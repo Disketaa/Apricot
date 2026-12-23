@@ -62,6 +62,13 @@ export function usePanelSize(key: string, initial: number, min: number, availabl
     }
     setDragging(false);
   };
+  const expand = (requested = restoreSize.current) => {
+    if (requested !== null) {
+      setSize(requested);
+      restoreSize.current = null;
+    }
+    changeCollapsed(false);
+  };
   return {
     size,
     expandedSize,
@@ -77,13 +84,8 @@ export function usePanelSize(key: string, initial: number, min: number, availabl
     },
     setDragging,
     finishResize,
-    expand: () => {
-      if (restoreSize.current !== null) {
-        setSize(restoreSize.current);
-        restoreSize.current = null;
-      }
-      changeCollapsed(false);
-    },
+    expand: () => expand(),
+    expandToMinimum: () => expand(min),
     collapse: () => {
       restoreSize.current = expandedSize;
       changeCollapsed(true);

@@ -255,11 +255,10 @@ export const Filmstrip: React.FC = () => {
           {currentUndoError}
         </span>
       )}
-      <div className="relative mt-auto flex w-full shrink-0 flex-col">
+      <div className="flex min-h-0 flex-1 flex-col pt-1">
         <div
           data-gallery-actions
-          style={{ bottom: FILMSTRIP_PHOTO_SIZE + FILMSTRIP_PHOTO_GAP * 2 }}
-          className="absolute left-1/2 mb-2 flex h-12 max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-4 rounded-xl border border-white/[0.12] bg-[#1C1C1E]/55 px-3 shadow-xl backdrop-blur-2xl backdrop-saturate-180"
+          className="absolute bottom-full left-1/2 mb-2 flex h-12 max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-4 rounded-xl border border-white/[0.12] bg-[#1C1C1E]/55 px-3 shadow-xl backdrop-blur-2xl backdrop-saturate-180 transition-opacity duration-[220ms] inert:pointer-events-none inert:opacity-0 motion-reduce:transition-none"
         >
           <div className="flex shrink-0 items-center gap-4 text-xs font-medium text-white/60 tabular-nums">
             <span
@@ -323,12 +322,12 @@ export const Filmstrip: React.FC = () => {
         </div>
         <GalleryTabs />
         {itemCount === 0 ? (
-          <div className="flex h-[88px] shrink-0 items-center rounded-tl-lg bg-[#1C1C1E]/45 px-3 text-xs text-white/45 backdrop-blur-2xl backdrop-saturate-180">
+          <div className="flex min-h-[88px] flex-1 items-center rounded-tl-lg bg-[#1C1C1E]/45 px-3 text-xs text-white/45 backdrop-blur-2xl backdrop-saturate-180">
             {folder === "favorites" && "Пока нет лучших фотографий"}
             {folder === "processed" && "Пока нет обработанных фотографий"}
           </div>
         ) : (
-          <div className="flex h-[88px] shrink-0 overflow-hidden rounded-tl-lg bg-[#1C1C1E]/45 p-2 backdrop-blur-2xl backdrop-saturate-180">
+          <div className="flex min-h-[88px] flex-1 items-start overflow-hidden rounded-tl-lg bg-[#1C1C1E]/45 p-2 backdrop-blur-2xl backdrop-saturate-180">
             {pendingImportCount > 0 && (
               <span role="status" className="sr-only">
                 Импорт фото…
@@ -361,7 +360,7 @@ export const Filmstrip: React.FC = () => {
                   requestDelete();
                 }
               }}
-              className={`min-w-0 flex-1 overflow-x-auto overflow-y-hidden ${showFocusOutline ? "focus-visible:outline focus-visible:outline-white/40" : "outline-none"}`}
+              className={`h-[72px] min-w-0 flex-1 overflow-x-auto overflow-y-hidden ${showFocusOutline ? "focus-visible:outline focus-visible:outline-white/40" : "outline-none"}`}
             >
               <div
                 key={folder}
