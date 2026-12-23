@@ -10,7 +10,7 @@ import { StudioConfirmDialog, StudioIconButton, StudioLoadingGradient } from "@s
 import { useVirtualizer } from "@tanstack/react-virtual";
 import { convertFileSrc } from "@tauri-apps/api/core";
 import { Images, RotateCcw, Trash2 } from "lucide-react";
-import React, { useEffect, useMemo, useRef, useState } from "react";
+import React, { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 
 import { isPhotoLocked, useEditorStore } from "@/store/useEditorStore";
 
@@ -59,6 +59,8 @@ export const Filmstrip: React.FC = () => {
   const selectAllPhotos = useEditorStore((state) => state.selectAllPhotos);
   const selectPhotoArea = useEditorStore((state) => state.selectPhotoArea);
   const { footerRef, scrollRef, rowRef, previewSelection } = usePhotoSelectionGallery();
+  const actionsRef = useRef<HTMLDivElement>(null);
+  const [dockedActionsLeft, setDockedActionsLeft] = useState<number | null>(null);
   const selected = previewSelection ?? new Set(selectedIds);
   const canEdit = (photo: PhotoItem) =>
     !isUpdatingPhotos &&
@@ -87,6 +89,28 @@ export const Filmstrip: React.FC = () => {
     gap: FILMSTRIP_PHOTO_GAP,
     horizontal: true,
   });
+
+  useLayoutEffect(() => {
+    const footer = footerRef.current;
+    const actions = actionsRef.current;
+    const tabs = footer?.querySelector<HTMLElement>('[role="tablist"]');
+    if (!footer || !actions || !tabs) return;
+
+    const fitActions = () => {
+      const halfWidth = actions.offsetWidth / 2;
+      // Leave space for the tab drag's 10px elastic edge.
+      const minCenter = tabs.offsetLeft + tabs.offsetWidth + 16 + halfWidth;
+      const maxCenter = footer.clientWidth - 12 - halfWidth;
+      setDockedActionsLeft(minCenter <= maxCenter ? minCenter : null);
+    };
+
+    fitActions();
+    const observer = new ResizeObserver(fitActions);
+    observer.observe(footer);
+    observer.observe(tabs);
+    observer.observe(actions);
+    return () => observer.disconnect();
+  }, [footerRef]);
 
   const selectionKey = selectedIds.join("|");
   useEffect(() => {
@@ -257,8 +281,12 @@ export const Filmstrip: React.FC = () => {
       )}
       <div className="flex min-h-0 flex-1 flex-col gap-2">
         <div
+          ref={actionsRef}
           data-gallery-actions
-          className="absolute bottom-full left-1/2 mb-1 flex h-12 max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-4 rounded-xl border border-white/[0.12] bg-[#1C1C1E]/55 px-3 shadow-xl backdrop-blur-2xl backdrop-saturate-180 transition-opacity duration-[220ms] inert:pointer-events-none inert:opacity-0 motion-reduce:transition-none"
+          style={
+            dockedActionsLeft === null ? undefined : { left: `max(50%, ${dockedActionsLeft}px)` }
+          }
+          className={`absolute left-1/2 flex h-12 max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-4 rounded-xl border border-white/[0.12] bg-[#1C1C1E]/55 px-3 shadow-xl backdrop-blur-2xl backdrop-saturate-180 transition-opacity duration-[220ms] inert:pointer-events-none inert:opacity-0 motion-reduce:transition-none ${dockedActionsLeft === null ? "bottom-full mb-1" : "bottom-[calc(100%-24px)]"}`}
         >
           <div className="flex shrink-0 items-center gap-4 text-xs font-medium text-white/60 tabular-nums">
             <span
