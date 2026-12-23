@@ -2,15 +2,34 @@ import { useEffect, useRef, useState } from "react";
 
 const COLLAPSE_DISTANCE = 40;
 
-export function usePanelSize(key: string, initial: number, min: number, available: number) {
+export function usePanelSize(
+  key: string,
+  initial: number,
+  min: number,
+  available: number,
+  previousDefault?: number
+) {
+  const defaultKey = `${key}:default-size`;
   const [preferred, setPreferred] = useState(() => {
     try {
       const saved = Number(localStorage.getItem(key));
+      if (saved === previousDefault && localStorage.getItem(defaultKey) === null) return initial;
       return Number.isFinite(saved) && saved > 0 ? saved : initial;
     } catch {
       return initial;
     }
   });
+  useEffect(() => {
+    if (previousDefault === undefined) return;
+    try {
+      if (localStorage.getItem(defaultKey) !== null) return;
+      if (Number(localStorage.getItem(key)) === previousDefault)
+        localStorage.setItem(key, String(initial));
+      localStorage.setItem(defaultKey, String(initial));
+    } catch {
+      /* Storage is optional. */
+    }
+  }, [defaultKey, initial, key, previousDefault]);
   const [collapsed, setCollapsed] = useState(() => {
     try {
       return localStorage.getItem(`${key}:collapsed`) === "true";
