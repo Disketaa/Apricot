@@ -26,7 +26,7 @@ const exports = {
   reserveAndroidAnimationBatch: async () => {},
   replayMeituMacro: (...args) => ops.replay(...args),
   saveMeituPhoto: (project, worker) => ops.save(project, worker),
-  saveProjectDiagnostic: async () => {},
+  saveProjectDiagnostic: (value) => ops.saveDiagnostic(value),
   saveProjectResult: (...args) => ops.saveProject(...args),
   startBenchmarkTelemetry: async () => {},
   stopBenchmarkTelemetry: async () => {
@@ -162,6 +162,7 @@ function reset() {
     cancel: async () => {},
     notify: async () => {},
     getStore: () => ({ setProcessing() {}, addLog() {} }),
+    saveDiagnostic: async () => {},
     saveProject: async () => assert.fail("Unexpected Projects save"),
     recoverRuntime: async () => assert.fail("Unexpected runtime recovery"),
   });
@@ -746,7 +747,7 @@ function setupProject() {
   }
 }
 
-function setupNativeProject() {
+function setupNativeProject(selectionCount = 1) {
   ops.recoverPhoto = () => assert.fail("Unexpected native worker recovery");
   const { sources, opened, saved, notifications } = setupProject();
   const original = sources[0];
@@ -760,7 +761,7 @@ function setupNativeProject() {
       key === "apricot:meitu-template-bindings" ? JSON.stringify([...chain].reverse()) : null,
   };
   const editor = ops.getStore();
-  editor.selectedPhotoIds = [original];
+  editor.selectedPhotoIds = sources.slice(0, selectionCount);
   editor.recipes[original].templateChain = chain;
   editor.assignMacroChain = () => assert.fail("Do not write legacy macros in native mode");
   editor.assignTemplateChain = (id, entries) => {
@@ -776,7 +777,7 @@ function setupNativeProject() {
     assert.equal(options.prefetchJob, undefined);
     const scope = options.projectTemplate;
     assert.equal(scope.projectId, "project");
-    assert.equal(scope.photoId, original);
+    assert.equal(scope.photoId, path);
     assert.deepEqual(scope.templateNames, names);
     editorScopes.push(scope.runId);
     return { readinessMs: null, logs: [] };
@@ -793,6 +794,7 @@ function setupNativeProject() {
     saved,
     notifications,
     editorScopes,
+    sources,
     androidSaves: () => androidSaves,
     runNative: (signal = new AbortController().signal) => runProjectTemplates(original, signal),
   };
@@ -940,6 +942,69 @@ function setupNativeProject() {
   assert.equal(result.cancelled, true);
   assert.deepEqual(opened, [original]);
   assert.equal(androidSaves(), 0);
+}
+
+const partialEffect = "[project-template-retry:effect-unconfirmed] delta=0.45";
+const emptyCatalog = "[project-template-retry:empty-catalog] panel still empty";
+for (const fixture of [
+  { second: partialEffect, skip: true },
+  { second: emptyCatalog },
+  { first: emptyCatalog, second: partialEffect },
+  { second: partialEffect, resetFails: true },
+  { second: partialEffect, cancelOnReset: true },
+  { second: "Meitu Android runtime lost: ambiguous owner" },
+  { second: "Meitu: an unconfirmed export remains for recovery" },
+]) {
+  const { original, sources, opened, saved, notifications, editorScopes, androidSaves, runNative } =
+    setupNativeProject(2);
+  const controller = new AbortController();
+  const attempts = [];
+  const recoveries = [];
+  const snapshots = [];
+  const confirmed = [];
+  ops.saveDiagnostic = async (value) => snapshots.push(value.report);
+  ops.applyProject = async (_name, _runId, identity) => {
+    attempts.push(identity.photoId);
+    if (identity.photoId === original)
+      throw new Error(attempts.length === 1 ? (fixture.first ?? partialEffect) : fixture.second);
+    return verifiedTemplate;
+  };
+  ops.recoverPhoto = async (worker, resetRecovery, runId) => {
+    assert.equal(worker, 0);
+    assert.equal(runId, editorScopes[0]);
+    assert.equal(androidSaves(), 0, "Never export the rejected photo");
+    recoveries.push(resetRecovery);
+    if (resetRecovery && fixture.resetFails) throw new Error("Cannot prove editor ownership");
+    if (resetRecovery && fixture.cancelOnReset) controller.abort();
+    return "worker_id=0 user_id=0 display_id=18 cold recovery_ms=20";
+  };
+  ops.confirm = async (_worker, path) => confirmed.push(path);
+  const fixtureResult = await runNative(controller.signal);
+  const resets = fixture.skip || fixture.resetFails || fixture.cancelOnReset;
+  assert.deepEqual(recoveries, resets ? [false, true] : [false]);
+  assert.deepEqual(opened, fixture.skip ? [original, original, sources[1]] : [original, original]);
+  assert.deepEqual(attempts.slice(0, 2), [original, original]);
+  assert.equal(attempts.filter((photo) => photo === original).length, 2);
+  assert.deepEqual(saved, fixture.skip ? [sources[1]] : []);
+  assert.deepEqual(confirmed, fixture.skip ? ["host-" + sources[1]] : []);
+  assert.equal(androidSaves(), fixture.skip ? 1 : 0);
+  assert.equal(fixtureResult.cancelled, Boolean(fixture.cancelOnReset));
+  const report = snapshots.at(-1);
+  if (fixture.skip) {
+    assert.equal(fixtureResult.saved, 1);
+    assert.equal(fixtureResult.failures.length, 1);
+    assert.match(report, /Skipped unverified effects: jobs=1/);
+    assert.match(report, /Finished: saved=1\/2 errors=1/);
+    assert.match(report, /recovery_ok=1 recovery_failed=0/);
+    assert.match(report, /local_next_photo_reset=ok/);
+    assert.doesNotMatch(report, /Processing stopped:/);
+    assert.equal(notifications[0].successful, 1);
+    assert.equal(notifications[0].failed, 1);
+    assert.equal(notifications[0].outcome, "finished");
+  } else {
+    assert.doesNotMatch(report, /Skipped unverified effects/);
+    assert.equal(notifications[0].outcome, fixture.cancelOnReset ? "cancelled" : "critical");
+  }
 }
 
 console.log("Benchmark, Projects scenario and native template chain recovery tests passed");

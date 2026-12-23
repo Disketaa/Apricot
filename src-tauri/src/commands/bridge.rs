@@ -1285,6 +1285,16 @@ impl ProjectBatch {
         self.recovery_used = false;
     }
 
+    fn ensure_native_template_recovery(&self, reset_recovery: bool) -> Result<(), String> {
+        if self.export_blocked() || self.phase != ProjectEditorPhase::EditorActive {
+            return Err("Meitu: native Project retry is only safe before export".into());
+        }
+        if self.recovery_used != reset_recovery {
+            return Err("Meitu: native Project retry does not match the recovery state".into());
+        }
+        Ok(())
+    }
+
     fn begin_cold_recovery(&mut self) -> Result<(), String> {
         if self.export_blocked()
             || self.confirmed_exports == 0
@@ -2174,7 +2184,7 @@ pub async fn recover_meitu_project_open(
         }
         let started = Instant::now();
         let retry = if let Some(run) = template_run_id {
-            if !photo_retry || reset_recovery || worker::index() != 0 || worker::user() != 0 {
+            if !photo_retry || worker::index() != 0 || worker::user() != 0 {
                 return Err("Meitu: invalid native Project retry".into());
             }
             android_animations::ensure_owner(&run)?;
@@ -2184,9 +2194,7 @@ pub async fn recover_meitu_project_open(
             let owner =
                 hierarchy_target().ok_or("Meitu: native Project retry lost its display owner")?;
             let batch = project_batch().lock().map_err(|e| e.to_string())?;
-            if batch.export_blocked() || batch.phase != ProjectEditorPhase::EditorActive {
-                return Err("Meitu: native Project retry is only safe before export".into());
-            }
+            batch.ensure_native_template_recovery(reset_recovery)?;
             let identity = batch
                 .project_template_photo
                 .as_ref()
@@ -2194,7 +2202,8 @@ pub async fn recover_meitu_project_open(
                     binding.retry_identity(&run, &owner, batch.inputs.last().map(String::as_str))
                 })
                 .ok_or("Meitu: native Project retry lost the original binding")?;
-            Some((run, identity, old_pid))
+            // A reset retires the failed editor; only a retry binds the same original.
+            (!reset_recovery).then_some((run, identity, old_pid))
         } else {
             None
         };
@@ -8600,6 +8609,20 @@ mod meitu_window_tests {
         batch.begin_open().unwrap();
         assert!(batch.begin_cold_recovery().is_ok());
         assert!(batch.begin_cold_recovery().is_err());
+    }
+
+    #[test]
+    fn native_template_reset_requires_consumed_recovery_and_pre_export_editor() {
+        let mut batch = ProjectBatch::default();
+        assert!(batch.ensure_native_template_recovery(false).is_err());
+        batch.phase = ProjectEditorPhase::EditorActive;
+        assert!(batch.ensure_native_template_recovery(false).is_ok());
+        assert!(batch.ensure_native_template_recovery(true).is_err());
+        batch.begin_photo_cold_recovery(false).unwrap();
+        assert!(batch.ensure_native_template_recovery(false).is_err());
+        assert!(batch.ensure_native_template_recovery(true).is_ok());
+        batch.export_pending = true;
+        assert!(batch.ensure_native_template_recovery(true).is_err());
     }
 
     #[test]

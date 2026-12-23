@@ -58,6 +58,9 @@ export function createDiagnostics(
   let terminal = "";
   let finalization = "";
   let summary = "Running";
+  const skippedEffectJobs: string[] = [];
+  let skippedEffectChars = 0;
+  let skippedEffectOmitted = 0;
   let revision = 0;
   let pending: DiagnosticSnapshot | undefined;
   let writing = false;
@@ -95,6 +98,13 @@ export function createDiagnostics(
       ),
       ...(first ? ["First error: " + first] : []),
       ...(terminal ? ["Processing stopped: " + terminal] : []),
+      ...(skippedEffectJobs.length
+        ? [
+            "Skipped unverified effects: jobs=" +
+              skippedEffectJobs.join(",") +
+              (skippedEffectOmitted ? " omitted=" + skippedEffectOmitted : ""),
+          ]
+        : []),
       ...(finalization ? ["Finalization error: " + finalization] : []),
       summary,
     ];
@@ -182,6 +192,16 @@ export function createDiagnostics(
       if (kind === "stopped") terminal = entry;
       if (kind === "finalization") finalization = entry;
       note("error " + entry);
+    },
+    skippedEffect(job: number, photoId: string) {
+      const entry = /^\d{1,24}$/.test(photoId) ? `${job}:${photoId}` : String(job);
+      const length = entry.length + 1;
+      if (skippedEffectChars + length > 4096) skippedEffectOmitted++;
+      else {
+        skippedEffectJobs.push(entry);
+        skippedEffectChars += length;
+      }
+      checkpoint();
     },
     finish(saved: number, errors: number, cancelled: boolean, elapsed: number) {
       summary =

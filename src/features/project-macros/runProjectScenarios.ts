@@ -459,8 +459,12 @@ async function runProjectChain(
         },
         async (resetRecovery) => {
           const recoveryStarted = performance.now();
+          const preparingNextPhoto = templateRecoveryCause !== undefined && resetRecovery;
+          const diagnosticOperation = preparingNextPhoto
+            ? "local_next_photo_reset"
+            : "local_recovery";
           diagnostics.note(
-            `worker=${worker} job=${job + 1} local_recovery=started reset=${resetRecovery}`
+            `worker=${worker} job=${job + 1} ${diagnosticOperation}=started reset=${resetRecovery}`
           );
           addLog(
             `[worker] worker_id=${worker} photo=${photo.name} recovery_reset=${resetRecovery} original_error=${errorMessage(lastAttemptError)}`
@@ -471,20 +475,25 @@ async function runProjectChain(
               resetRecovery,
               templateRecoveryCause ? animationRunId : undefined
             );
-            if (templateRecoveryCause)
+            if (templateRecoveryCause) {
               diagnostics.note(`template_retry cause=${templateRecoveryCause} ${detail}`);
-            if (diagnostics) diagnostics.workers[worker].recovery++;
+              if (resetRecovery) {
+                workerOpenCounts.delete(worker);
+                rememberWorkerContexts([detail]);
+              }
+            }
+            if (!preparingNextPhoto) diagnostics.workers[worker].recovery++;
             diagnostics.note(
-              `worker=${worker} job=${job + 1} local_recovery=ok reset=${resetRecovery}`
+              `worker=${worker} job=${job + 1} ${diagnosticOperation}=ok reset=${resetRecovery}`
             );
             addLog(
               `[worker] worker_id=${worker} photo=${photo.name} cold_restart_ms=${Math.round(performance.now() - recoveryStarted)} outcome=success detail=${detail}`
             );
             return detail;
           } catch (error) {
-            if (diagnostics) diagnostics.workers[worker].recoveryFailed++;
+            if (!preparingNextPhoto) diagnostics.workers[worker].recoveryFailed++;
             diagnostics.failure(
-              `worker=${worker} job=${job + 1} local_recovery`,
+              `worker=${worker} job=${job + 1} ${diagnosticOperation}`,
               errorMessage(error)
             );
             addLog(
@@ -495,7 +504,20 @@ async function runProjectChain(
         },
         (error) => {
           const message = errorMessage(error);
-          if (templateRecoveryCause) return false;
+          if (templateRecoveryCause) {
+            // Recover only the worker for the next job, never this photo again.
+            return (
+              templateRecoveryCause === "effect-unconfirmed" &&
+              attemptNumber === 2 &&
+              job + 1 < total &&
+              context.stage === "template application" &&
+              !context.hostStored &&
+              !signal.aborted &&
+              !runtimeFailed &&
+              !shouldStopProjectRuntime(message) &&
+              message.startsWith("[project-template-retry:effect-unconfirmed] ")
+            );
+          }
           if (
             templates &&
             context.stage === "template application" &&
@@ -505,15 +527,15 @@ async function runProjectChain(
             !context.hostStored &&
             !shouldStopProjectRuntime(message)
           ) {
-            const kind = message.startsWith("[project-template-retry:empty-catalog] ")
+            const retryKind = message.startsWith("[project-template-retry:empty-catalog] ")
               ? "empty-catalog"
               : message.startsWith("[project-template-retry:effect-unconfirmed] ")
                 ? "effect-unconfirmed"
                 : undefined;
-            if (kind) {
-              templateRecoveryCause = kind;
+            if (retryKind) {
+              templateRecoveryCause = retryKind;
               diagnostics.note(
-                `worker=${worker} job=${job + 1} template_retry_started cause=${kind}`
+                `worker=${worker} job=${job + 1} template_retry_started cause=${retryKind}`
               );
               return true;
             }
@@ -529,11 +551,15 @@ async function runProjectChain(
         },
         () => signal.aborted || runtimeFailed
       );
+      const skippedAfterTemplateRetry =
+        templateRecoveryCause === "effect-unconfirmed" &&
+        result.status === "failed" &&
+        !result.workerRetired;
       if (templateRecoveryCause) {
         diagnostics.note(
           `worker=${worker} job=${job + 1} template_retry_result=${result.status} confirmed_export=${result.status === "success" && result.value}`
         );
-        if (result.status === "failed") runtimeResumeBlocked = true;
+        if (result.status === "failed" && !skippedAfterTemplateRetry) runtimeResumeBlocked = true;
       }
       if (result.status === "cancelled") {
         pendingIds.delete(photo.id);
@@ -606,8 +632,9 @@ async function runProjectChain(
         diagnostics.failure(
           `worker=${worker} job=${job + 1} stage=${context.stage}`,
           errorMessage(result.error),
-          "stopped"
+          skippedAfterTemplateRetry ? "attempt" : "stopped"
         );
+        if (skippedAfterTemplateRetry) diagnostics.skippedEffect(job + 1, photo.id);
         recordFailure(message);
       }
       if (result.error !== result.photoError) {
