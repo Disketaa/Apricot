@@ -5,6 +5,7 @@ import { useState } from "react";
 
 import { useEditorStore } from "@/store/useEditorStore";
 
+import { ProjectApplyAction } from "./ProjectApplyAction";
 import { ProjectManualMeituAction } from "./ProjectManualMeituAction";
 
 export function ProjectMacroPanel() {
@@ -76,7 +77,8 @@ export function ProjectMacroPanel() {
           )}
         </StudioSection>
       </div>
-      <div className="shrink-0 border-t border-white/[0.08] p-3">
+      <div className="flex shrink-0 flex-col gap-2 border-t border-white/[0.08] p-3">
+        <ProjectApplyAction sidebar />
         <ProjectManualMeituAction />
       </div>
     </div>

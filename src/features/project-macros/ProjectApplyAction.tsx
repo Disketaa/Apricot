@@ -1,5 +1,6 @@
 import { StudioButton } from "@shared/ui";
-import { useRef, useState } from "react";
+import { Play } from "lucide-react";
+import { create } from "zustand";
 
 import { useEditorStore } from "@/store/useEditorStore";
 
@@ -10,10 +11,13 @@ import {
 } from "./projectTemplateModel";
 import { runProjectTemplates } from "./runProjectScenarios";
 
-export function ProjectApplyAction() {
-  const batchAbort = useRef<AbortController | null>(null);
-  const [cancelling, setCancelling] = useState(false);
-  const [starting, setStarting] = useState(false);
+const useApplyOperation = create<{ controller: AbortController | null; cancelling: boolean }>(
+  () => ({ controller: null, cancelling: false })
+);
+
+export function ProjectApplyAction({ sidebar = false }: { sidebar?: boolean }) {
+  const stopping = useApplyOperation((state) => state.controller !== null);
+  const cancelling = useApplyOperation((state) => state.cancelling);
   const activePhotoId = useEditorStore((state) => state.activePhotoId);
   const photos = useEditorStore((state) => state.photos);
   const selectedIds = useEditorStore((state) => state.selectedPhotoIds);
@@ -39,13 +43,15 @@ export function ProjectApplyAction() {
     hasEligiblePhoto &&
     !isProcessing &&
     !isUpdatingPhotos;
-  const stopping = batchAbort.current !== null || cancelling;
-
   return (
-    <div className="flex min-w-0 items-center gap-3" aria-busy={starting || isProcessing}>
-      <div className="shrink-0">
+    <div
+      className={sidebar ? "w-full" : "flex min-w-0 items-center gap-3"}
+      aria-busy={stopping || isProcessing}
+    >
+      <div className={sidebar ? "w-full" : "shrink-0"}>
         <StudioButton
-          label={stopping ? "Остановить" : "Применить"}
+          label={stopping ? "Остановить" : sidebar ? "Начать обработку" : "Применить"}
+          icon={sidebar && !stopping ? Play : undefined}
           description={
             !chainAvailable
               ? "Выберите один доступный шаблон"
@@ -53,27 +59,27 @@ export function ProjectApplyAction() {
                 ? "Применить выбранный шаблон и сохранить результаты"
                 : "Шаблон уже применён к выбранным фото"
           }
-          variant={stopping ? "destructive" : "secondary"}
-          accent="apricot"
+          variant={stopping ? "destructive" : sidebar ? "primary" : "secondary"}
+          accent={sidebar ? undefined : "apricot"}
           disabled={(!canApply && !stopping) || cancelling}
           onClick={async () => {
-            if (batchAbort.current) {
-              batchAbort.current.abort();
-              setCancelling(true);
+            const operation = useApplyOperation.getState();
+            if (operation.controller) {
+              if (!operation.cancelling) {
+                useApplyOperation.setState({ cancelling: true });
+                operation.controller.abort();
+              }
               return;
             }
             if (!canApply || !activePhotoId) return;
             const controller = new AbortController();
-            batchAbort.current = controller;
-            setStarting(true);
+            useApplyOperation.setState({ controller });
             try {
               await runProjectTemplates(activePhotoId, controller.signal, chain);
             } catch {
               // Processing errors are reported through the existing diagnostics.
             } finally {
-              batchAbort.current = null;
-              setStarting(false);
-              setCancelling(false);
+              useApplyOperation.setState({ controller: null, cancelling: false });
             }
           }}
         />
