@@ -85,6 +85,106 @@ pub(super) enum ObservationResponse {
     Stopped,
 }
 
+#[derive(Default)]
+struct CaptureTrace {
+    session: String,
+    adb: Option<PathBuf>,
+    display: u32,
+    worker: usize,
+    user: u32,
+    helper_pid: Arc<std::sync::atomic::AtomicU32>,
+    sequence: u64,
+    command: &'static str,
+    sent_unix_ms: u128,
+    sent_at: Option<Instant>,
+    last_header_unix_ms: u128,
+    last_read_error: Option<(usize, bool)>,
+    errors_logged: u8,
+    probe_started: bool,
+}
+
+fn unix_ms() -> u128 {
+    std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis()
+}
+
+impl CaptureTrace {
+    fn send(&mut self, command: &'static str) {
+        self.sequence += 1;
+        self.command = command;
+        self.sent_unix_ms = unix_ms();
+        self.sent_at = Some(Instant::now());
+    }
+
+    fn header_error(&mut self, error: &std::io::Error, bytes: usize, pending: bool) {
+        let (bytes, pending) = *self.last_read_error.insert((bytes, pending));
+        let Some(adb) = self.adb.as_ref() else { return };
+        if self.errors_logged == 8 {
+            return;
+        }
+        self.errors_logged += 1;
+        let observed_at = unix_ms();
+        let helper = self.helper_pid.load(std::sync::atomic::Ordering::Relaxed);
+        eprintln!(
+            "[display.capture-trace] host_observed_unix_ms={observed_at} worker_id={} user_id={} display_id={} session={} helper_pid={helper} seq={} command={} send_unix_ms={} elapsed_ms={} last_header_unix_ms={} partial_header_bytes={bytes} pending={pending} errno={:?}",
+            self.worker,
+            self.user,
+            self.display,
+            self.session,
+            self.sequence,
+            self.command,
+            self.sent_unix_ms,
+            self.sent_at.map_or(0, |time| time.elapsed().as_millis()),
+            self.last_header_unix_ms,
+            error.raw_os_error(),
+        );
+        if self.probe_started || !is_read_timeout(error) {
+            return;
+        }
+        self.probe_started = true;
+        let adb = adb.clone();
+        let session = self.session.clone();
+        let display = self.display;
+        let sequence = self.sequence;
+        // Never delay the operation or join this failure-only status probe on teardown.
+        let _ = thread::Builder::new().name("image-reader-status".into()).spawn(move || {
+            let start = unix_ms();
+            let state = run_command(adb_cmd(&adb).arg("get-state"), Duration::from_millis(650));
+            let (transport, helper_status) = if state.success && state.stdout.trim() == "device" {
+                let helper_status = if helper == 0 {
+                    "unknown"
+                } else {
+                    let result = run_command(
+                        adb_cmd(&adb).args(["shell", "ps", "-p", &helper.to_string(), "-o", "ARGS"]),
+                        Duration::from_millis(650),
+                    );
+                    if result.success && result.stdout.lines().any(|line| {
+                        line.split_whitespace().any(|word| word == "ApricotDisplay")
+                            && line.split_whitespace().any(|word| word == session)
+                    }) {
+                        "observed"
+                    } else if result.timed_out {
+                        "unknown"
+                    } else {
+                        "not_observed"
+                    }
+                };
+                ("online", helper_status)
+            } else if state.timed_out {
+                ("timeout", "unknown")
+            } else {
+                ("not_verified", "unknown")
+            };
+            eprintln!(
+                "[display.capture-trace] phase=status session={session} display_id={display} seq={sequence} helper_pid={helper} host_timeout_unix_ms={observed_at} probe_start_unix_ms={start} probe_end_unix_ms={} adb={transport} helper={helper_status} teardown_may_have_started=true",
+                unix_ms()
+            );
+        });
+    }
+}
+
 struct ProjectChannel {
     reader: BufReader<TcpStream>,
     writer: TcpStream,
@@ -92,6 +192,7 @@ struct ProjectChannel {
     // Set after a header timeout: the abandoned request may still deliver a
     // delayed response, so the next command must drain it before sending.
     pending_response: bool,
+    trace: CaptureTrace,
 }
 
 // Header answers are tiny: one second is enough to decide the device is not
@@ -135,6 +236,7 @@ impl ProjectChannel {
                     if let Some(pos) = available.iter().position(|&byte| byte == b'\n') {
                         line.extend_from_slice(&available[..pos]);
                         self.reader.consume(pos + 1);
+                        self.trace.last_header_unix_ms = unix_ms();
                         return HeaderRead::Line(String::from_utf8_lossy(&line).into_owned());
                     }
                     line.extend_from_slice(available);
@@ -142,9 +244,12 @@ impl ProjectChannel {
                     self.reader.consume(consumed);
                 }
                 Err(error) if is_read_timeout(&error) && line.is_empty() => {
+                    self.trace.header_error(&error, 0, self.pending_response);
                     return HeaderRead::CleanTimeout(error);
                 }
                 Err(error) => {
+                    self.trace
+                        .header_error(&error, line.len(), self.pending_response);
                     let stage = if line.is_empty() {
                         "ImageReader latest read"
                     } else {
@@ -254,6 +359,11 @@ impl ProjectChannel {
             ObservationRequest::Snapshot(cursor) => format!("observe snapshot {cursor}\n"),
             ObservationRequest::Stop => "observe stop\n".into(),
         };
+        self.trace.send(match request {
+            ObservationRequest::Start => "observe-start",
+            ObservationRequest::Snapshot(_) => "observe-snapshot",
+            ObservationRequest::Stop => "observe-stop",
+        });
         self.writer
             .write_all(command.as_bytes())
             .and_then(|_| self.writer.flush())
@@ -269,7 +379,19 @@ impl ProjectChannel {
             HeaderRead::Line(header) => header,
             HeaderRead::CleanTimeout(error) => {
                 self.pending_response = true;
-                return Err(format!("ImageReader observation header timeout: {error}"));
+                return Err(format!(
+                    "ImageReader observation header timeout: display={} session={} helper_pid={} seq={} cmd={} send_ms={} last_header_ms={} errno={:?}; {error}",
+                    self.trace.display,
+                    self.trace.session,
+                    self.trace
+                        .helper_pid
+                        .load(std::sync::atomic::Ordering::Relaxed),
+                    self.trace.sequence,
+                    self.trace.command,
+                    self.trace.sent_unix_ms,
+                    self.trace.last_header_unix_ms,
+                    error.raw_os_error(),
+                ));
             }
             HeaderRead::Fatal(error) => {
                 self.broken = true;
@@ -345,6 +467,7 @@ impl ProjectChannel {
             return Err("ImageReader capture channel is closed".into());
         }
         self.resume_pending()?;
+        self.trace.send("latest");
         self.writer
             .write_all(format!("latest {last_sequence}\n").as_bytes())
             .and_then(|_| self.writer.flush())
@@ -413,6 +536,7 @@ impl ProjectChannel {
             return Err("ImageReader capture channel is closed".into());
         }
         self.resume_pending()?;
+        self.trace.send("capture");
         self.writer
             .write_all(b"capture\n")
             .and_then(|_| self.writer.flush())
@@ -477,6 +601,7 @@ impl ProjectChannel {
             return Err("ImageReader capture channel is closed".into());
         }
         self.resume_pending()?;
+        self.trace.send("stats");
         self.writer
             .write_all(b"stats\n")
             .and_then(|_| self.writer.flush())
@@ -792,8 +917,17 @@ impl AndroidDisplay {
                 .map_err(|error| format!("Starting ImageReader display: {error}"))?;
             let stderr = server.stderr.take().expect("piped display stderr");
             display.server = Some(server);
+            let helper_pid = Arc::new(std::sync::atomic::AtomicU32::new(0));
+            let helper_pid_reader = helper_pid.clone();
             display.threads.push(thread::spawn(move || {
                 for line in BufReader::new(stderr).lines().map_while(Result::ok) {
+                    if let Some(pid) = line
+                        .strip_prefix("[display.capture-trace] helper_pid=")
+                        .and_then(|line| line.split_whitespace().next())
+                        .and_then(|pid| pid.parse().ok())
+                    {
+                        helper_pid_reader.store(pid, std::sync::atomic::Ordering::Relaxed);
+                    }
                     eprintln!("[android] ImageReader display stderr: {line}");
                 }
             }));
@@ -831,6 +965,15 @@ impl AndroidDisplay {
                 writer,
                 broken: false,
                 pending_response: false,
+                trace: CaptureTrace {
+                    session: socket_name,
+                    adb: Some(adb.to_owned()),
+                    worker: display.worker_id,
+                    user: user_id,
+                    display: id,
+                    helper_pid,
+                    ..Default::default()
+                },
             }));
             display.hierarchy = Some(HierarchySession::start(
                 adb,
@@ -1187,6 +1330,7 @@ mod tests {
                 writer: client,
                 broken: false,
                 pending_response: false,
+                trace: CaptureTrace::default(),
             })),
         });
 
@@ -1243,6 +1387,7 @@ mod tests {
             writer: client,
             broken: false,
             pending_response: false,
+            trace: CaptureTrace::default(),
         };
         assert!(matches!(
             channel.observe(ObservationRequest::Start).unwrap(),
@@ -1274,6 +1419,11 @@ mod tests {
             channel.observe(ObservationRequest::Stop).unwrap(),
             ObservationResponse::Stopped
         ));
+        assert_eq!(channel.trace.sequence, 6);
+        assert_eq!(channel.trace.command, "observe-stop");
+        assert!(channel.trace.last_header_unix_ms >= channel.trace.sent_unix_ms);
+        assert_eq!(channel.trace.last_read_error, None);
+        assert!(!channel.trace.probe_started);
         server.join().unwrap();
     }
 
@@ -1358,6 +1508,7 @@ mod tests {
             writer: client,
             broken: false,
             pending_response: false,
+            trace: CaptureTrace::default(),
         };
         let first = channel.latest(0).err().unwrap();
         assert!(first.contains("header timeout"), "{first}");
@@ -1391,12 +1542,18 @@ mod tests {
             writer: client,
             broken: false,
             pending_response: false,
+            trace: CaptureTrace::default(),
         };
         let first = channel.latest(0).err().unwrap();
         assert!(first.contains("header timeout"), "{first}");
         assert!(channel.pending_response);
         let second = channel.latest(0).err().unwrap();
         assert!(second.contains("pending response timeout"), "{second}");
+        assert_eq!(
+            (channel.trace.sequence, channel.trace.command),
+            (1, "latest")
+        );
+        assert_eq!(channel.trace.last_read_error, Some((0, true)));
         assert!(channel.broken);
         assert_eq!(
             channel.latest(0).err().unwrap(),
@@ -1426,6 +1583,7 @@ mod tests {
             writer: client,
             broken: false,
             pending_response: false,
+            trace: CaptureTrace::default(),
         };
         let first = channel.latest(0).err().unwrap();
         assert!(
@@ -1433,6 +1591,11 @@ mod tests {
             "{first}"
         );
         assert!(channel.broken);
+        assert_eq!(
+            (channel.trace.sequence, channel.trace.command),
+            (1, "latest")
+        );
+        assert_eq!(channel.trace.last_read_error, Some((8, false)));
         assert_eq!(
             channel.latest(0).err().unwrap(),
             "ImageReader capture channel is closed"
@@ -1461,6 +1624,7 @@ mod tests {
             writer: client,
             broken: false,
             pending_response: false,
+            trace: CaptureTrace::default(),
         };
         let error = channel.latest(0).err().unwrap();
         assert!(error.contains("transfer budget exhausted"), "{error}");
@@ -1489,6 +1653,7 @@ mod tests {
             writer: client,
             broken: false,
             pending_response: false,
+            trace: CaptureTrace::default(),
         }));
         let first = display.try_latest_frame(0).unwrap().unwrap_err();
         assert!(first.contains("transferred=7 expected=24"), "{first}");
@@ -1577,6 +1742,7 @@ mod tests {
                 writer: client,
                 broken: false,
                 pending_response: false,
+                trace: CaptureTrace::default(),
             })),
         });
 
@@ -1629,6 +1795,7 @@ mod tests {
             writer: client,
             broken: false,
             pending_response: false,
+            trace: CaptureTrace::default(),
         };
         assert_eq!(channel.stats().unwrap().acquired_frames, 0);
         assert_eq!(channel.stats().unwrap().acquired_frames, 42);
@@ -1672,6 +1839,7 @@ mod tests {
                 writer: client,
                 broken: false,
                 pending_response: false,
+                trace: CaptureTrace::default(),
             })),
         });
 
@@ -1726,6 +1894,7 @@ mod tests {
             writer: client,
             broken: false,
             pending_response: false,
+            trace: CaptureTrace::default(),
         };
         let started = Instant::now();
         let error = channel.capture(Duration::from_millis(50)).err().unwrap();
@@ -1763,6 +1932,7 @@ mod tests {
             writer: client,
             broken: false,
             pending_response: false,
+            trace: CaptureTrace::default(),
         };
         let first = channel.capture(Duration::from_millis(100)).err().unwrap();
         assert!(first.contains("header timeout"), "{first}");
@@ -1796,6 +1966,7 @@ mod tests {
             writer: client,
             broken: false,
             pending_response: false,
+            trace: CaptureTrace::default(),
         };
         let first = channel.capture(Duration::from_millis(100)).err().unwrap();
         assert!(first.contains("header timeout"), "{first}");
@@ -1832,6 +2003,7 @@ mod tests {
             writer: client,
             broken: false,
             pending_response: false,
+            trace: CaptureTrace::default(),
         };
         let first = channel.capture(Duration::from_millis(100)).err().unwrap();
         assert!(
@@ -1869,6 +2041,7 @@ mod tests {
             writer: client,
             broken: false,
             pending_response: false,
+            trace: CaptureTrace::default(),
         };
         let error = channel.capture(Duration::from_secs(2)).err().unwrap();
         assert!(error.contains("unexpected EOF"), "{error}");
@@ -1906,6 +2079,7 @@ mod tests {
             writer: client,
             broken: false,
             pending_response: false,
+            trace: CaptureTrace::default(),
         };
         let first = channel.stats().err().unwrap();
         assert!(first.contains("header timeout"), "{first}");
@@ -1940,6 +2114,7 @@ mod tests {
             writer: client,
             broken: false,
             pending_response: false,
+            trace: CaptureTrace::default(),
         };
         let first = channel.stats().err().unwrap();
         assert!(first.contains("header timeout"), "{first}");
@@ -1976,6 +2151,7 @@ mod tests {
             writer: client,
             broken: false,
             pending_response: false,
+            trace: CaptureTrace::default(),
         };
         let first = channel.stats().err().unwrap();
         assert!(
@@ -2017,6 +2193,7 @@ mod tests {
             writer: client,
             broken: false,
             pending_response: false,
+            trace: CaptureTrace::default(),
         };
         let first = channel.capture(Duration::from_millis(100)).err().unwrap();
         assert!(first.contains("header timeout"), "{first}");
@@ -2056,6 +2233,7 @@ mod tests {
             writer: client,
             broken: false,
             pending_response: false,
+            trace: CaptureTrace::default(),
         };
         let first = channel.stats().err().unwrap();
         assert!(first.contains("header timeout"), "{first}");

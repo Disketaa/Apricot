@@ -29,7 +29,61 @@ public final class ApricotDisplay {
     private static volatile String diagnosticContext = "";
     private static volatile int diagnosticDisplay;
 
+    // One in-memory command; slow-command evidence goes to the existing stderr only.
+    private static volatile long traceActive;
+    private static volatile long traceStartedNs;
+    private static volatile long traceReceiveMs;
+    private static volatile long traceHeaderNs;
+    private static volatile String tracePhase;
+    private static volatile String traceKind;
+    private static final long TRACE_SLOW_NS = 750_000_000L;
+
+    private static String traceKind(String command) {
+        if (command.startsWith("observe snapshot ")) return "observe-snapshot";
+        if ("observe start".equals(command)) return "observe-start";
+        if ("observe stop".equals(command)) return "observe-stop";
+        if (command.startsWith("latest")) return "latest";
+        if ("capture".equals(command)) return "capture";
+        if ("stats".equals(command)) return "stats";
+        return "unknown";
+    }
+
+    private static void traceHeader() {
+        if (traceActive != 0 && traceHeaderNs == 0) {
+            traceHeaderNs = System.nanoTime();
+            tracePhase = "header_write";
+        }
+    }
+
+    private static void traceSlowCommands(String session, int helperPid) {
+        long reported = 0;
+        int remaining = 4;
+        while (running && remaining > 0) {
+            try {
+                Thread.sleep(100);
+            } catch (InterruptedException stopped) {
+                return;
+            }
+            long id = traceActive;
+            long started = traceStartedNs;
+            long received = traceReceiveMs;
+            long header = traceHeaderNs;
+            String phase = tracePhase;
+            String kind = traceKind;
+            long elapsed = System.nanoTime() - started;
+            if (id == 0 || id == reported || elapsed < TRACE_SLOW_NS || traceActive != id) continue;
+            remaining--;
+            reported = id;
+            System.err.println("[display.capture-trace] session=" + session
+                    + " helper_pid=" + helperPid + " display_id=" + diagnosticDisplay
+                    + " seq=" + id + " command=" + kind + " phase=" + phase
+                    + " android_receive_unix_ms=" + received + " elapsed_ms=" + elapsed / 1_000_000
+                    + " header_after_receive_ms=" + (header == 0 ? -1 : (header - started) / 1_000_000));
+        }
+    }
+
     private static void writePayload(DataOutputStream output, byte[] frame) throws Exception {
+        tracePhase = "payload_write";
         int transferred = 0;
         try {
             while (transferred < frame.length) {
@@ -281,10 +335,34 @@ public final class ApricotDisplay {
             output.writeBytes("APRICOT_DISPLAY " + id + "\n");
             output.flush();
 
+            int pid = 0;
+            try {
+                pid = (Integer) Class.forName("android.os.Process").getMethod("myPid").invoke(null);
+            } catch (Exception ignored) {
+                // Capture must not depend on diagnostic identity.
+            }
+            final int helperPid = pid;
+            final String traceSession = args[0].matches("apricot_display_[0-9a-f]{8}") ? args[0] : "unknown";
+            System.err.println("[display.capture-trace] helper_pid=" + helperPid
+                    + " session=" + traceSession + " display_id=" + diagnosticDisplay);
+            try {
+                Thread trace = new Thread(() -> traceSlowCommands(traceSession, helperPid), "apricot-capture-trace");
+                trace.setDaemon(true);
+                trace.start();
+            } catch (RuntimeException ignored) {
+                // Optional evidence only.
+            }
             BufferedReader commands = new BufferedReader(new InputStreamReader(input, "UTF-8"));
             String command;
+            long traceSequence = 0;
             while ((command = commands.readLine()) != null) {
                 long commandStartedAt = System.nanoTime();
+                traceStartedNs = commandStartedAt;
+                traceReceiveMs = System.currentTimeMillis();
+                traceHeaderNs = 0;
+                tracePhase = "handler";
+                traceKind = traceKind(command);
+                traceActive = ++traceSequence;
 
                 try {
                     handleCommand(command, output);
@@ -296,10 +374,13 @@ public final class ApricotDisplay {
                     // killing the session with no diagnostic on stderr.
                     error.printStackTrace();
                     try {
+                        traceHeader();
                         output.writeBytes("ERROR handler: " + error + "\n");
                         output.flush();
                     } catch (Exception ignored) {
                     }
+                } finally {
+                    traceActive = 0;
                 }
             }
         } finally {
@@ -332,6 +413,7 @@ public final class ApricotDisplay {
             if (!"latest".equals(command)) {
                 String argument = command.substring("latest".length()).trim();
                 if (argument.isEmpty()) {
+                    traceHeader();
                     output.writeBytes("ERROR unsupported command\n");
                     output.flush();
                     return;
@@ -339,6 +421,7 @@ public final class ApricotDisplay {
                 try {
                     lastSequence = Long.parseLong(argument);
                 } catch (NumberFormatException error) {
+                    traceHeader();
                     output.writeBytes("ERROR invalid latest sequence\n");
                     output.flush();
                     return;
@@ -348,6 +431,7 @@ public final class ApricotDisplay {
             long sequence;
             synchronized (ApricotDisplay.class) {
                 if (drainError != null) {
+                    traceHeader();
                     output.writeBytes("ERROR ImageReader: " + drainError.replace('\n', ' ') + "\n");
                     output.flush();
                     return;
@@ -374,9 +458,11 @@ public final class ApricotDisplay {
                         if (slice <= 0) {
                             break;
                         }
+                        tracePhase = "waiting_for_frame";
                         ApricotDisplay.class.wait(slice);
                     }
                     if (drainError != null) {
+                        traceHeader();
                         output.writeBytes("ERROR ImageReader: " + drainError.replace('\n', ' ') + "\n");
                         output.flush();
                         return;
@@ -384,12 +470,14 @@ public final class ApricotDisplay {
                     frame = latestFrame;
                     sequence = tracker.publishedSequence();
                     if (frame == null) {
+                        traceHeader();
                         output.writeBytes("EMPTY\n");
                         output.flush();
                         return;
                     }
                     if (sequence <= lastSequence) {
                         tracker.disarm();
+                        traceHeader();
                         output.writeBytes("UNCHANGED " + sequence + "\n");
                         output.flush();
                         return;
@@ -398,6 +486,7 @@ public final class ApricotDisplay {
             }
 
 
+            traceHeader();
             output.writeBytes("FRAME " + sequence + " " + WIDTH + " " + HEIGHT + " " + frame.length + "\n");
 
 
@@ -407,15 +496,18 @@ public final class ApricotDisplay {
         if ("observe start".equals(command) || "observe stop".equals(command)) {
             synchronized (ApricotDisplay.class) {
                 if ("observe start".equals(command) && drainError != null) {
+                    traceHeader();
                     output.writeBytes("ERROR ImageReader: " + drainError.replace('\n', ' ') + "\n");
                     output.flush();
                     return;
                 }
                 if ("observe start".equals(command)) {
                     tracker.startObservation(System.nanoTime(), OBSERVATION_NS);
+                    traceHeader();
                     output.writeBytes("OBSERVING " + tracker.acquiredSequence() + "\n");
                 } else {
                     tracker.stopObservation();
+                    traceHeader();
                     output.writeBytes("OBSERVATION_STOPPED\n");
                 }
             }
@@ -427,6 +519,7 @@ public final class ApricotDisplay {
             try {
                 cursor = Long.parseLong(command.substring("observe snapshot ".length()));
             } catch (NumberFormatException ignored) {
+                traceHeader();
                 output.writeBytes("ERROR invalid observation cursor\n");
                 output.flush();
                 return;
@@ -437,6 +530,7 @@ public final class ApricotDisplay {
             synchronized (ApricotDisplay.class) {
                 if (!tracker.observationActive(System.nanoTime()) || drainError != null) {
                     String detail = drainError == null ? "observation expired or stopped" : drainError;
+                    traceHeader();
                     output.writeBytes("ERROR ImageReader: " + detail.replace('\n', ' ') + "\n");
                     output.flush();
                     return;
@@ -445,6 +539,7 @@ public final class ApricotDisplay {
                 published = tracker.publishedSequence();
                 payload = latestFrame != null && published > cursor ? latestFrame : null;
             }
+            traceHeader();
             output.writeBytes("FRAME " + published + " " + WIDTH + " " + HEIGHT + " "
                     + (payload == null ? 0 : payload.length) + " " + acquired + "\n");
             if (payload == null) {
@@ -461,11 +556,13 @@ public final class ApricotDisplay {
             synchronized (ApricotDisplay.class) {
                 stats = tracker.stats();
             }
+            traceHeader();
             output.writeBytes(stats + "\n");
             output.flush();
             return;
         }
         if (!"capture".equals(command)) {
+            traceHeader();
             output.writeBytes("ERROR unsupported command\n");
             output.flush();
             return;
@@ -487,14 +584,17 @@ public final class ApricotDisplay {
                 if (slice <= 0) {
                     break;
                 }
+                tracePhase = "waiting_for_frame";
                 ApricotDisplay.class.wait(slice);
             }
             if (drainError != null) {
+                traceHeader();
                 output.writeBytes("ERROR ImageReader: " + drainError.replace('\n', ' ') + "\n");
                 output.flush();
                 return;
             }
             if (latestFrame == null) {
+                traceHeader();
                 output.writeBytes("ERROR timed out waiting for an ImageReader frame\n");
                 output.flush();
                 return;
@@ -509,6 +609,7 @@ public final class ApricotDisplay {
         }
 
 
+        traceHeader();
         output.writeBytes("FRAME " + sequence + " " + WIDTH + " " + HEIGHT + " " + frame.length + "\n");
 
 
