@@ -1,6 +1,6 @@
 import type { PhotoItem, ViewMode } from "@shared/types";
 import { convertFileSrc } from "@tauri-apps/api/core";
-import { type PointerEvent, useState } from "react";
+import { memo, type PointerEvent, useState } from "react";
 
 const FIT_IMAGE =
   "max-h-[calc(100vh-var(--gallery-height)-76px)] max-w-[calc(100vw-var(--sidebar-width)-32px)] object-contain";
@@ -9,7 +9,6 @@ const HIDDEN_IMAGE = "pointer-events-none absolute inset-0 h-full w-full object-
 interface Props {
   photo: PhotoItem;
   viewMode: ViewMode;
-  splitPercent: number;
   onSplitStart: (event: PointerEvent<HTMLDivElement>) => void;
 }
 
@@ -22,7 +21,7 @@ function thumbnailWidth(ratio: number) {
   return `min(calc(100vw - var(--sidebar-width) - 32px), calc((100vh - var(--gallery-height) - 76px) * ${ratio}))`;
 }
 
-export function ViewportPhoto({ photo, ...props }: Props) {
+export const ViewportPhoto = memo(function ViewportPhoto({ photo, ...props }: Props) {
   const [lastThumbnail, setLastThumbnail] = useState<Thumbnail | null>(null);
   // Favorites move the same result to another folder. Each new export has its own filename.
   const resultName = photo.processedPath?.split(/[\\/]/).pop();
@@ -35,12 +34,11 @@ export function ViewportPhoto({ photo, ...props }: Props) {
       {...props}
     />
   );
-}
+});
 
 function PhotoLayers({
   photo,
   viewMode,
-  splitPercent,
   onSplitStart,
   lastThumbnail,
   rememberThumbnail,
@@ -100,7 +98,7 @@ function PhotoLayers({
       <img
         src={afterSrc}
         alt={showAfter ? "После" : ""}
-        decoding="sync"
+        decoding="async"
         draggable={false}
         className={showAfter ? FIT_IMAGE : HIDDEN_IMAGE}
         onLoad={() => setAfterReady(true)}
@@ -110,9 +108,13 @@ function PhotoLayers({
         <img
           src={beforeSrc}
           alt={showBefore || isSplit ? "До" : ""}
-          decoding="sync"
+          decoding="async"
           draggable={false}
-          style={isSplit ? { clipPath: `inset(0 ${100 - splitPercent}% 0 0)` } : undefined}
+          style={
+            isSplit
+              ? { clipPath: "inset(0 calc(100% - var(--viewport-split, 50%)) 0 0)" }
+              : undefined
+          }
           className={
             isSplit
               ? "pointer-events-none absolute inset-0 h-full w-full object-contain"
@@ -128,7 +130,7 @@ function PhotoLayers({
         <div
           onMouseDown={(event) => event.stopPropagation()}
           onPointerDown={onSplitStart}
-          style={{ left: `${splitPercent}%` }}
+          style={{ left: "var(--viewport-split, 50%)" }}
           className="absolute inset-y-0 z-10 w-0.5 -translate-x-1/2 cursor-ew-resize bg-white/90"
         >
           <div className="absolute top-1/2 left-1/2 flex h-7 w-7 -translate-x-1/2 -translate-y-1/2 items-center justify-center rounded-full border border-white/25 bg-[#1C1C1E]/90 text-[10px] font-semibold text-white backdrop-blur-md">
