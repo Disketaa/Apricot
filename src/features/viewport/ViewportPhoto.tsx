@@ -122,7 +122,12 @@ function PhotoLayers({
                 ? FIT_IMAGE
                 : HIDDEN_IMAGE
           }
-          onLoad={() => setBeforeReady(true)}
+          onLoad={({ currentTarget }) => {
+            setBeforeReady(true);
+            // Warm the already-loaded original before the first comparison drag.
+            // Switching photos may abort decode; it never changes readiness.
+            void currentTarget.decode().catch(() => undefined);
+          }}
           onError={() => setFailedSources((sources) => [...sources, beforeSrc])}
         />
       )}
