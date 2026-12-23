@@ -1,4 +1,14 @@
 import assert from "node:assert/strict";
+import {
+  galleryTabDragStarted,
+  galleryTabDropIndex,
+  galleryTabDropOrder,
+  galleryTabMagneticOffset,
+  galleryTabMove,
+  galleryTabSpring,
+  loadGalleryTabOrder,
+  saveGalleryTabOrder,
+} from "../src/features/filmstrip/galleryTabOrder.ts";
 import { projectUndoSelection } from "../src/features/filmstrip/projectUndoSelection.ts";
 import {
   galleryPhotos,
@@ -212,3 +222,72 @@ assert.equal(useEditorStore.getState().photos[0], importedFirst);
 assert.deepEqual(useEditorStore.getState().selectedPhotoIds, ["last"]);
 store.finishPhotoUpdate();
 console.log("incremental project import tests passed");
+
+const defaults = ["all", "unprocessed", "processed", "favorites"];
+const prefs = new Map();
+const storage = {
+  getItem: (key) => prefs.get(key) ?? null,
+  setItem: (key, value) => prefs.set(key, value),
+};
+assert.deepEqual(loadGalleryTabOrder(storage), defaults);
+const reordered = galleryTabMove(defaults, 3, 0);
+saveGalleryTabOrder(reordered, storage);
+assert.deepEqual(loadGalleryTabOrder(storage), ["favorites", "all", "unprocessed", "processed"]);
+const [pref] = prefs.keys();
+prefs.set(pref, '["processed","old","processed","all",false]');
+assert.deepEqual(loadGalleryTabOrder(storage), ["processed", "all", "unprocessed", "favorites"]);
+prefs.set(pref, "{broken");
+assert.deepEqual(loadGalleryTabOrder(storage), defaults);
+assert.deepEqual(
+  loadGalleryTabOrder({
+    getItem() {
+      throw new Error("disabled");
+    },
+  }),
+  defaults
+);
+
+assert.equal(galleryTabDragStarted(4, 0), false);
+assert.equal(galleryTabDragStarted(7, 9), false);
+assert.equal(galleryTabDragStarted(8, 2), true);
+assert.equal(galleryTabDropOrder(defaults, 0, 3, false), null);
+assert.equal(galleryTabDropOrder(defaults, 0, 0, true), null);
+assert.deepEqual(galleryTabDropOrder(defaults, 0, 3, true), [
+  "unprocessed",
+  "processed",
+  "favorites",
+  "all",
+]);
+assert.equal(galleryTabDropIndex([30, 95, 188, 276], 180, 0), 2);
+assert.equal(galleryTabDropIndex([30, 95, 188, 276], 143, 1), 1);
+assert.ok(galleryTabMagneticOffset(90, 100) > 90);
+assert.equal(galleryTabMagneticOffset(0, 100), 0);
+
+const measuredLeft = [0, 64, 150, 276];
+const measuredWidths = [60, 82, 122, 76];
+const moving = 2;
+const minX = measuredLeft[0] - measuredLeft[moving];
+const maxX =
+  measuredLeft.at(-1) + measuredWidths.at(-1) - measuredWidths[moving] - measuredLeft[moving];
+assert.equal(galleryTabMagneticOffset(-500, -500, minX, maxX), minX);
+assert.equal(galleryTabMagneticOffset(500, 500, minX, maxX), maxX);
+assert.ok(galleryTabMagneticOffset(500, maxX - 10, minX, maxX) <= maxX);
+assert.ok(galleryTabMagneticOffset(-500, minX + 10, minX, maxX) >= minX);
+assert.ok(
+  galleryTabSpring(maxX, minX).every(({ transform }) => {
+    const value = Number(transform.slice("translateX(".length, -"px)".length));
+    return value >= minX && value <= maxX;
+  })
+);
+const samples = galleryTabSpring(-63, 0).map(({ transform }) =>
+  Number(transform.slice("translateX(".length, -"px)".length))
+);
+assert.equal(samples[0], -63);
+assert.equal(samples.at(-1), 0);
+assert.ok(samples.every((sample, index) => index === 0 || sample >= samples[index - 1]));
+const activeFolder = "favorites";
+assert.deepEqual(
+  galleryPhotos(photos, activeFolder).map((item) => item.id),
+  galleryPhotos(photos, reordered[0]).map((item) => item.id)
+);
+console.log("Gallery tab order, gesture, persistence and spring tests passed");
