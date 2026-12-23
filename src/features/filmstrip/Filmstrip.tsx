@@ -255,10 +255,10 @@ export const Filmstrip: React.FC = () => {
           {currentUndoError}
         </span>
       )}
-      <div className="flex min-h-0 flex-1 flex-col pt-1">
+      <div className="flex min-h-0 flex-1 flex-col gap-2">
         <div
           data-gallery-actions
-          className="absolute bottom-full left-1/2 mb-2 flex h-12 max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-4 rounded-xl border border-white/[0.12] bg-[#1C1C1E]/55 px-3 shadow-xl backdrop-blur-2xl backdrop-saturate-180 transition-opacity duration-[220ms] inert:pointer-events-none inert:opacity-0 motion-reduce:transition-none"
+          className="absolute bottom-full left-1/2 mb-1 flex h-12 max-w-[calc(100%-24px)] -translate-x-1/2 items-center gap-4 rounded-xl border border-white/[0.12] bg-[#1C1C1E]/55 px-3 shadow-xl backdrop-blur-2xl backdrop-saturate-180 transition-opacity duration-[220ms] inert:pointer-events-none inert:opacity-0 motion-reduce:transition-none"
         >
           <div className="flex shrink-0 items-center gap-4 text-xs font-medium text-white/60 tabular-nums">
             <span

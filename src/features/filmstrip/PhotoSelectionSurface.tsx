@@ -167,7 +167,7 @@ export function PhotoSelectionSurface({
   return (
     <GalleryContext.Provider value={{ footerRef, scrollRef, rowRef, previewSelection }}>
       <div
-        className={className}
+        className={`${className} [&_[role=separator][aria-orientation=horizontal]]:top-7`}
         onPointerDownCapture={handlePointerDown}
         onPointerMove={handlePointerMove}
         onPointerUp={handlePointerUp}
